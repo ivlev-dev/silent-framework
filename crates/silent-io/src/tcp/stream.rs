@@ -13,6 +13,7 @@ use crate::tcp::recv::RecvSlot;
 
 /// Минимальный размер буфера, для которого `write_all` пробует `send_zc`.
 pub const ZERO_COPY_THRESHOLD: usize = 16 * 1024;
+pub const ZERO_COPY_MAX: usize = 1024 * 1024;
 
 const LEGACY_READ_BUF_LIMIT: usize = 16 * 1024;
 
@@ -110,7 +111,10 @@ impl TcpStream {
     /// если ядро не поддерживает zero-copy, автоматически переходит на
     /// обычный `write`. Малые ответы всегда пишутся через `write`.
     pub async fn write_all(&self, buffer: &[u8]) -> Result<()> {
-        if buffer.len() >= ZERO_COPY_THRESHOLD && self.write_zero_copy(buffer).await? {
+        if buffer.len() >= ZERO_COPY_THRESHOLD
+            && buffer.len() <= ZERO_COPY_MAX
+            && self.write_zero_copy(buffer).await?
+        {
             return Ok(());
         }
         self.write_all_inner(buffer).await
