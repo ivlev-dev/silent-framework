@@ -1,7 +1,7 @@
 use silent_dav::{
     parse_if_header, parse_lockinfo, parse_propfind, parse_proppatch, ActiveLock, DavError,
-    DavMethod, DavProperty, DavResponse, Depth, EntityTag, IfItem, Limits, LockDiscovery,
-    LockScope, LockType, MultiStatus, PatchOp, PropFindKind, PropValue, PropertyName, Status,
+    DavMethod, DavProperty, Depth, EntityTag, IfItem, Limits, LockDiscovery, LockScope, LockType,
+    MultiStatus, MultiStatusResponse, PatchOp, PropFindKind, PropValue, PropertyName, Status,
 };
 
 fn limits() -> Limits {
@@ -416,7 +416,7 @@ fn if_header_rejects_invalid_values() {
 
 #[test]
 fn multistatus_escapes_text_and_attributes() {
-    let mut response = DavResponse::new("/dav/a?x=1&y=2").expect("href");
+    let mut response = MultiStatusResponse::new("/dav/a?x=1&y=2").expect("href");
     response.add_property(
         Status::ok(),
         DavProperty::text(name(Some("DAV:"), "displayname"), "a<b&c>\"d\""),
@@ -443,7 +443,7 @@ fn multistatus_escapes_text_and_attributes() {
 
 #[test]
 fn multistatus_custom_status_reason_is_escaped() {
-    let mut response = DavResponse::new("/a").expect("href");
+    let mut response = MultiStatusResponse::new("/a").expect("href");
     response.add_propstat(
         silent_dav::PropStat::new(Status::new(507, "Storage & <limit>").expect("status"))
             .with_property(DavProperty::empty(name(Some("DAV:"), "quota"))),
@@ -460,7 +460,7 @@ fn multistatus_lockdiscovery_output() {
         .with_timeout("Second-3600")
         .with_root("/dav/file");
     let discovery = LockDiscovery::new().with_lock(lock);
-    let mut response = DavResponse::new("/dav/file").expect("href");
+    let mut response = MultiStatusResponse::new("/dav/file").expect("href");
     response.add_property(
         Status::ok(),
         DavProperty::lockdiscovery(&discovery).expect("property"),
@@ -480,7 +480,7 @@ fn multistatus_lockdiscovery_output() {
 
 #[test]
 fn multistatus_groups_properties_by_status() {
-    let mut response = DavResponse::new("/a").expect("href");
+    let mut response = MultiStatusResponse::new("/a").expect("href");
     response.add_property(Status::ok(), DavProperty::empty(name(Some("DAV:"), "a")));
     response.add_property(Status::ok(), DavProperty::empty(name(Some("DAV:"), "b")));
     response.add_property(
@@ -494,8 +494,11 @@ fn multistatus_groups_properties_by_status() {
 
 #[test]
 fn multistatus_rejects_invalid_values() {
-    assert_eq!(DavResponse::new(""), Err(DavError::InvalidHref));
-    assert_eq!(DavResponse::new("bad\nhref"), Err(DavError::InvalidHref));
+    assert_eq!(MultiStatusResponse::new(""), Err(DavError::InvalidHref));
+    assert_eq!(
+        MultiStatusResponse::new("bad\nhref"),
+        Err(DavError::InvalidHref)
+    );
     assert_eq!(Status::new(99, "nope"), Err(DavError::InvalidStatus));
     assert_eq!(Status::new(600, "nope"), Err(DavError::InvalidStatus));
     assert_eq!(

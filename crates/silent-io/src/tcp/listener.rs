@@ -149,6 +149,18 @@ pub struct TcpListener {
 
 impl TcpListener {
     pub fn bind(address: SocketAddr) -> Result<Self> {
+        Self::bind_inner(address, false)
+    }
+
+    /// Привязывает listener к адресу с включённым `SO_REUSEPORT`.
+    ///
+    /// Несколько listener'ов с одинаковым адресом делят очередь входящих
+    /// соединений: ядро выбирает получателя по хешу четвёрки адресов и портов.
+    pub fn bind_reuseport(address: SocketAddr) -> Result<Self> {
+        Self::bind_inner(address, true)
+    }
+
+    fn bind_inner(address: SocketAddr, reuse_port: bool) -> Result<Self> {
         let domain = if address.is_ipv4() {
             Domain::IPV4
         } else {
@@ -156,6 +168,9 @@ impl TcpListener {
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         socket.set_reuse_address(true)?;
+        if reuse_port {
+            socket.set_reuse_port(true)?;
+        }
         if address.is_ipv6() {
             socket.set_only_v6(true)?;
         }

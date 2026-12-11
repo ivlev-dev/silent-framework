@@ -112,7 +112,7 @@ fn request_ordering_errors() {
             &frame_bytes(&Frame::new(FrameType::PushPromise, vec![0x01])),
             &mut decoder
         ),
-        Err(Http3Error::PushNotAllowed)
+        Err(Http3Error::PushFrameUnexpected)
     );
 }
 

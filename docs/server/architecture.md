@@ -346,12 +346,16 @@ M0 → M1 → M2 → M3 → M7 → M8 → M9 → M10
 
 ## 11. Текущий статус
 
-- M0: ADR и скелеты крейтов готовы; benchmark harness `silent-bench` сравнивает hyper/tokio, monoio, glommio и `silent-httpd`.
-- M1: `silent-io` — рабочий io_uring runtime: executor, multishot accept, TCP read/write/shutdown, eventfd-wake без лишнего сигнала в owner-потоке, тесты на отмену и full-duplex.
-- M2: `silent-http` — sans-io HTTP/1.1 parser/serializer с защитой от smuggling; `silent-tls` — rustls 1.3 + ALPN; `silent-httpd` — HTTP/1.1 поверх io_uring и TLS, keep-alive, chunked, pipelining, `100-continue`, WebSocket upgrade в работе.
-- M3: `silent-http` — HTTP/2 frames/stream state/flow control в работе; `silent-hpack` — HPACK в работе.
-- M5: `silent-dav` — XML/properties/depth/If в работе.
-- M6: `silent-quic` — wire-формат, transport parameters, frames и header protection готовы; Initial crypto в работе.
-- WebTransport: константы, Session ID, error mapping, Capsule Protocol и control-capsules готовы; session/streams/datagrams — после HTTP/3.
+- M0: ADR, скелеты крейтов и benchmark harness готовы.
+- M1: `silent-io` — io_uring runtime: TCP, UDP, таймеры, multishot accept, отмена, eventfd-wake; multi-reactor через `SO_REUSEPORT`.
+- M2: `silent-http` HTTP/1.1 + `silent-tls` + `silent-httpd`; keep-alive, chunked, pipelining, 100-continue, TLS 1.3.
+- M3: HTTP/2 + HPACK; `h2spec` — 145/145.
+- M4: WebSocket RFC 6455; handshake, upgrade, echo, ping/pong, close, TLS.
+- M5: WebDAV RFC 4918; XML, in-memory backend, `DavService`, HTTP-интеграция, locks/COPY/MOVE.
+- M6: QUIC v1; Initial crypto, header protection, handshake, streams, datagrams, RTT/loss recovery, NewReno, pacing, anti-amplification.
+- M7: HTTP/3 + QPACK + WebTransport over HTTP/3; happy path подтверждён curl и UDP-тестами. `h3spec` — 86 examples, 0 failures, 1 pending (0-RTT не поддерживается).
+- M8: единый `Service` API для HTTP/1.1, HTTP/2, HTTP/3, WebSocket, WebTransport и WebDAV; несколько worker'ов.
+- M9: HTTP/2 `h2spec` — 145/145, HTTP/3 `h3spec` — 0 failures при 86 кейсах (1 pending для 0-RTT).
+- M10: предварительные замеры: 4 worker'а на 4 CPU — ~378k RPS, hyper/tokio — ~362k; p50 139 µs против 173 µs. Финальный изолированный стенд и память ещё не закрыты.
 
-Первый живой HTTP/1.1 сервер: `silent-io + silent-tls + silent-http`. На loopback в одном CPU ядре он показывает ~160k RPS против ~135–145k у hyper/tokio при 8 соединениях; замеры чувствительны к фоновой нагрузке. Финальные цифры — после M10 в изолированном окружении.
+Первый живой стек: `silent-io + silent-tls + silent-http` и `silent-io + silent-quic + silent-h3`. На loopback один worker даёт ~150–160k RPS, четыре worker'а — ~360–380k RPS на 64 соединениях; hyper/tokio в тех же шумных прогонах — ~360k. p50 у silent ниже (~139 µs против ~173 µs), но RSS пока не меньше, чем у hyper/tokio. Финальные цифры требуют изолированного стенда.

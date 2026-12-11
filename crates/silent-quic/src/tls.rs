@@ -88,10 +88,12 @@ impl Session {
     }
 
     pub fn peer_transport_parameters(&self) -> Result<Option<TransportParameters>> {
-        self.connection
-            .quic_transport_parameters()
-            .map(TransportParameters::decode)
-            .transpose()
+        match self.connection.quic_transport_parameters() {
+            Some(bytes) => TransportParameters::decode(bytes)
+                .map(Some)
+                .map_err(|_| Error::InvalidTransportParameter("некорректные transport parameters")),
+            None => Ok(None),
+        }
     }
 }
 

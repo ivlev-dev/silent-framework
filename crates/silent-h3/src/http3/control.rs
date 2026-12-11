@@ -186,10 +186,10 @@ impl ControlStream {
                 Ok(ControlEvent::GoAway(id))
             }
             FrameType::MaxPushId => {
+                let id = single_varint(&frame)?;
                 if !self.push_enabled {
                     return Err(Error::PushNotAllowed);
                 }
-                let id = single_varint(&frame)?;
                 if let Some(previous) = self.max_push_id {
                     if id < previous {
                         return Err(Error::MaxPushIdDecreases { previous, id });
@@ -199,10 +199,10 @@ impl ControlStream {
                 Ok(ControlEvent::MaxPushId(id))
             }
             FrameType::CancelPush => {
+                let id = single_varint(&frame)?;
                 if !self.push_enabled {
                     return Err(Error::PushNotAllowed);
                 }
-                let id = single_varint(&frame)?;
                 if !self.cancelled_push.insert(id) {
                     return Err(Error::DuplicateCancelPush(id));
                 }

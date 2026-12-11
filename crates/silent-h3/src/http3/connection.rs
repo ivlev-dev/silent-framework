@@ -36,6 +36,8 @@ pub struct Connection {
     limits: Limits,
     qpack: QpackStreams,
     control_stream_id: Option<u64>,
+    encoder_stream_id: Option<u64>,
+    decoder_stream_id: Option<u64>,
     uni_streams: BTreeMap<u64, UniStreamState>,
     request_streams: BTreeMap<u64, RequestStream>,
 }
@@ -48,6 +50,8 @@ impl Connection {
             limits,
             qpack: QpackStreams::new(limits),
             control_stream_id: None,
+            encoder_stream_id: None,
+            decoder_stream_id: None,
             uni_streams: BTreeMap::new(),
             request_streams: BTreeMap::new(),
         }
@@ -143,14 +147,24 @@ impl Connection {
                                     )));
                                 }
                                 UniStreamType::QpackEncoder => {
+                                    if self.encoder_stream_id.is_some() {
+                                        state = UniStreamState::Ignored;
+                                        break Err(Error::DuplicateEncoderStream);
+                                    }
+                                    self.encoder_stream_id = Some(stream_id);
                                     state = UniStreamState::QpackEncoder;
                                 }
                                 UniStreamType::QpackDecoder => {
+                                    if self.decoder_stream_id.is_some() {
+                                        state = UniStreamState::Ignored;
+                                        break Err(Error::DuplicateDecoderStream);
+                                    }
+                                    self.decoder_stream_id = Some(stream_id);
                                     state = UniStreamState::QpackDecoder;
                                 }
                                 UniStreamType::Push => {
                                     state = UniStreamState::Ignored;
-                                    break Err(Error::PushNotAllowed);
+                                    break Err(Error::PushStreamNotAllowed);
                                 }
                                 UniStreamType::Unknown(_) => {
                                     state = UniStreamState::Ignored;
@@ -201,7 +215,7 @@ impl Connection {
                     if !pending.is_empty() {
                         if let Err(error) = self.qpack.feed_encoder_stream(&pending) {
                             state = UniStreamState::QpackEncoder;
-                            break Err(error);
+                            break Err(map_qpack_stream_error(error, true));
                         }
                     }
                     state = UniStreamState::QpackEncoder;
@@ -214,7 +228,7 @@ impl Connection {
                     if !pending.is_empty() {
                         if let Err(error) = self.qpack.feed_decoder_stream(&pending) {
                             state = UniStreamState::QpackDecoder;
-                            break Err(error);
+                            break Err(map_qpack_stream_error(error, false));
                         }
                     }
                     state = UniStreamState::QpackDecoder;
@@ -250,7 +264,9 @@ impl Connection {
                 .request_streams
                 .get_mut(&stream_id)
                 .ok_or(Error::UnknownStream(stream_id))?;
-            let events = stream.feed(data, self.qpack.decoder_mut())?;
+            let events = stream
+                .feed(data, self.qpack.decoder_mut())
+                .map_err(map_decompression_error)?;
             if end_stream {
                 stream.end_stream()?;
                 (events, true)
@@ -278,6 +294,22 @@ impl Connection {
     }
 }
 
+fn map_qpack_stream_error(error: Error, encoder: bool) -> Error {
+    match error {
+        Error::Qpack(inner) if encoder => Error::QpackEncoderStream(inner),
+        Error::Qpack(inner) => Error::QpackDecoderStream(inner),
+        other => other,
+    }
+}
+
+fn map_decompression_error(error: Error) -> Error {
+    match error {
+        Error::Qpack(crate::Error::Blocked { .. }) => error,
+        Error::Qpack(inner) => Error::QpackDecompression(inner),
+        other => other,
+    }
+}
+
 fn map_control_event(stream_id: u64, event: ControlEvent) -> Http3Event {
     match event {
         ControlEvent::Settings(settings) => Http3Event::Settings(settings),
@@ -300,5 +332,64 @@ fn map_request_event(stream_id: u64, event: RequestEvent) -> Http3Event {
             stream_id,
             frame_type,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_critical_streams_are_rejected() {
+        let mut connection = Connection::new(Limits::default());
+        connection
+            .feed_uni_stream(2, &[UniStreamType::QpackEncoder.code() as u8], false)
+            .expect("encoder");
+        assert_eq!(
+            connection.feed_uni_stream(6, &[UniStreamType::QpackEncoder.code() as u8], false),
+            Err(Error::DuplicateEncoderStream)
+        );
+
+        let mut connection = Connection::new(Limits::default());
+        connection
+            .feed_uni_stream(2, &[UniStreamType::QpackDecoder.code() as u8], false)
+            .expect("decoder");
+        assert_eq!(
+            connection.feed_uni_stream(6, &[UniStreamType::QpackDecoder.code() as u8], false),
+            Err(Error::DuplicateDecoderStream)
+        );
+    }
+
+    #[test]
+    fn client_push_stream_is_a_connection_error() {
+        let mut connection = Connection::new(Limits::default());
+        assert_eq!(
+            connection.feed_uni_stream(2, &[UniStreamType::Push.code() as u8, 0x00], false),
+            Err(Error::PushStreamNotAllowed)
+        );
+        assert_eq!(
+            Error::PushStreamNotAllowed.application_code(),
+            crate::http3::application_error::H3_STREAM_CREATION_ERROR
+        );
+    }
+
+    #[test]
+    fn qpack_stream_errors_are_wrapped_with_context() {
+        let mut connection = Connection::new(Limits::default());
+        let encoder = vec![UniStreamType::QpackEncoder.code() as u8, 0x3f];
+        connection
+            .feed_uni_stream(2, &encoder, false)
+            .expect("partial capacity");
+        assert!(matches!(
+            connection.feed_uni_stream(2, &[], true),
+            Err(Error::ClosedCriticalStream)
+        ));
+
+        let mut connection = Connection::new(Limits::default());
+        let decoder = vec![UniStreamType::QpackDecoder.code() as u8, 0x00];
+        assert!(matches!(
+            connection.feed_uni_stream(2, &decoder, false),
+            Err(Error::QpackDecoderStream(_))
+        ));
     }
 }

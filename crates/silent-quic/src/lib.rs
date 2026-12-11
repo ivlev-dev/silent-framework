@@ -61,6 +61,7 @@
 //! ```
 
 pub mod cid;
+pub mod congestion;
 pub mod connection;
 pub mod crypto;
 pub mod error;
@@ -68,12 +69,14 @@ pub mod frame;
 pub mod header;
 pub mod packet_number;
 pub mod protection;
+pub mod recovery;
 pub mod stream;
 pub mod tls;
 pub mod transport_params;
 pub mod varint;
 
 pub use cid::{ConnectionId, ConnectionIdGenerator, MAX_CONNECTION_ID_LEN};
+pub use congestion::{CongestionControl, Pacer};
 pub use connection::{Connection, ConnectionEvent, Role, State};
 pub use crypto::{
     client_initial_secret, derive_initial, hkdf_expand, hkdf_expand_label, hkdf_extract,
@@ -87,6 +90,10 @@ pub use header::{
     ShortHeader, VersionNegotiationHeader, QUIC_VERSION_1, RETRY_INTEGRITY_TAG_LEN,
 };
 pub use protection::{Algorithm, HeaderProtectionKey};
+pub use recovery::{
+    AckOutcome, AckedPacket, LossRecovery, LostPacket, RttEstimator, SentFrame, SentPacket,
+    TimeoutEvent,
+};
 pub use stream::{Stream, StreamId, StreamWrite};
 pub use tls::Level;
 pub use transport_params::{PreferredAddress, TransportParameters, UnknownTransportParameter};

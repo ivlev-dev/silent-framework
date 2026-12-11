@@ -1,6 +1,7 @@
 //! Sans-io QUIC connection и handshake (RFC 9000, RFC 9001).
 
 use crate::cid::ConnectionId;
+use crate::congestion::CongestionControl;
 use crate::crypto::{InitialKeys, PacketProtector, Side};
 use crate::error::{Error, Result};
 use crate::frame::{
@@ -12,6 +13,7 @@ use crate::header::{
     Header, LongHeader, LongHeaderKind, PacketLayout, PacketType, ShortHeader, QUIC_VERSION_1,
 };
 use crate::packet_number;
+use crate::recovery::{LossRecovery, SentFrame, SentPacket, TimeoutEvent};
 use crate::stream::{Stream, StreamId, StreamWrite, MAX_SEND_BUFFER};
 use crate::tls::{self, Level};
 use crate::transport_params::TransportParameters;
@@ -29,7 +31,10 @@ pub const MAX_CRYPTO_CHUNK: usize = 1000;
 pub const DEFAULT_PTO: Duration = Duration::from_millis(300);
 const TAG_LEN: usize = 16;
 const MAX_BUFFERED_CRYPTO: usize = 1024;
+const MAX_CRYPTO_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_CRYPTO_GAP: u64 = 64 * 1024;
 const MIN_ONE_RTT_PAYLOAD: usize = 32;
+const AMPLIFICATION_FACTOR: u64 = 3;
 #[cfg(feature = "datagram")]
 const MAX_DATAGRAM_QUEUE: usize = 64;
 #[cfg(feature = "datagram")]
@@ -75,19 +80,28 @@ pub struct Connection {
     handshake_keys: Option<quic::Keys>,
     one_rtt_keys: Option<quic::Keys>,
     packet_number: [u64; 3],
+    largest_sent: [Option<u64>; 3],
     largest_acked: [Option<u64>; 3],
     largest_received: [Option<u64>; 3],
+    largest_received_time: [Option<Instant>; 3],
     received: [BTreeSet<u64>; 3],
     ack_pending: [bool; 3],
     crypto_send: [Vec<u8>; 3],
     crypto_sent: [usize; 3],
     crypto_recv: [CryptoStream; 3],
     handshake_done_pending: bool,
+    client_hello_checked: bool,
     pending_close: Option<(Level, ConnectionCloseFrame)>,
     peer_close: Option<ConnectionCloseFrame>,
-    probe_pending: Option<Level>,
-    last_sent: Option<Level>,
-    pto: Option<Instant>,
+    probe_pending: [usize; 3],
+    retransmit: VecDeque<(usize, SentFrame)>,
+    recovery: LossRecovery,
+    congestion: CongestionControl,
+    clock: Instant,
+    pacing_deadline: Option<Instant>,
+    address_validated: bool,
+    bytes_received: u64,
+    bytes_sent: u64,
     streams: BTreeMap<StreamId, Stream>,
     next_bidi: u64,
     next_uni: u64,
@@ -114,6 +128,7 @@ pub struct Connection {
     #[cfg(feature = "datagram")]
     recv_datagrams: VecDeque<Vec<u8>>,
     dropped_datagrams: u64,
+    cids_issued: u64,
 }
 
 impl std::fmt::Debug for Connection {
@@ -190,8 +205,10 @@ impl Connection {
             handshake_keys: None,
             one_rtt_keys: None,
             packet_number: [0; 3],
+            largest_sent: [None; 3],
             largest_acked: [None; 3],
             largest_received: [None; 3],
+            largest_received_time: [None; 3],
             received: [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()],
             ack_pending: [false; 3],
             crypto_send: [Vec::new(), Vec::new(), Vec::new()],
@@ -202,11 +219,18 @@ impl Connection {
                 CryptoStream::default(),
             ],
             handshake_done_pending: false,
+            client_hello_checked: role != Role::Server,
             pending_close: None,
             peer_close: None,
-            probe_pending: None,
-            last_sent: None,
-            pto: None,
+            probe_pending: [0; 3],
+            retransmit: VecDeque::new(),
+            recovery: LossRecovery::new(),
+            congestion: CongestionControl::new(MAX_DATAGRAM_SIZE),
+            clock: Instant::now(),
+            pacing_deadline: None,
+            address_validated: role == Role::Client,
+            bytes_received: 0,
+            bytes_sent: 0,
             streams: BTreeMap::new(),
             next_bidi: 0,
             next_uni: 0,
@@ -233,6 +257,7 @@ impl Connection {
             #[cfg(feature = "datagram")]
             recv_datagrams: VecDeque::new(),
             dropped_datagrams: 0,
+            cids_issued: 1,
         })
     }
 
@@ -306,6 +331,50 @@ impl Connection {
 
     pub const fn dropped_datagrams(&self) -> u64 {
         self.dropped_datagrams
+    }
+
+    pub const fn bytes_sent(&self) -> u64 {
+        self.bytes_sent
+    }
+
+    pub const fn bytes_received(&self) -> u64 {
+        self.bytes_received
+    }
+
+    pub const fn address_validated(&self) -> bool {
+        self.address_validated
+    }
+
+    pub const fn congestion_window(&self) -> u64 {
+        self.congestion.cwnd()
+    }
+
+    pub const fn slow_start_threshold(&self) -> u64 {
+        self.congestion.ssthresh()
+    }
+
+    pub const fn bytes_in_flight(&self) -> u64 {
+        self.congestion.bytes_in_flight()
+    }
+
+    pub const fn pto_count(&self) -> u32 {
+        self.recovery.pto_count()
+    }
+
+    pub fn latest_rtt(&self) -> Option<Duration> {
+        self.recovery.rtt().latest_rtt()
+    }
+
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.recovery.rtt().min_rtt()
+    }
+
+    pub fn smoothed_rtt(&self) -> Duration {
+        self.recovery.rtt().smoothed_rtt()
+    }
+
+    pub fn rttvar(&self) -> Duration {
+        self.recovery.rtt().rttvar()
     }
 
     pub fn write_stream(&mut self, id: StreamId, data: &[u8], fin: bool) -> Result<StreamWrite> {
@@ -455,9 +524,17 @@ impl Connection {
     }
 
     pub fn receive(&mut self, datagram: &[u8]) -> Result<()> {
+        self.receive_at(Instant::now(), datagram)
+    }
+
+    pub fn receive_at(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
+        if now > self.clock {
+            self.clock = now;
+        }
         if self.state == State::Draining {
             return Ok(());
         }
+        let received_len = datagram.len() as u64;
         let mut datagram = datagram.to_vec();
         let mut offset = 0;
         while offset < datagram.len() {
@@ -477,49 +554,123 @@ impl Connection {
                 break;
             }
         }
+        if self.role == Role::Server && !self.address_validated {
+            self.bytes_received = self.bytes_received.saturating_add(received_len);
+        }
         Ok(())
     }
 
     pub fn poll_transmit(&mut self) -> Result<Option<Vec<u8>>> {
+        self.poll_transmit_at(Instant::now())
+    }
+
+    pub fn poll_transmit_at(&mut self, now: Instant) -> Result<Option<Vec<u8>>> {
+        if now > self.clock {
+            self.clock = now;
+        }
+        let now = self.clock;
         if self.state == State::Draining {
             return Ok(None);
         }
         let Some(level) = self.next_level() else {
             return Ok(None);
         };
-        let (payload, ack_eliciting) = self.build_payload(level)?;
+        let space = level.index();
+        let ack_only = self.is_ack_only(level);
+        let probe = self.probe_pending[space] > 0;
+        if self.amplification_blocked() {
+            return Ok(None);
+        }
+        if !ack_only && level == Level::OneRtt && !probe {
+            let minimum = MIN_ONE_RTT_PAYLOAD as u64;
+            if !self.congestion.can_send(minimum) {
+                return Ok(None);
+            }
+            let delay =
+                self.congestion
+                    .pacing_delay(now, minimum, self.recovery.rtt().smoothed_rtt());
+            if !delay.is_zero() {
+                self.pacing_deadline = Some(now + delay);
+                return Ok(None);
+            }
+        }
+        let budget = self.payload_budget(level, ack_only);
+        if !ack_only && budget < MIN_ONE_RTT_PAYLOAD.min(self.max_payload_size()) {
+            return Ok(None);
+        }
+        let (payload, ack_eliciting, frames) = self.build_payload(level, budget)?;
         if payload.is_empty() {
             return Ok(None);
         }
         let closing = self.state == State::Closing;
-        let packet = self.build_packet(level, payload)?;
+        let (packet, number) = self.build_packet(level, payload)?;
+        let size = packet.len();
+        self.bytes_sent = self.bytes_sent.saturating_add(size as u64);
         if closing && self.pending_close.is_none() {
             self.state = State::Draining;
         }
         if ack_eliciting {
-            self.pto = Some(Instant::now() + DEFAULT_PTO);
-            self.last_sent = Some(level);
+            self.recovery
+                .on_packet_sent(space, SentPacket::new(number, now, size, true, frames));
+            self.congestion.on_packet_sent(size);
         }
+        self.pacing_deadline = self.next_pacing_deadline(now);
         Ok(Some(packet))
     }
 
     pub fn timeout(&self) -> Option<Instant> {
-        self.pto
+        if self.state == State::Draining {
+            return None;
+        }
+        let recovery = self.recovery.timer();
+        match (recovery, self.pacing_deadline) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        }
     }
 
     pub fn on_timeout(&mut self, now: Instant) {
+        if now > self.clock {
+            self.clock = now;
+        }
+        let now = self.clock;
         if matches!(self.state, State::Closing | State::Draining) {
-            self.pto = None;
             return;
         }
-        if matches!(self.pto, Some(deadline) if now >= deadline) {
-            self.pto = None;
-            self.probe_pending = self.last_sent;
+        self.pacing_deadline = None;
+        match self.recovery.on_timeout(now) {
+            Some(TimeoutEvent::Loss { space, lost }) => {
+                self.handle_lost(space, &lost);
+            }
+            Some(TimeoutEvent::Probe {
+                space,
+                count,
+                frames,
+            }) => {
+                self.probe_pending[space] = self.probe_pending[space].max(count);
+                for frame in frames {
+                    self.retransmit.push_back((space, frame));
+                }
+            }
+            None => {}
         }
+        self.pacing_deadline = self.next_pacing_deadline(now);
     }
 
     pub fn close(&mut self, error_code: u64, reason: impl Into<Vec<u8>>) {
-        let level = if self.one_rtt_keys.is_some() {
+        self.close_with(Some(0), error_code, reason);
+    }
+
+    pub fn close_application(&mut self, error_code: u64, reason: impl Into<Vec<u8>>) {
+        self.close_with(None, error_code, reason);
+    }
+
+    fn close_with(&mut self, frame_type: Option<u64>, error_code: u64, reason: impl Into<Vec<u8>>) {
+        let initial_unsent = self.crypto_sent[Level::Initial.index()] == 0;
+        let level = if initial_unsent {
+            Level::Initial
+        } else if self.one_rtt_keys.is_some() {
             Level::OneRtt
         } else if self.handshake_keys.is_some() {
             Level::Handshake
@@ -530,11 +681,73 @@ impl Connection {
             level,
             ConnectionCloseFrame {
                 error_code,
-                frame_type: Some(0),
+                frame_type,
                 reason: Bytes::from(reason.into()),
             },
         ));
         self.state = State::Closing;
+    }
+
+    fn handle_lost(&mut self, space: usize, lost: &[crate::recovery::LostPacket]) {
+        let now = self.clock;
+        for packet in lost {
+            self.congestion
+                .on_packet_lost(packet.size, packet.time_sent, now);
+            for frame in &packet.frames {
+                self.retransmit.push_back((space, frame.clone()));
+            }
+        }
+    }
+
+    fn amplification_blocked(&self) -> bool {
+        self.role == Role::Server
+            && !self.address_validated
+            && self.bytes_sent.saturating_add(MAX_DATAGRAM_SIZE as u64)
+                > self.bytes_received.saturating_mul(AMPLIFICATION_FACTOR)
+    }
+
+    fn payload_budget(&self, level: Level, ack_only: bool) -> usize {
+        let base = self.max_payload_size();
+        if level != Level::OneRtt || ack_only || self.probe_pending[level.index()] > 0 {
+            return base;
+        }
+        let allowance = usize::try_from(self.congestion.send_allowance()).unwrap_or(usize::MAX);
+        allowance.saturating_sub(self.packet_overhead()).min(base)
+    }
+
+    fn packet_overhead(&self) -> usize {
+        1 + self.remote_cid.map_or(0, |cid| cid.len()) + 4 + TAG_LEN
+    }
+
+    fn next_pacing_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.next_level() != Some(Level::OneRtt) {
+            return None;
+        }
+        let delay = self.congestion.pacing_delay(
+            now,
+            MIN_ONE_RTT_PAYLOAD as u64,
+            self.recovery.rtt().smoothed_rtt(),
+        );
+        (!delay.is_zero()).then_some(now + delay)
+    }
+
+    fn is_ack_only(&self, level: Level) -> bool {
+        let space = level.index();
+        if !self.ack_pending[space] {
+            return false;
+        }
+        if self.probe_pending[space] > 0 || self.retransmit_has(space) {
+            return false;
+        }
+        if level == Level::OneRtt {
+            !self.handshake_done_pending && !self.has_one_rtt_work()
+        } else {
+            self.crypto_send[space].len() <= self.crypto_sent[space]
+        }
+    }
+
+    fn retransmit_has(&self, space: usize) -> bool {
+        self.retransmit.iter().any(|(entry, _)| *entry == space)
     }
 
     fn open_stream(&mut self, direction: Direction) -> Result<StreamId> {
@@ -602,7 +815,7 @@ impl Connection {
             return Ok(());
         }
         if id.initiator() == self.role {
-            return Err(Error::InvalidStream(id.raw()));
+            return Err(Error::StreamState("поток инициирован локально"));
         }
         let index = id.index();
         let (send, recv) = match id.direction() {
@@ -685,7 +898,7 @@ impl Connection {
     fn on_stream_frame(&mut self, frame: StreamFrame) -> Result<()> {
         let id = StreamId::from_raw(frame.stream_id);
         if id.direction() == Direction::Uni && id.is_local(self.role) {
-            return Err(Error::InvalidState("STREAM на локальном uni-потоке"));
+            return Err(Error::StreamState("STREAM на локальном uni-потоке"));
         }
         self.ensure_stream(id)?;
         let (readable, finished) = {
@@ -767,7 +980,7 @@ impl Connection {
     fn on_reset_stream(&mut self, frame: ResetStreamFrame) -> Result<()> {
         let id = StreamId::from_raw(frame.stream_id);
         if id.direction() == Direction::Uni && id.is_local(self.role) {
-            return Err(Error::InvalidState("RESET_STREAM на локальном uni-потоке"));
+            return Err(Error::StreamState("RESET_STREAM на локальном uni-потоке"));
         }
         self.ensure_stream(id)?;
         let delta = {
@@ -802,7 +1015,7 @@ impl Connection {
     fn on_stop_sending(&mut self, frame: StopSendingFrame) -> Result<()> {
         let id = StreamId::from_raw(frame.stream_id);
         if id.direction() == Direction::Uni && !id.is_local(self.role) {
-            return Err(Error::InvalidState("STOP_SENDING на чужом uni-потоке"));
+            return Err(Error::StreamState("STOP_SENDING на чужом uni-потоке"));
         }
         self.ensure_stream(id)?;
         let stream = self
@@ -854,8 +1067,7 @@ impl Connection {
             .and_then(|parameters| parameters.max_udp_payload_size)
             .unwrap_or(MAX_DATAGRAM_SIZE as u64);
         let mtu = usize::try_from(mtu).unwrap_or(MAX_DATAGRAM_SIZE);
-        let overhead = 1 + self.remote_cid.map_or(0, |cid| cid.len()) + 4 + TAG_LEN;
-        mtu.saturating_sub(overhead).max(64)
+        mtu.saturating_sub(self.packet_overhead()).max(64)
     }
 
     fn has_one_rtt_work(&self) -> bool {
@@ -874,20 +1086,21 @@ impl Connection {
         payload: &mut Vec<u8>,
         budget: usize,
         ack_eliciting: &mut bool,
+        frames: &mut Vec<SentFrame>,
     ) -> Result<()> {
-        self.build_flow_control(payload, budget, ack_eliciting)?;
+        self.build_flow_control(payload, budget, ack_eliciting, frames)?;
         let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         for id in &ids {
             if payload.len() >= budget {
                 break;
             }
-            self.build_stream_control(*id, payload, budget, ack_eliciting)?;
+            self.build_stream_control(*id, payload, budget, ack_eliciting, frames)?;
         }
         for id in &ids {
             if payload.len() >= budget {
                 break;
             }
-            self.build_stream_data(*id, payload, budget, ack_eliciting)?;
+            self.build_stream_data(*id, payload, budget, ack_eliciting, frames)?;
         }
         #[cfg(feature = "datagram")]
         self.build_datagrams(payload, budget, ack_eliciting)?;
@@ -899,11 +1112,13 @@ impl Connection {
         payload: &mut Vec<u8>,
         budget: usize,
         ack_eliciting: &mut bool,
+        frames: &mut Vec<SentFrame>,
     ) -> Result<()> {
         if let Some(value) = self.pending_max_data {
             if append_frame(payload, budget, &Frame::MaxData(value))? {
                 self.pending_max_data = None;
                 *ack_eliciting = true;
+                frames.push(SentFrame::MaxData(value));
             }
         }
         for direction in [Direction::Bidi, Direction::Uni] {
@@ -916,6 +1131,10 @@ impl Connection {
                 if append_frame(payload, budget, &frame)? {
                     self.pending_max_streams[index] = None;
                     *ack_eliciting = true;
+                    frames.push(SentFrame::MaxStreams {
+                        direction,
+                        maximum_streams: value,
+                    });
                 }
             }
         }
@@ -934,11 +1153,16 @@ impl Connection {
             }
             self.pending_max_stream_data.remove(&id);
             *ack_eliciting = true;
+            frames.push(SentFrame::MaxStreamData {
+                stream_id: id.raw(),
+                maximum_data: value,
+            });
         }
         if let Some(limit) = self.pending_data_blocked {
             if append_frame(payload, budget, &Frame::DataBlocked(limit))? {
                 self.pending_data_blocked = None;
                 *ack_eliciting = true;
+                frames.push(SentFrame::DataBlocked(limit));
             }
         }
         let blocked: Vec<(StreamId, u64)> = self
@@ -956,6 +1180,10 @@ impl Connection {
             }
             self.pending_stream_data_blocked.remove(&id);
             *ack_eliciting = true;
+            frames.push(SentFrame::StreamDataBlocked {
+                stream_id: id.raw(),
+                stream_data_limit: limit,
+            });
         }
         for direction in [Direction::Bidi, Direction::Uni] {
             let index = direction_index(direction);
@@ -967,6 +1195,10 @@ impl Connection {
                 if append_frame(payload, budget, &frame)? {
                     self.pending_streams_blocked[index] = None;
                     *ack_eliciting = true;
+                    frames.push(SentFrame::StreamsBlocked {
+                        direction,
+                        stream_limit: limit,
+                    });
                 }
             }
         }
@@ -979,6 +1211,7 @@ impl Connection {
         payload: &mut Vec<u8>,
         budget: usize,
         ack_eliciting: &mut bool,
+        frames: &mut Vec<SentFrame>,
     ) -> Result<()> {
         let mut send_closed = false;
         {
@@ -997,19 +1230,29 @@ impl Connection {
                             send.reset_sent = true;
                             send_closed = true;
                             *ack_eliciting = true;
+                            frames.push(SentFrame::ResetStream {
+                                stream_id: id.raw(),
+                                application_error_code: code,
+                                final_size: send.offset,
+                            });
                         }
                     }
                 }
             }
             if let Some(recv) = stream.recv.as_mut() {
                 if recv.stop_pending {
+                    let code = recv.stop_code;
                     let frame = Frame::StopSending(StopSendingFrame {
                         stream_id: id.raw(),
-                        application_error_code: recv.stop_code,
+                        application_error_code: code,
                     });
                     if append_frame(payload, budget, &frame)? {
                         recv.stop_pending = false;
                         *ack_eliciting = true;
+                        frames.push(SentFrame::StopSending {
+                            stream_id: id.raw(),
+                            application_error_code: code,
+                        });
                     }
                 }
             }
@@ -1026,6 +1269,7 @@ impl Connection {
         payload: &mut Vec<u8>,
         budget: usize,
         ack_eliciting: &mut bool,
+        frames: &mut Vec<SentFrame>,
     ) -> Result<()> {
         let Some(stream) = self.streams.get_mut(&id) else {
             return Ok(());
@@ -1057,10 +1301,11 @@ impl Connection {
             chunk -= 1;
         }
         let fin = send.fin && chunk == pending;
+        let data = Bytes::copy_from_slice(&send.buffer[..chunk]);
         let frame = Frame::Stream(StreamFrame {
             stream_id: id.raw(),
             offset,
-            data: Bytes::copy_from_slice(&send.buffer[..chunk]),
+            data: data.clone(),
             fin,
             has_length: true,
         });
@@ -1069,6 +1314,12 @@ impl Connection {
             return Ok(());
         }
         payload.extend_from_slice(&encoded);
+        frames.push(SentFrame::Stream {
+            stream_id: id.raw(),
+            offset,
+            data,
+            fin,
+        });
         send.advance(chunk, fin);
         *ack_eliciting = true;
         let writable = send.write_blocked && send.buffer.len() < MAX_SEND_BUFFER;
@@ -1120,7 +1371,9 @@ impl Connection {
             let keys_ready = level == Level::Initial || self.handshake_keys.is_some();
             if keys_ready
                 && (self.crypto_send[space].len() > self.crypto_sent[space]
-                    || self.ack_pending[space])
+                    || self.ack_pending[space]
+                    || self.probe_pending[space] > 0
+                    || self.retransmit_has(space))
             {
                 return Some(level);
             }
@@ -1128,23 +1381,49 @@ impl Connection {
         if self.one_rtt_keys.is_some()
             && (self.ack_pending[Level::OneRtt.index()]
                 || self.handshake_done_pending
-                || self.has_one_rtt_work())
+                || self.has_one_rtt_work()
+                || self.probe_pending[Level::OneRtt.index()] > 0
+                || self.retransmit_has(Level::OneRtt.index()))
         {
             return Some(Level::OneRtt);
         }
-        self.probe_pending
+        None
     }
 
-    fn build_payload(&mut self, level: Level) -> Result<(Vec<u8>, bool)> {
+    fn build_payload(
+        &mut self,
+        level: Level,
+        budget: usize,
+    ) -> Result<(Vec<u8>, bool, Vec<SentFrame>)> {
         let mut payload = Vec::new();
         let mut ack_eliciting = false;
+        let mut frames = Vec::new();
         let space = level.index();
         if self.ack_pending[space] {
-            if let Some(ack) = ack_frame(&self.received[space]) {
+            if let Some(ack) = self.ack_frame_for(level) {
                 Frame::Ack(ack).encode(&mut payload)?;
             }
             self.ack_pending[space] = false;
         }
+        let queue = std::mem::take(&mut self.retransmit);
+        let mut deferred = VecDeque::new();
+        let mut blocked = false;
+        for (frame_space, frame) in queue {
+            if frame_space != space || blocked {
+                deferred.push_back((frame_space, frame));
+                continue;
+            }
+            let encoded = frame.to_frame().encode_to_vec()?;
+            if payload.len() + encoded.len() > budget {
+                blocked = true;
+                deferred.push_back((frame_space, frame));
+                continue;
+            }
+            payload.extend_from_slice(&encoded);
+            frames.push(frame);
+            ack_eliciting = true;
+        }
+        self.retransmit = deferred;
         let pending = self.crypto_send[space]
             .len()
             .saturating_sub(self.crypto_sent[space]);
@@ -1154,25 +1433,32 @@ impl Connection {
             let data = Bytes::copy_from_slice(&self.crypto_send[space][start..end]);
             Frame::Crypto(CryptoFrame {
                 offset: start as u64,
-                data,
+                data: data.clone(),
             })
             .encode(&mut payload)?;
             self.crypto_sent[space] = end;
             ack_eliciting = true;
+            frames.push(SentFrame::Crypto {
+                offset: start as u64,
+                data,
+            });
         }
         if level == Level::OneRtt && self.handshake_done_pending {
             Frame::HandshakeDone.encode(&mut payload)?;
             self.handshake_done_pending = false;
             ack_eliciting = true;
+            frames.push(SentFrame::HandshakeDone);
         }
         if level == Level::OneRtt && self.state != State::Closing {
-            let budget = self.max_payload_size();
-            self.build_one_rtt_frames(&mut payload, budget, &mut ack_eliciting)?;
+            self.build_one_rtt_frames(&mut payload, budget, &mut ack_eliciting, &mut frames)?;
         }
-        if self.probe_pending == Some(level) {
-            Frame::Ping.encode(&mut payload)?;
-            self.probe_pending = None;
-            ack_eliciting = true;
+        if self.probe_pending[space] > 0 {
+            self.probe_pending[space] = self.probe_pending[space].saturating_sub(1);
+            if !ack_eliciting {
+                Frame::Ping.encode(&mut payload)?;
+                ack_eliciting = true;
+                frames.push(SentFrame::Ping);
+            }
         }
         if let Some((close_level, frame)) = &self.pending_close {
             if *close_level == level {
@@ -1180,16 +1466,36 @@ impl Connection {
                 self.pending_close = None;
             }
         }
-        Ok((payload, ack_eliciting))
+        Ok((payload, ack_eliciting, frames))
     }
 
-    fn build_packet(&mut self, level: Level, mut payload: Vec<u8>) -> Result<Vec<u8>> {
-        if level == Level::OneRtt && payload.len() < MIN_ONE_RTT_PAYLOAD {
+    fn ack_frame_for(&self, level: Level) -> Option<AckFrame> {
+        let space = level.index();
+        let delay = if level == Level::OneRtt {
+            let exponent = self
+                .local_parameters
+                .ack_delay_exponent
+                .unwrap_or(3)
+                .min(20);
+            let elapsed = self.largest_received_time[space].map_or(Duration::ZERO, |time| {
+                self.clock.saturating_duration_since(time)
+            });
+            let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+            micros >> u32::from(exponent)
+        } else {
+            0
+        };
+        ack_frame(&self.received[space], delay)
+    }
+
+    fn build_packet(&mut self, level: Level, mut payload: Vec<u8>) -> Result<(Vec<u8>, u64)> {
+        if payload.len() < MIN_ONE_RTT_PAYLOAD {
             payload.resize(MIN_ONE_RTT_PAYLOAD, 0);
         }
         let space = level.index();
         let number = self.packet_number[space];
         self.packet_number[space] = number.checked_add(1).ok_or(Error::PacketNumberTooLarge)?;
+        self.largest_sent[space] = Some(number);
         let (truncated, number_len) = packet_number::encode(number, self.largest_acked[space])?;
         let remote = self
             .remote_cid
@@ -1230,7 +1536,7 @@ impl Connection {
         };
         packet.extend_from_slice(&payload);
         self.protect(level, &mut packet, layout, number)?;
-        Ok(packet)
+        Ok((packet, number))
     }
 
     fn protect(
@@ -1312,38 +1618,80 @@ impl Connection {
                 largest,
             )?,
         };
+        let first_byte = *packet.first().ok_or(Error::UnexpectedEnd)?;
+        match level {
+            Level::OneRtt => {
+                if first_byte & 0x18 != 0 {
+                    return Err(Error::ProtocolViolation("reserved bits в Short-пакете"));
+                }
+            }
+            Level::Initial | Level::Handshake => {
+                if first_byte & 0x0c != 0 {
+                    return Err(Error::ProtocolViolation("reserved bits в Long-пакете"));
+                }
+            }
+        }
         if !self.received[space].insert(number) {
             return Ok(());
         }
+        if self.role == Role::Server && level != Level::Initial {
+            self.address_validated = true;
+        }
         if self.largest_received[space].is_none_or(|value| number > value) {
             self.largest_received[space] = Some(number);
+            self.largest_received_time[space] = Some(self.clock);
         }
         self.process_frames(level, &plaintext)
     }
 
     fn process_frames(&mut self, level: Level, plaintext: &[u8]) -> Result<()> {
-        let frames = Frame::decode_all(plaintext, &Limits::default())?;
+        if plaintext.is_empty() {
+            return Err(Error::ProtocolViolation("пакет не содержит фреймов"));
+        }
+        let frames = Frame::decode_all(plaintext, &Limits::default()).map_err(|error| {
+            if error == Error::UnexpectedEnd {
+                Error::MalformedFrame("фрейм обрезан")
+            } else {
+                error
+            }
+        })?;
         let space = level.index();
         let mut ack_eliciting = false;
         let mut crypto_received = false;
         for frame in frames {
             match frame {
                 Frame::Padding => {}
-                Frame::Ack(ack) => self.on_ack(space, &ack),
+                Frame::Ack(ack) => self.on_ack(level, &ack)?,
                 Frame::Crypto(frame) => {
+                    if level == Level::OneRtt && self.role == Role::Server {
+                        return Err(Error::TlsHandshakeFailed);
+                    }
                     ack_eliciting = true;
                     let data = self.crypto_recv[space].insert(frame.offset, &frame.data)?;
                     if !data.is_empty() {
+                        if !self.client_hello_checked {
+                            self.client_hello_checked = true;
+                            if client_hello_uses_only_draft_transport_parameters(&data) {
+                                return Err(Error::TlsHandshakeFailed);
+                            }
+                        }
                         self.tls.read_handshake(&data, level)?;
                         crypto_received = true;
                     }
                 }
                 Frame::Ping => ack_eliciting = true,
                 Frame::HandshakeDone => {
-                    ack_eliciting = true;
-                    if self.role == Role::Client {
-                        self.state = State::Established;
+                    if self.role == Role::Server {
+                        return Err(Error::ProtocolViolation("HANDSHAKE_DONE получен сервером"));
                     }
+                    ack_eliciting = true;
+                    self.state = State::Established;
+                }
+                Frame::NewToken(_) => {
+                    if self.role == Role::Server {
+                        return Err(Error::ProtocolViolation("NEW_TOKEN получен сервером"));
+                    }
+                    ack_eliciting = true;
                 }
                 Frame::ConnectionClose(frame) => {
                     self.peer_close = Some(frame);
@@ -1377,6 +1725,9 @@ impl Connection {
                 }
                 Frame::MaxStreams(frame) => {
                     require_one_rtt(level, "MAX_STREAMS")?;
+                    if frame.maximum_streams > crate::transport_params::MAX_STREAMS_LIMIT {
+                        return Err(Error::MalformedFrame("MAX_STREAMS > 2^60"));
+                    }
                     ack_eliciting = true;
                     self.on_max_streams(frame);
                 }
@@ -1388,8 +1739,20 @@ impl Connection {
                     require_one_rtt(level, "STREAM_DATA_BLOCKED")?;
                     ack_eliciting = true;
                 }
-                Frame::StreamsBlocked(_) => {
+                Frame::StreamsBlocked(frame) => {
                     require_one_rtt(level, "STREAMS_BLOCKED")?;
+                    if frame.stream_limit > crate::transport_params::MAX_STREAMS_LIMIT {
+                        return Err(Error::MalformedFrame("STREAMS_BLOCKED > 2^60"));
+                    }
+                    ack_eliciting = true;
+                }
+                Frame::RetireConnectionId(sequence) => {
+                    require_one_rtt(level, "RETIRE_CONNECTION_ID")?;
+                    if sequence >= self.cids_issued {
+                        return Err(Error::ProtocolViolation(
+                            "RETIRE_CONNECTION_ID для невыданного CID",
+                        ));
+                    }
                     ack_eliciting = true;
                 }
                 #[cfg(feature = "datagram")]
@@ -1400,7 +1763,7 @@ impl Connection {
                 }
                 other => {
                     if level != Level::OneRtt {
-                        return Err(Error::MalformedFrame(
+                        return Err(Error::ProtocolViolation(
                             "фрейм недопустим в Initial/Handshake",
                         ));
                     }
@@ -1419,12 +1782,41 @@ impl Connection {
         Ok(())
     }
 
-    fn on_ack(&mut self, space: usize, ack: &AckFrame) {
-        let largest = self.largest_acked[space].unwrap_or(0);
-        if self.largest_acked[space].is_none() || ack.largest_acknowledged > largest {
+    fn on_ack(&mut self, level: Level, ack: &AckFrame) -> Result<()> {
+        let space = level.index();
+        match self.largest_sent[space] {
+            Some(largest) if ack.largest_acknowledged <= largest => {}
+            _ => {
+                return Err(Error::ProtocolViolation(
+                    "ACK подтверждает неотправленный пакет",
+                ))
+            }
+        }
+        let now = self.clock;
+        let exponent = self
+            .peer_parameters
+            .as_ref()
+            .and_then(|parameters| parameters.ack_delay_exponent)
+            .unwrap_or(3);
+        let apply_ack_delay = level == Level::OneRtt;
+        let outcome = self
+            .recovery
+            .on_ack(space, ack, now, apply_ack_delay, exponent);
+        for packet in &outcome.acked {
+            self.congestion
+                .on_packet_acked(packet.size, packet.time_sent, now);
+        }
+        for packet in &outcome.lost {
+            self.congestion
+                .on_packet_lost(packet.size, packet.time_sent, now);
+            for frame in &packet.frames {
+                self.retransmit.push_back((space, frame.clone()));
+            }
+        }
+        if self.largest_acked[space].is_none_or(|current| ack.largest_acknowledged > current) {
             self.largest_acked[space] = Some(ack.largest_acknowledged);
         }
-        self.pto = None;
+        Ok(())
     }
 
     fn pump_tls(&mut self) -> Result<()> {
@@ -1477,11 +1869,26 @@ impl Connection {
             }
         }
         if self.peer_parameters.is_none() {
-            if let Some(parameters) = self.tls.peer_transport_parameters()? {
-                self.send_max_data = parameters.initial_max_data.unwrap_or(0);
-                self.peer_max_streams_bidi = parameters.initial_max_streams_bidi.unwrap_or(0);
-                self.peer_max_streams_uni = parameters.initial_max_streams_uni.unwrap_or(0);
-                self.peer_parameters = Some(parameters);
+            match self.tls.peer_transport_parameters()? {
+                Some(parameters) => {
+                    if self.role == Role::Server {
+                        parameters.validate_client(self.remote_cid.as_ref())?;
+                    }
+                    self.send_max_data = parameters.initial_max_data.unwrap_or(0);
+                    self.peer_max_streams_bidi = parameters.initial_max_streams_bidi.unwrap_or(0);
+                    self.peer_max_streams_uni = parameters.initial_max_streams_uni.unwrap_or(0);
+                    if let Some(max_ack_delay) = parameters.max_ack_delay {
+                        self.recovery
+                            .rtt_mut()
+                            .set_max_ack_delay(Duration::from_millis(max_ack_delay));
+                    }
+                    self.peer_parameters = Some(parameters);
+                }
+                None => {
+                    if self.role == Role::Server && !self.tls.is_handshaking() {
+                        return Err(Error::TlsHandshakeFailed);
+                    }
+                }
             }
         }
         Ok(())
@@ -1506,9 +1913,16 @@ impl CryptoStream {
             return Ok(Vec::new());
         }
         if offset > self.next {
+            if offset - self.next > MAX_CRYPTO_GAP {
+                return Err(Error::CryptoBufferExceeded);
+            }
+            let buffered: usize = self.buffered.values().map(Vec::len).sum();
+            if buffered.saturating_add(data.len()) > MAX_CRYPTO_BUFFER_BYTES {
+                return Err(Error::CryptoBufferExceeded);
+            }
             self.buffered.entry(offset).or_insert_with(|| data.to_vec());
             if self.buffered.len() > MAX_BUFFERED_CRYPTO {
-                return Err(Error::MalformedFrame("слишком много фрагментов CRYPTO"));
+                return Err(Error::CryptoBufferExceeded);
             }
             return Ok(Vec::new());
         }
@@ -1543,11 +1957,70 @@ fn frame_type_is_ack_eliciting(frame: &Frame) -> bool {
     )
 }
 
+fn client_hello_uses_only_draft_transport_parameters(data: &[u8]) -> bool {
+    let Some(body) = client_hello_body(data) else {
+        return false;
+    };
+    let Some(extensions) = client_hello_extensions(body) else {
+        return false;
+    };
+    let mut position = 0usize;
+    let mut has_rfc = false;
+    let mut has_draft = false;
+    while position < extensions.len() {
+        let Some(header) = extensions.get(position..position + 4) else {
+            return false;
+        };
+        let extension_type = u16::from_be_bytes([header[0], header[1]]);
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        position += 4;
+        if extensions.get(position..position + length).is_none() {
+            return false;
+        }
+        position += length;
+        match extension_type {
+            0x0039 => has_rfc = true,
+            0xffa5 => has_draft = true,
+            _ => {}
+        }
+    }
+    has_draft && !has_rfc
+}
+
+fn client_hello_body(data: &[u8]) -> Option<&[u8]> {
+    if data.first() != Some(&0x01) {
+        return None;
+    }
+    let length_bytes = data.get(1..4)?;
+    let length = (usize::from(length_bytes[0]) << 16)
+        | (usize::from(length_bytes[1]) << 8)
+        | usize::from(length_bytes[2]);
+    data.get(4..4 + length)
+}
+
+fn client_hello_extensions(body: &[u8]) -> Option<&[u8]> {
+    let mut position = 2 + 32;
+    let session_id_len = usize::from(*body.get(position)?);
+    position += 1 + session_id_len;
+    let cipher_suites_len = usize::from(read_u16(body, position)?);
+    position += 2 + cipher_suites_len;
+    let compression_len = usize::from(*body.get(position)?);
+    position += 1 + compression_len;
+    let extensions_len = usize::from(read_u16(body, position)?);
+    position += 2;
+    body.get(position..position + extensions_len)
+}
+
+fn read_u16(data: &[u8], position: usize) -> Option<u16> {
+    let bytes = data.get(position..position + 2)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
 fn require_one_rtt(level: Level, name: &'static str) -> Result<()> {
     if level == Level::OneRtt {
         Ok(())
     } else {
-        Err(Error::MalformedFrame(name))
+        Err(Error::ProtocolViolation(name))
     }
 }
 
@@ -1567,7 +2040,7 @@ fn append_frame(payload: &mut Vec<u8>, budget: usize, frame: &Frame) -> Result<b
     Ok(true)
 }
 
-fn ack_frame(received: &BTreeSet<u64>) -> Option<AckFrame> {
+fn ack_frame(received: &BTreeSet<u64>, ack_delay: u64) -> Option<AckFrame> {
     let mut numbers = received.iter().rev();
     let mut largest = *numbers.next()?;
     let mut smallest = largest;
@@ -1584,7 +2057,7 @@ fn ack_frame(received: &BTreeSet<u64>) -> Option<AckFrame> {
     ranges.push(AckRange { smallest, largest });
     Some(AckFrame {
         largest_acknowledged: ranges.first().map_or(0, |range| range.largest),
-        ack_delay: 0,
+        ack_delay,
         ranges,
         ecn: None,
     })
@@ -1641,7 +2114,7 @@ fn protect_rustls(
     let tag = keys
         .packet
         .encrypt_in_place(number, header, payload)
-        .map_err(|error| Error::Tls(error.to_string()))?;
+        .map_err(|_| Error::EncryptionFailed)?;
     packet.extend_from_slice(tag.as_ref());
     let sample_start = layout.header_protection_sample_offset();
     let sample_end = sample_start
@@ -1664,7 +2137,7 @@ fn protect_rustls(
     let number_bytes = rest.get_mut(start..end).ok_or(Error::LengthExceedsPacket)?;
     keys.header
         .encrypt_in_place(&sample, first, number_bytes)
-        .map_err(|error| Error::Tls(error.to_string()))
+        .map_err(|_| Error::EncryptionFailed)
 }
 
 fn unprotect_rustls(
@@ -1692,7 +2165,7 @@ fn unprotect_rustls(
         let number_bytes = rest.get_mut(start..end).ok_or(Error::UnexpectedEnd)?;
         keys.header
             .decrypt_in_place(&sample, first, number_bytes)
-            .map_err(|error| Error::Tls(error.to_string()))?;
+            .map_err(|_| Error::DecryptionFailed)?;
     }
     let first_byte = *packet.first().ok_or(Error::UnexpectedEnd)?;
     let number_len = (first_byte & 0x03) + 1;
@@ -1708,7 +2181,7 @@ fn unprotect_rustls(
     let plaintext = keys
         .packet
         .decrypt_in_place(number, header, payload)
-        .map_err(|error| Error::Tls(error.to_string()))?;
+        .map_err(|_| Error::DecryptionFailed)?;
     Ok((number, plaintext.to_vec()))
 }
 
@@ -1919,6 +2392,48 @@ mod tests {
         assert_eq!(server.alpn_protocol(), Some(b"h3".as_slice()));
     }
 
+    fn client_hello_with_extensions(extensions: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        for (id, data) in extensions {
+            encoded.extend_from_slice(&id.to_be_bytes());
+            encoded.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            encoded.extend_from_slice(data);
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+        body.extend_from_slice(&encoded);
+        let mut message = vec![0x01];
+        message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        message.extend_from_slice(&body);
+        message
+    }
+
+    #[test]
+    fn draft_only_transport_parameters_are_detected() {
+        assert!(client_hello_uses_only_draft_transport_parameters(
+            &client_hello_with_extensions(&[(0xffa5, b"draft")])
+        ));
+        assert!(!client_hello_uses_only_draft_transport_parameters(
+            &client_hello_with_extensions(&[(0x0039, b"rfc")])
+        ));
+        assert!(!client_hello_uses_only_draft_transport_parameters(
+            &client_hello_with_extensions(&[(0x0039, b"rfc"), (0xffa5, b"draft")])
+        ));
+        assert!(!client_hello_uses_only_draft_transport_parameters(&[
+            0x02, 0, 0, 0
+        ]));
+        assert!(!client_hello_uses_only_draft_transport_parameters(&[
+            0x01, 0, 0, 9, 0
+        ]));
+    }
+
     #[test]
     fn alpn_negotiates_http11_when_offered() {
         let (mut client, mut server) = new_pair_with_alpn(&[b"http/1.1"], &[b"h3", b"http/1.1"]);
@@ -2012,7 +2527,7 @@ mod tests {
         for number in [1, 2, 3, 7, 9, 10] {
             received.insert(number);
         }
-        let ack = ack_frame(&received).expect("ack");
+        let ack = ack_frame(&received, 0).expect("ack");
         assert_eq!(ack.largest_acknowledged, 10);
         assert_eq!(
             ack.ranges,
@@ -2031,7 +2546,7 @@ mod tests {
                 },
             ]
         );
-        assert!(ack_frame(&BTreeSet::new()).is_none());
+        assert!(ack_frame(&BTreeSet::new(), 0).is_none());
     }
 
     #[test]
@@ -2463,5 +2978,91 @@ mod tests {
             client.open_bidi(),
             Err(Error::InvalidState("потоки доступны только в Established"))
         );
+    }
+
+    #[test]
+    fn handshake_recovers_after_lost_initial() {
+        let (mut client, mut server) = new_pair();
+        let lost = client
+            .poll_transmit()
+            .expect("client tx")
+            .expect("initial datagram");
+        assert!(lost.len() >= MAX_DATAGRAM_SIZE);
+        let deadline = client.timeout().expect("pto armed");
+        client.on_timeout(deadline);
+        drive(&mut client, &mut server, 40);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+    }
+
+    #[test]
+    fn stream_data_is_retransmitted_after_loss() {
+        let (mut client, mut server) = pair(20);
+        let id = client.open_bidi().expect("open");
+        client.write_stream(id, b"payload", true).expect("write");
+        let lost = client
+            .poll_transmit()
+            .expect("tx")
+            .expect("stream datagram");
+        assert!(!lost.is_empty());
+        let deadline = client.timeout().expect("pto armed");
+        client.on_timeout(deadline);
+        drive(&mut client, &mut server, 20);
+        assert_eq!(server.accept_bidi(), Some(id));
+        let mut buffer = [0u8; 16];
+        let (len, fin) = server.read_stream(id, &mut buffer).expect("read");
+        assert_eq!(&buffer[..len], b"payload");
+        assert!(fin);
+    }
+
+    #[test]
+    fn pto_backoff_doubles_connection_timer() {
+        let (mut client, _server) = new_pair();
+        let _ = client
+            .poll_transmit()
+            .expect("tx")
+            .expect("initial datagram");
+        let first = client.timeout().expect("first pto");
+        let sent_at = client.clock;
+        client.on_timeout(first);
+        let second = client.timeout().expect("second pto");
+        let first_delay = first.saturating_duration_since(sent_at);
+        assert!(first_delay > Duration::ZERO);
+        assert_eq!(second.saturating_duration_since(first), first_delay * 2);
+        assert_eq!(client.pto_count(), 1);
+    }
+
+    #[test]
+    fn anti_amplification_limits_server_before_validation() {
+        let (mut client, mut server) = new_pair();
+        let initial = client
+            .poll_transmit()
+            .expect("tx")
+            .expect("initial datagram");
+        server.receive(&initial).expect("rx initial");
+        assert!(!server.address_validated());
+        let mut sent = 0u64;
+        while let Some(datagram) = server.poll_transmit().expect("server tx") {
+            sent += datagram.len() as u64;
+            client.receive(&datagram).expect("client rx");
+        }
+        assert!(sent > 0);
+        assert_eq!(sent, server.bytes_sent());
+        assert!(sent <= server.bytes_received() * 3);
+        drive(&mut client, &mut server, 30);
+        assert!(server.address_validated());
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+    }
+
+    #[test]
+    fn established_connection_tracks_rtt_and_congestion() {
+        let (client, _server) = pair(20);
+        assert!(client.latest_rtt().is_some());
+        assert!(client.min_rtt().is_some());
+        assert!(client.smoothed_rtt() > Duration::ZERO);
+        assert!(client.rttvar() > Duration::ZERO);
+        assert!(client.congestion_window() >= 12_000);
+        assert_eq!(client.bytes_in_flight(), 0);
     }
 }

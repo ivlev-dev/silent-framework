@@ -13,6 +13,7 @@ use silent_io::Runtime;
 use silent_tls::TlsAcceptor;
 use silent_ws::{Event, Role, WsCodec, WsConfig};
 
+#[derive(Clone, Copy)]
 struct TestService;
 
 impl Service for TestService {
@@ -42,6 +43,30 @@ fn start_tls_server() -> (SocketAddr, CertificateDer<'static>) {
         sender.send(server.local_addr()).unwrap();
         runtime
             .block_on(async move { server.serve(TestService).await })
+            .unwrap()
+            .unwrap();
+    });
+    (receiver.recv().unwrap(), certificate)
+}
+
+fn start_tls_workers(workers: usize) -> (SocketAddr, CertificateDer<'static>) {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let acceptor = TlsAcceptor::from_pem(
+        cert.pem().as_bytes(),
+        signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let certificate = cert.der().clone();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let runtime = Runtime::new().unwrap();
+        let server = HttpServer::bind_reuseport("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .tls(acceptor);
+        sender.send(server.local_addr()).unwrap();
+        runtime
+            .block_on(async move { server.serve_workers(TestService, workers).await })
             .unwrap()
             .unwrap();
     });
@@ -190,4 +215,76 @@ fn serves_websocket_over_tls() {
         events.extend(codec.feed(&chunk).unwrap());
     }
     assert_eq!(events, vec![Event::Text("secure echo".to_string())]);
+}
+
+fn tls_http1(address: SocketAddr, certificate: CertificateDer<'static>) -> String {
+    let (mut stream, mut connection) = tls_client(address, certificate);
+    tls_write(
+        &mut stream,
+        &mut connection,
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    let mut response = Vec::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        connection
+            .read_tls(&mut Cursor::new(&buffer[..read]))
+            .unwrap();
+        connection.process_new_packets().unwrap();
+        loop {
+            let mut chunk = [0_u8; 4096];
+            match connection.reader().read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => response.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("TLS read error: {error}"),
+            }
+        }
+    }
+    String::from_utf8(response).unwrap()
+}
+
+#[test]
+fn serve_workers_serves_tls_http1_and_websocket() {
+    let (address, certificate) = start_tls_workers(4);
+    for _ in 0..16 {
+        let response = tls_http1(address, certificate.clone());
+        assert!(response.contains("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.ends_with("secure hello"), "{response}");
+    }
+
+    for index in 0..8 {
+        let (mut stream, mut connection) = tls_client(address, certificate.clone());
+        let request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        tls_write(&mut stream, &mut connection, request.as_bytes());
+
+        let mut response = Vec::new();
+        while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+            let chunk = tls_read(&mut stream, &mut connection)
+                .expect("TLS server closed during websocket handshake");
+            response.extend_from_slice(&chunk);
+        }
+        let head = String::from_utf8(response).unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 101 Switching Protocols"),
+            "{head}"
+        );
+
+        let mut codec = WsCodec::new(Role::Client, WsConfig::default()).unwrap();
+        let message = format!("worker tls echo {index}");
+        let frame = codec.encode_text(&message).unwrap();
+        tls_write(&mut stream, &mut connection, &frame);
+
+        let mut events = Vec::new();
+        while events.is_empty() {
+            let chunk = tls_read(&mut stream, &mut connection)
+                .expect("TLS server closed before websocket echo");
+            events.extend(codec.feed(&chunk).unwrap());
+        }
+        assert_eq!(events, vec![Event::Text(message)]);
+    }
 }

@@ -11,7 +11,7 @@ mod varint;
 
 pub use connection::{Connection, Http3Connection, Http3Event};
 pub use control::{ControlEvent, ControlStream};
-pub use error::{Error as Http3Error, Result as Http3Result};
+pub use error::{application_error, Error as Http3Error, Result as Http3Result};
 pub use frame::{Frame, FrameType};
 pub use limits::Limits;
 pub use qpack::QpackStreams;

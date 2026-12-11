@@ -22,6 +22,7 @@ use silent_httpd::{
 use silent_io::Runtime;
 use silent_tls::TlsAcceptor;
 
+#[derive(Clone, Copy)]
 struct TestService;
 
 impl Service for TestService {
@@ -523,6 +524,30 @@ fn start_tls_server() -> (SocketAddr, CertificateDer<'static>) {
     (receiver.recv().unwrap(), certificate)
 }
 
+fn start_tls_workers(workers: usize) -> (SocketAddr, CertificateDer<'static>) {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let acceptor = TlsAcceptor::from_pem(
+        cert.pem().as_bytes(),
+        signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let certificate = cert.der().clone();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let runtime = Runtime::new().unwrap();
+        let server = HttpServer::bind_reuseport("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .tls(acceptor);
+        sender.send(server.local_addr()).unwrap();
+        runtime
+            .block_on(async move { server.serve_workers(TestService, workers).await })
+            .unwrap()
+            .unwrap();
+    });
+    (receiver.recv().unwrap(), certificate)
+}
+
 fn tls_client(
     address: SocketAddr,
     certificate: CertificateDer<'static>,
@@ -593,9 +618,7 @@ fn tls_read(stream: &mut TcpStream, connection: &mut ClientConnection) -> Option
     Some(output)
 }
 
-#[test]
-fn tls_alpn_selects_h2() {
-    let (address, certificate) = start_tls_server();
+fn h2_over_tls(address: SocketAddr, certificate: CertificateDer<'static>) -> (u16, Vec<u8>) {
     let (mut stream, mut tls) = tls_client(address, certificate);
     assert_eq!(tls.alpn_protocol(), Some(b"h2".as_slice()));
 
@@ -662,6 +685,23 @@ fn tls_alpn_selects_h2() {
             break;
         }
     }
+    (status, body)
+}
+
+#[test]
+fn tls_alpn_selects_h2() {
+    let (address, certificate) = start_tls_server();
+    let (status, body) = h2_over_tls(address, certificate);
     assert_eq!(status, 200);
     assert_eq!(body, b"hello");
+}
+
+#[test]
+fn tls_alpn_selects_h2_with_workers() {
+    let (address, certificate) = start_tls_workers(4);
+    for _ in 0..16 {
+        let (status, body) = h2_over_tls(address, certificate.clone());
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello");
+    }
 }

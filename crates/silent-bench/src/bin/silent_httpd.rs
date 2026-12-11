@@ -1,11 +1,12 @@
 use std::error::Error;
 
 use bytes::Bytes;
-use silent_bench::config::Endpoint;
+use silent_bench::config::ServerConfig;
 use silent_http::StatusCode;
 use silent_httpd::{HttpServer, Request, Response, Service};
 use silent_io::Runtime;
 
+#[derive(Clone, Copy)]
 struct Hello;
 
 impl Service for Hello {
@@ -17,10 +18,16 @@ impl Service for Hello {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let endpoint = Endpoint::from_env(0)?;
+    let config = ServerConfig::from_env(0)?;
     let runtime = Runtime::new()?;
-    let server = HttpServer::bind(endpoint.socket_addr())?;
+    let address = config.endpoint.socket_addr();
+    let server = if config.workers > 1 {
+        HttpServer::bind_reuseport(address)?
+    } else {
+        HttpServer::bind(address)?
+    };
     println!("listening on {}", server.local_addr());
-    runtime.block_on(async move { server.serve(Hello).await })??;
+    println!("workers={}", config.workers);
+    runtime.block_on(server.serve_workers(Hello, config.workers))??;
     Ok(())
 }

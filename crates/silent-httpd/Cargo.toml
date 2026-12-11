@@ -13,6 +13,7 @@ silent-tls.workspace = true
 silent-ws.workspace = true
 silent-quic.workspace = true
 silent-h3.workspace = true
+silent-dav.workspace = true
 silent-webtransport.workspace = true
 
 [dev-dependencies]

@@ -121,6 +121,7 @@ impl Session {
             Event::Settings { settings } => {
                 connection.send_settings_ack().map_err(io::Error::other)?;
                 apply_encoder_settings(&mut self.encoder, &settings)?;
+                pump(connection, &mut self.responses)?;
             }
             Event::SettingsAck | Event::Priority { .. } => {}
             Event::Headers {
@@ -422,6 +423,9 @@ fn decode_request(
             return Err(RequestError::Malformed);
         }
         if name.eq_ignore_ascii_case(b"te") {
+            if !field.value.trim_ascii().eq_ignore_ascii_case(b"trailers") {
+                return Err(RequestError::Malformed);
+            }
             continue;
         }
         if is_connection_specific(name) {

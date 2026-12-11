@@ -2200,6 +2200,7 @@ dependencies = [
  "bytes",
  "rcgen",
  "rustls",
+ "silent-dav",
  "silent-h3",
  "silent-hpack",
  "silent-http",

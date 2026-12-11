@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::multistatus::Status;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DavError {
     EmptyDocument,
@@ -36,6 +38,22 @@ pub enum DavError {
     DuplicateLockElement,
     EmptyPropertyUpdate,
     InvalidProppatch,
+    InvalidPath,
+    PathTooLong,
+    NotFound,
+    Forbidden,
+    MethodNotAllowed,
+    Conflict,
+    PreconditionFailed,
+    Locked,
+    FailedDependency,
+    ResourceTooLarge,
+    TooManyResources,
+    StorageFull,
+    TooManyDeadProperties,
+    TooManyLocks,
+    InvalidLockToken,
+    InvalidTimeout,
 }
 
 impl DavError {
@@ -75,7 +93,47 @@ impl DavError {
             Self::DuplicateLockElement => "duplicate lock element",
             Self::EmptyPropertyUpdate => "empty property update",
             Self::InvalidProppatch => "invalid PROPPATCH structure",
+            Self::InvalidPath => "invalid DAV path",
+            Self::PathTooLong => "path exceeds limit",
+            Self::NotFound => "resource not found",
+            Self::Forbidden => "operation forbidden",
+            Self::MethodNotAllowed => "method not allowed for resource",
+            Self::Conflict => "conflicting resource state",
+            Self::PreconditionFailed => "precondition failed",
+            Self::Locked => "resource is locked",
+            Self::FailedDependency => "operation failed because a dependency failed",
+            Self::ResourceTooLarge => "resource exceeds size limit",
+            Self::TooManyResources => "too many resources",
+            Self::StorageFull => "storage quota exceeded",
+            Self::TooManyDeadProperties => "too many dead properties",
+            Self::TooManyLocks => "too many active locks",
+            Self::InvalidLockToken => "invalid lock token",
+            Self::InvalidTimeout => "invalid lock timeout",
         }
+    }
+
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::NotFound => Some(404),
+            Self::Forbidden => Some(403),
+            Self::MethodNotAllowed | Self::UnknownMethod => Some(405),
+            Self::Conflict => Some(409),
+            Self::PreconditionFailed => Some(412),
+            Self::Locked => Some(423),
+            Self::FailedDependency => Some(424),
+            Self::PathTooLong => Some(414),
+            Self::ResourceTooLarge
+            | Self::TooManyResources
+            | Self::StorageFull
+            | Self::TooManyDeadProperties
+            | Self::TooManyLocks => Some(507),
+            Self::InvalidPath | Self::InvalidLockToken | Self::InvalidTimeout => Some(400),
+            _ => None,
+        }
+    }
+
+    pub fn status(&self) -> Option<Status> {
+        Status::from_code(self.status_code()?)
     }
 }
 

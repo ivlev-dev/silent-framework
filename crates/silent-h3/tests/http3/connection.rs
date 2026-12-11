@@ -86,7 +86,7 @@ fn connection_unknown_and_push_uni_streams() {
     let mut connection = Connection::new(Limits::default());
     assert_eq!(
         connection.feed_uni_stream(2, &[UniStreamType::Push.code() as u8], false),
-        Err(Http3Error::PushNotAllowed)
+        Err(Http3Error::PushStreamNotAllowed)
     );
     assert!(connection
         .feed_uni_stream(2, &[0x01], false)

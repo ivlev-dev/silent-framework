@@ -214,7 +214,7 @@ impl RequestStream {
                 self.body.extend_from_slice(&frame.payload);
                 Ok(RequestEvent::Data(frame.payload))
             }
-            FrameType::PushPromise | FrameType::DuplicatePush => Err(Error::PushNotAllowed),
+            FrameType::PushPromise | FrameType::DuplicatePush => Err(Error::PushFrameUnexpected),
             FrameType::Unknown(code) => Ok(RequestEvent::Ignored { frame_type: code }),
             other => Err(Error::FrameUnexpected {
                 frame_type: other.code(),

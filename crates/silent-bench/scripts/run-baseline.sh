@@ -12,6 +12,7 @@ REQUESTS="${REQUESTS:-100000}"
 WARMUP="${WARMUP:-1000}"
 RUNS="${RUNS:-1}"
 PIN_CPU="${PIN_CPU:-}"
+WORKERS="${WORKERS:-1}"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT_DIR="${OUT_DIR:-$CRATE_DIR/target/baseline-$STAMP}"
@@ -27,6 +28,9 @@ if [[ -n "$PIN_CPU" ]]; then
     PREFIX=(taskset -c "$PIN_CPU")
   else
     echo "warning: taskset not found, running without CPU pinning" >&2
+  fi
+  if (( WORKERS > 1 )); then
+    echo "warning: WORKERS=$WORKERS pinned to CPU $PIN_CPU by PIN_CPU" >&2
   fi
 fi
 
@@ -51,7 +55,7 @@ run_one() {
     return 1
   fi
 
-  ADDR="$ADDR" PORT="$PORT" "${PREFIX[@]}" "$path" >"$log" 2>"$err" &
+  ADDR="$ADDR" PORT="$PORT" WORKERS="$WORKERS" "${PREFIX[@]}" "$path" >"$log" 2>"$err" &
   local pid=$!
   local addr=""
   for _ in $(seq 1 200); do

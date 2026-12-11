@@ -36,8 +36,9 @@ Hyper добавляет заголовок `date`; на семантику от
 | `CONNECTIONS` | `--connections` | `16` у loadgen | Число keep-alive соединений |
 | `REQUESTS` | `--requests` | `100000` у loadgen | Число измеряемых запросов |
 | `WARMUP` | `--warmup` | `1000` у loadgen | Число прогревочных запросов |
+| `WORKERS` | `--workers` | `1` | Число worker-потоков `silent_httpd`; остальные серверы игнорируют |
 
-Серверы принимают тот же набор флагов, но `CONNECTIONS`, `REQUESTS` и `WARMUP` относятся только к `loadgen` и игнорируются.
+Серверы принимают тот же набор флагов, но `CONNECTIONS`, `REQUESTS` и `WARMUP` относятся только к `loadgen` и игнорируются. `WORKERS` учитывает только `silent_httpd`.
 
 Сервер печатает фактический адрес в stdout:
 
@@ -60,6 +61,15 @@ PORT=18080 ./target/release/hyper_tokio
 ADDR=127.0.0.1 PORT=0 CONNECTIONS=8 REQUESTS=100000 WARMUP=1000 \
   ./target/release/monoio_server
 ```
+
+`silent_httpd` на нескольких ядрах через `SO_REUSEPORT`:
+
+```bash
+ADDR=127.0.0.1 PORT=18080 WORKERS=4 ./target/release/silent_httpd
+./target/release/loadgen --addr 127.0.0.1 --port 18080 --connections 64 --requests 200000 --warmup 2000
+```
+
+Каждый worker создаёт собственный `Runtime` и listener с `SO_REUSEPORT`; ядро распределяет входящие соединения по хешу адресов и портов. Для сравнения с `hyper_tokio` используйте одинаковые `CONNECTIONS`/`REQUESTS` и не привязывайте multi-worker сервер к одному CPU через `PIN_CPU`.
 
 `loadgen` печатает:
 
@@ -100,7 +110,14 @@ CONNECTIONS=8 REQUESTS=200000 WARMUP=2000 RUNS=3 PIN_CPU=2 \
   ./crates/silent-bench/scripts/run-baseline.sh
 ```
 
-Скрипт собирает release, по очереди поднимает `hyper_tokio`, `monoio_server` и `glommio_server`, запускает `loadgen`, снимает пиковый `VmRSS` и складывает логи в `crates/silent-bench/target/baseline-<timestamp>/`.
+Multi-worker `silent_httpd` против `hyper_tokio`:
+
+```bash
+WORKERS=4 CONNECTIONS=64 REQUESTS=200000 WARMUP=2000 RUNS=3 \
+  ./crates/silent-bench/scripts/run-baseline.sh
+```
+
+Скрипт собирает release, по очереди поднимает `hyper_tokio`, `monoio_server`, `glommio_server` и `silent_httpd` (с `WORKERS`), запускает `loadgen`, снимает пиковый `VmRSS` и складывает логи в `crates/silent-bench/target/baseline-<timestamp>/`.
 
 ## Известные ограничения
 
@@ -110,3 +127,5 @@ CONNECTIONS=8 REQUESTS=200000 WARMUP=2000 RUNS=3 PIN_CPU=2 \
 - `loadgen` использует блокирующие потоки: одно соединение — один поток, запросы внутри соединения строго последовательные. Для насыщения нужного числа соединений может потребоваться больше потоков, чем ядер.
 - Loopback упирается в CPU и копирование памяти задолго до сети, поэтому абсолютные RPS не переносятся на реальные сетевые условия.
 - `VmRSS` включает общие страницы, thread stacks и page cache, который процесс успел коснуться; для сравнения аллокаторов нужен дополнительный анализ `smaps_rollup`.
+- `SO_REUSEPORT` распределяет соединения по хешу четвёрки адресов и портов, а не по нагрузке. При малом числе долгоживущих keep-alive соединений (`CONNECTIONS < WORKERS`) часть worker'ов может простаивать; для равномерной загрузки нужно заметно больше соединений, чем worker'ов.
+- При `WORKERS > 1` не используйте `PIN_CPU` для сервера: `taskset` прижмёт все worker-потоки к одному ядру и обесценит замер масштабирования.

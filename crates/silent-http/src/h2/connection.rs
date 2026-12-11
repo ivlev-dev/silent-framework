@@ -5,8 +5,8 @@ use bytes::{Buf, Bytes, BytesMut};
 use crate::h2::error::{H2Error, H2Result};
 use crate::h2::flow::{self, FlowControl};
 use crate::h2::frame::{
-    decode, Frame, FrameHeader, FrameType, GoAwayFrame, HeadersFrame, PingFrame, Priority,
-    PriorityFrame, RstStreamFrame, SettingsFrame, WindowUpdateFrame, FRAME_HEADER_LEN,
+    decode, error_code, Frame, FrameHeader, FrameType, GoAwayFrame, HeadersFrame, PingFrame,
+    Priority, PriorityFrame, RstStreamFrame, SettingsFrame, WindowUpdateFrame, FRAME_HEADER_LEN,
     MAX_STREAM_ID,
 };
 use crate::h2::limits::H2Limits;
@@ -914,11 +914,17 @@ impl Connection {
         if frame.stream_id == 0 {
             self.flow.update_send(frame.increment)?;
         } else if let Some(stream) = self.streams.get_mut(&frame.stream_id) {
-            flow::update(
+            if flow::update(
                 &mut stream.send_window,
                 frame.increment,
                 Some(frame.stream_id),
-            )?;
+            )
+            .is_err()
+            {
+                self.send_rst_stream(frame.stream_id, error_code::FLOW_CONTROL_ERROR)?;
+                self.assign_state(frame.stream_id, StreamState::Closed);
+                return Ok(());
+            }
         } else if frame.stream_id > self.max_seen_stream_id() {
             return Err(H2Error::UnknownStream {
                 stream_id: frame.stream_id,

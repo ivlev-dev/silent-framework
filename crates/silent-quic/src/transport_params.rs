@@ -31,6 +31,7 @@ pub mod id {
 pub const MAX_STREAMS_LIMIT: u64 = 1 << 60;
 pub const MAX_ACK_DELAY_LIMIT: u64 = 1 << 14;
 pub const MIN_MAX_UDP_PAYLOAD_SIZE: u64 = 1200;
+pub const MAX_MAX_UDP_PAYLOAD_SIZE: u64 = 65527;
 pub const MIN_ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
 pub const MAX_ACK_DELAY_EXPONENT: u8 = 20;
 
@@ -143,6 +144,41 @@ impl TransportParameters {
         Ok(buf)
     }
 
+    pub fn validate_client(&self, peer_scid: Option<&ConnectionId>) -> Result<()> {
+        if self.original_destination_connection_id.is_some() {
+            return Err(Error::InvalidTransportParameter(
+                "client не должен присылать original_destination_connection_id",
+            ));
+        }
+        if self.preferred_address.is_some() {
+            return Err(Error::InvalidTransportParameter(
+                "client не должен присылать preferred_address",
+            ));
+        }
+        if self.retry_source_connection_id.is_some() {
+            return Err(Error::InvalidTransportParameter(
+                "client не должен присылать retry_source_connection_id",
+            ));
+        }
+        if self.stateless_reset_token.is_some() {
+            return Err(Error::InvalidTransportParameter(
+                "client не должен присылать stateless_reset_token",
+            ));
+        }
+        let peer_scid = peer_scid.ok_or(Error::InvalidTransportParameter(
+            "неизвестен Source Connection ID клиента",
+        ))?;
+        match &self.initial_source_connection_id {
+            Some(cid) if cid == peer_scid => Ok(()),
+            Some(_) => Err(Error::InvalidTransportParameter(
+                "initial_source_connection_id не совпадает с Source Connection ID",
+            )),
+            None => Err(Error::InvalidTransportParameter(
+                "отсутствует initial_source_connection_id",
+            )),
+        }
+    }
+
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut parameters = Self::default();
         let mut seen = BTreeSet::new();
@@ -193,6 +229,11 @@ impl TransportParameters {
                 if parsed < MIN_MAX_UDP_PAYLOAD_SIZE {
                     return Err(Error::InvalidTransportParameter(
                         "max_udp_payload_size < 1200",
+                    ));
+                }
+                if parsed > MAX_MAX_UDP_PAYLOAD_SIZE {
+                    return Err(Error::InvalidTransportParameter(
+                        "max_udp_payload_size > 65527",
                     ));
                 }
                 self.max_udp_payload_size = Some(parsed);
@@ -297,6 +338,11 @@ impl TransportParameters {
             if value < MIN_MAX_UDP_PAYLOAD_SIZE {
                 return Err(Error::InvalidTransportParameter(
                     "max_udp_payload_size < 1200",
+                ));
+            }
+            if value > MAX_MAX_UDP_PAYLOAD_SIZE {
+                return Err(Error::InvalidTransportParameter(
+                    "max_udp_payload_size > 65527",
                 ));
             }
         }
@@ -599,5 +645,57 @@ mod tests {
             TransportParameters::decode(&encoded).expect("decode"),
             parameters
         );
+    }
+
+    #[test]
+    fn client_parameters_require_matching_source_cid() {
+        let scid = ConnectionId::from_slice(&[1, 2, 3, 4]).expect("cid");
+        let mut parameters = TransportParameters {
+            initial_source_connection_id: Some(scid),
+            ..TransportParameters::default()
+        };
+        assert!(parameters.validate_client(Some(&scid)).is_ok());
+        assert!(parameters
+            .validate_client(Some(&ConnectionId::from_slice(&[9, 9]).expect("cid")))
+            .is_err());
+        parameters.initial_source_connection_id = None;
+        assert!(parameters.validate_client(Some(&scid)).is_err());
+        assert!(parameters.validate_client(None).is_err());
+    }
+
+    #[test]
+    fn client_parameters_reject_server_only_values() {
+        let scid = ConnectionId::empty();
+        for parameters in [
+            TransportParameters {
+                initial_source_connection_id: Some(scid),
+                original_destination_connection_id: Some(scid),
+                ..TransportParameters::default()
+            },
+            TransportParameters {
+                initial_source_connection_id: Some(scid),
+                preferred_address: full().preferred_address,
+                ..TransportParameters::default()
+            },
+            TransportParameters {
+                initial_source_connection_id: Some(scid),
+                retry_source_connection_id: Some(scid),
+                ..TransportParameters::default()
+            },
+            TransportParameters {
+                initial_source_connection_id: Some(scid),
+                stateless_reset_token: Some([0; 16]),
+                ..TransportParameters::default()
+            },
+        ] {
+            assert!(parameters.validate_client(Some(&scid)).is_err());
+        }
+    }
+
+    #[test]
+    fn max_udp_payload_size_upper_bound_is_enforced() {
+        let mut encoded = Vec::new();
+        push_varint_param(&mut encoded, id::MAX_UDP_PAYLOAD_SIZE, 65_528).expect("encode");
+        assert!(TransportParameters::decode(&encoded).is_err());
     }
 }

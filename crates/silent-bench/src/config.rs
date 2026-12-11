@@ -96,7 +96,17 @@ pub struct Endpoint {
 impl Endpoint {
     pub fn from_env(default_port: u16) -> Result<Self, ConfigError> {
         let raw: Vec<String> = env::args().skip(1).collect();
-        let args = Args::parse(&raw, &["addr", "port", "connections", "requests", "warmup"])?;
+        let args = Args::parse(
+            &raw,
+            &[
+                "addr",
+                "port",
+                "connections",
+                "requests",
+                "warmup",
+                "workers",
+            ],
+        )?;
         Self::from_args(&args, default_port)
     }
 
@@ -108,6 +118,33 @@ impl Endpoint {
 
     pub fn socket_addr(self) -> SocketAddr {
         SocketAddr::new(self.addr, self.port)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ServerConfig {
+    pub endpoint: Endpoint,
+    pub workers: usize,
+}
+
+impl ServerConfig {
+    pub fn from_env(default_port: u16) -> Result<Self, ConfigError> {
+        let raw: Vec<String> = env::args().skip(1).collect();
+        let args = Args::parse(&raw, &["addr", "port", "workers"])?;
+        Self::from_args(&args, default_port)
+    }
+
+    pub fn from_args(args: &Args, default_port: u16) -> Result<Self, ConfigError> {
+        let endpoint = Endpoint::from_args(args, default_port)?;
+        let workers: usize = args.typed("workers", "1")?;
+        if workers == 0 {
+            return Err(ConfigError::InvalidValue {
+                name: "workers".to_string(),
+                value: workers.to_string(),
+                reason: "must be greater than zero".to_string(),
+            });
+        }
+        Ok(Self { endpoint, workers })
     }
 }
 
@@ -189,6 +226,22 @@ mod tests {
         let parsed =
             Args::parse(&args(&["--port=70000"]), &["port"]).expect("arguments should parse");
         let error = Endpoint::from_args(&parsed, 0).expect_err("invalid port must fail");
+        assert!(matches!(error, ConfigError::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn parses_server_workers() {
+        let parsed =
+            Args::parse(&args(&["--workers=4"]), &["workers"]).expect("arguments should parse");
+        let config = ServerConfig::from_args(&parsed, 0).expect("server config should parse");
+        assert_eq!(config.workers, 4);
+    }
+
+    #[test]
+    fn rejects_zero_workers() {
+        let parsed =
+            Args::parse(&args(&["--workers=0"]), &["workers"]).expect("arguments should parse");
+        let error = ServerConfig::from_args(&parsed, 0).expect_err("zero workers must fail");
         assert!(matches!(error, ConfigError::InvalidValue { .. }));
     }
 }

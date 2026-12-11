@@ -207,6 +207,18 @@ impl ResponseEncoder {
         Ok(())
     }
 
+    pub fn reset(&mut self, context: RequestContext) {
+        self.context = context;
+        self.scratch.clear();
+        self.queue.clear();
+        self.plan = BodyKind::None;
+        self.send_body = false;
+        self.keep_alive = false;
+        self.started = false;
+        self.finished = false;
+        self.written = 0;
+    }
+
     pub fn write(&mut self, data: Bytes) -> Result<(), HttpError> {
         self.ensure_open()?;
         if data.is_empty() {

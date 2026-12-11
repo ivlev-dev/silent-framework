@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown as StdShutdown, SocketAddr, TcpStream as StdStream};
@@ -406,4 +407,71 @@ fn join_handle_reports_cancelled_task() {
         handle.await
     });
     assert_eq!(result.unwrap().unwrap(), 1);
+}
+
+#[test]
+fn reuseport_listeners_share_port_and_accept_connections() {
+    const LISTENERS: usize = 4;
+    const CONNECTIONS: usize = 256;
+
+    let first = TcpListener::bind_reuseport(loopback(0)).unwrap();
+    let address = first.local_addr();
+    let mut listeners = vec![first];
+    for _ in 1..LISTENERS {
+        let listener = TcpListener::bind_reuseport(address).unwrap();
+        assert_eq!(listener.local_addr(), address);
+        listeners.push(listener);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let counts = Arc::new(Mutex::new(vec![0usize; LISTENERS]));
+    let mut workers = Vec::with_capacity(LISTENERS);
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let stop = Arc::clone(&stop);
+        let counts = Arc::clone(&counts);
+        workers.push(thread::spawn(move || {
+            let runtime = Runtime::new().unwrap();
+            runtime
+                .block_on(async move {
+                    while !stop.load(Ordering::SeqCst) {
+                        let accepted =
+                            silent_io::timeout(Duration::from_millis(50), listener.accept()).await;
+                        match accepted {
+                            Ok(Ok((stream, _))) => {
+                                if let Some(count) = counts.lock().unwrap().get_mut(index) {
+                                    *count += 1;
+                                }
+                                let payload = format!("{index}");
+                                stream.write_all(payload.as_bytes()).await.unwrap();
+                                stream.shutdown(Shutdown::Write).await.unwrap();
+                            }
+                            Ok(Err(_)) => break,
+                            Err(_) => {}
+                        }
+                    }
+                })
+                .unwrap();
+        }));
+    }
+
+    let mut seen = HashSet::new();
+    for _ in 0..CONNECTIONS {
+        let response = client(address, b"ping");
+        let index: usize = std::str::from_utf8(&response).unwrap().parse().unwrap();
+        assert!(index < LISTENERS);
+        seen.insert(index);
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    assert_eq!(
+        seen.len(),
+        LISTENERS,
+        "соединения распределились не по всем listener'ам: {seen:?}"
+    );
+    let total: usize = counts.lock().unwrap().iter().sum();
+    assert_eq!(total, CONNECTIONS);
 }

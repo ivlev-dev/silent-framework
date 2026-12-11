@@ -12,7 +12,7 @@ use silent_quic::{
 use silent_tls::TlsAcceptor;
 
 use crate::h3::{
-    is_request_error, session_error_status, Http3Request, Http3Session, ServerStreams,
+    session_error_code, session_error_status, Http3Request, Http3Session, ServerStreams,
 };
 use crate::server::ServerError;
 use crate::service::{Response, Service};
@@ -297,17 +297,14 @@ impl Entry {
                 requests.extend(items);
                 Ok(true)
             }
-            Err(error) if is_request_error(&error) => {
-                let status = session_error_status(&error);
-                let _ = self.session.respond(raw, &Response::empty(status));
+            Err(error) => {
                 let _ = self
                     .connection
                     .stop_sending(StreamId::from_raw(raw), 0x010c);
                 self.session.discard(raw);
                 self.ended.insert(raw);
-                Ok(false)
+                Err(error.into())
             }
-            Err(error) => Err(error.into()),
         }
     }
 
@@ -406,6 +403,20 @@ impl Entry {
 
     fn is_done(&self) -> bool {
         self.failed || self.connection.state() == State::Draining
+    }
+
+    fn close_session(&mut self, error: &crate::h3::SessionError) {
+        let code = session_error_code(error);
+        self.connection
+            .close_application(code, error.to_string().into_bytes());
+    }
+
+    fn close_quic(&mut self, error: &QuicError) {
+        if error.is_ignorable() {
+            return;
+        }
+        let code = error.transport_code();
+        self.connection.close(code, error.to_string().into_bytes());
     }
 }
 
@@ -517,7 +528,9 @@ impl ConnectionTable {
             return;
         };
         entry.last_activity = Instant::now();
-        let _ = entry.connection.receive(datagram);
+        if let Err(error) = entry.connection.receive(datagram) {
+            entry.close_quic(&error);
+        }
     }
 
     fn create(&mut self, initial_dcid: &[u8], peer: SocketAddr) -> Option<u64> {
@@ -563,7 +576,10 @@ impl ConnectionTable {
                 continue;
             };
             if let Err(error) = entry.drive(service).await {
-                entry.connection.close(1, error.to_string().into_bytes());
+                match error {
+                    DriveError::Quic(error) => entry.close_quic(&error),
+                    DriveError::Session(error) => entry.close_session(&error),
+                }
             }
         }
     }

@@ -628,6 +628,9 @@ fn decode_request(fields: &[Field], limits: &Limits) -> Result<RequestHead, Sess
             return Err(SessionError::Malformed("имя поля в верхнем регистре"));
         }
         if name.eq_ignore_ascii_case(b"te") {
+            if !field.value.eq_ignore_ascii_case(b"trailers") {
+                return Err(SessionError::Malformed("te без trailers"));
+            }
             continue;
         }
         if is_connection_specific(name) {
@@ -665,6 +668,9 @@ fn decode_request(fields: &[Field], limits: &Limits) -> Result<RequestHead, Sess
     } else {
         if !scheme {
             return Err(SessionError::Malformed("нет :scheme"));
+        }
+        if authority.is_none() {
+            return Err(SessionError::Malformed("нет :authority"));
         }
         target.ok_or(SessionError::Malformed("нет :path"))?
     };
@@ -754,15 +760,24 @@ pub(crate) fn session_error_status(error: &SessionError) -> StatusCode {
     }
 }
 
-pub(crate) fn is_request_error(error: &SessionError) -> bool {
-    matches!(
-        error,
+pub(crate) fn session_error_code(error: &SessionError) -> u64 {
+    use silent_h3::application_error as code;
+    match error {
         SessionError::Malformed(_)
-            | SessionError::Http(_)
-            | SessionError::UnknownStream(_)
-            | SessionError::HeadersTooLarge
-            | SessionError::BodyTooLarge
-    )
+        | SessionError::Http(_)
+        | SessionError::HeadersTooLarge
+        | SessionError::BodyTooLarge => code::H3_MESSAGE_ERROR,
+        SessionError::Http3(error) => error.application_code(),
+        SessionError::Qpack(silent_h3::Error::Blocked { .. }) => code::H3_GENERAL_PROTOCOL_ERROR,
+        SessionError::Qpack(_) => code::QPACK_DECOMPRESSION_FAILED,
+        SessionError::NotStarted
+        | SessionError::AlreadyStarted
+        | SessionError::UnknownStream(_)
+        | SessionError::WebTransport(_)
+        | SessionError::SessionLimit
+        | SessionError::StreamLimit
+        | SessionError::DatagramTooLarge => code::H3_GENERAL_PROTOCOL_ERROR,
+    }
 }
 
 #[cfg(test)]
@@ -1034,7 +1049,81 @@ mod tests {
         let error = session
             .feed_stream(0, &headers_bytes(&mut encoder, 0, &fields), true)
             .expect_err("missing path");
-        assert_eq!(error, SessionError::Malformed("нет :path"));
+        assert_eq!(error, SessionError::Malformed("нет :authority"));
+    }
+
+    #[test]
+    fn te_is_accepted_only_with_trailers() {
+        let mut acceptor = session(Limits::default());
+        while acceptor.poll_outbound().is_some() {}
+        let mut encoder = Encoder::new(0);
+        let mut fields = request_fields("GET", "/");
+        fields.push(Field::new("te", "trailers"));
+        let requests = acceptor
+            .feed_stream(0, &headers_bytes(&mut encoder, 0, &fields), true)
+            .expect("te trailers");
+        assert_eq!(requests.len(), 1);
+
+        let mut rejector = session(Limits::default());
+        while rejector.poll_outbound().is_some() {}
+        let mut encoder = Encoder::new(0);
+        let mut fields = request_fields("GET", "/");
+        fields.push(Field::new("te", "gzip"));
+        let error = rejector
+            .feed_stream(4, &headers_bytes(&mut encoder, 4, &fields), true)
+            .expect_err("te gzip");
+        assert_eq!(error, SessionError::Malformed("te без trailers"));
+    }
+
+    #[test]
+    fn authority_is_required_for_non_connect_requests() {
+        let mut session = session(Limits::default());
+        while session.poll_outbound().is_some() {}
+        let mut encoder = Encoder::new(0);
+        let fields = vec![
+            Field::new(":method", "GET"),
+            Field::new(":scheme", "https"),
+            Field::new(":path", "/"),
+        ];
+        let error = session
+            .feed_stream(0, &headers_bytes(&mut encoder, 0, &fields), true)
+            .expect_err("missing authority");
+        assert_eq!(error, SessionError::Malformed("нет :authority"));
+    }
+
+    #[test]
+    fn session_errors_map_to_application_codes() {
+        use silent_h3::application_error as code;
+        assert_eq!(
+            session_error_code(&SessionError::Malformed("x")),
+            code::H3_MESSAGE_ERROR
+        );
+        assert_eq!(
+            session_error_code(&SessionError::Http3(Http3Error::ClosedCriticalStream)),
+            code::H3_CLOSED_CRITICAL_STREAM
+        );
+        assert_eq!(
+            session_error_code(&SessionError::Http3(Http3Error::MissingSettings)),
+            code::H3_MISSING_SETTINGS
+        );
+        assert_eq!(
+            session_error_code(&SessionError::Http3(Http3Error::QpackDecompression(
+                silent_h3::Error::ZeroIncrement
+            ))),
+            code::QPACK_DECOMPRESSION_FAILED
+        );
+        assert_eq!(
+            session_error_code(&SessionError::Http3(Http3Error::QpackEncoderStream(
+                silent_h3::Error::ZeroIncrement
+            ))),
+            code::QPACK_ENCODER_STREAM_ERROR
+        );
+        assert_eq!(
+            session_error_code(&SessionError::Http3(Http3Error::QpackDecoderStream(
+                silent_h3::Error::ZeroIncrement
+            ))),
+            code::QPACK_DECODER_STREAM_ERROR
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(async_fn_in_trait)]
 
+mod dav;
 pub mod h2;
 mod h3;
 mod h3_server;
@@ -11,6 +12,7 @@ mod transport;
 mod websocket;
 mod webtransport;
 
+pub use dav::DavHttpService;
 pub use h2::{select_protocol, Protocol};
 pub use h3::{Http3Request, Http3Session, OutboundFrame, ServerStreams, SessionError};
 pub use h3_server::{Http3Server, H3_PROTOCOL};

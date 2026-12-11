@@ -65,6 +65,48 @@ impl Status {
         Self::coded(424, "Failed Dependency")
     }
 
+    pub fn method_not_allowed() -> Self {
+        Self::coded(405, "Method Not Allowed")
+    }
+
+    pub fn multi_status() -> Self {
+        Self::coded(207, "Multi-Status")
+    }
+
+    pub fn uri_too_long() -> Self {
+        Self::coded(414, "URI Too Long")
+    }
+
+    pub fn insufficient_storage() -> Self {
+        Self::coded(507, "Insufficient Storage")
+    }
+
+    pub fn bad_gateway() -> Self {
+        Self::coded(502, "Bad Gateway")
+    }
+
+    pub fn from_code(code: u16) -> Option<Self> {
+        let reason = match code {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            207 => "Multi-Status",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            412 => "Precondition Failed",
+            414 => "URI Too Long",
+            502 => "Bad Gateway",
+            423 => "Locked",
+            424 => "Failed Dependency",
+            507 => "Insufficient Storage",
+            _ => return None,
+        };
+        Some(Self::coded(code, reason))
+    }
+
     fn coded(code: u16, reason: &'static str) -> Self {
         Self {
             code,
@@ -165,12 +207,12 @@ impl PropStat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DavResponse {
+pub struct MultiStatusResponse {
     pub href: String,
     pub propstats: Vec<PropStat>,
 }
 
-impl DavResponse {
+impl MultiStatusResponse {
     pub fn new(href: impl Into<String>) -> Result<Self> {
         let href = href.into();
         if href.is_empty() || href.chars().any(|ch| ch.is_control()) {
@@ -209,7 +251,7 @@ impl DavResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MultiStatus {
-    pub responses: Vec<DavResponse>,
+    pub responses: Vec<MultiStatusResponse>,
 }
 
 impl MultiStatus {
@@ -217,16 +259,16 @@ impl MultiStatus {
         Self::default()
     }
 
-    pub fn with_response(mut self, response: DavResponse) -> Self {
+    pub fn with_response(mut self, response: MultiStatusResponse) -> Self {
         self.responses.push(response);
         self
     }
 
-    pub fn add(&mut self, response: DavResponse) {
+    pub fn add(&mut self, response: MultiStatusResponse) {
         self.responses.push(response);
     }
 
-    pub fn add_response(&mut self, response: DavResponse) {
+    pub fn add_response(&mut self, response: MultiStatusResponse) {
         self.responses.push(response);
     }
 
@@ -375,7 +417,7 @@ impl Namespaces {
     }
 }
 
-fn write_response(out: &mut String, namespaces: &mut Namespaces, response: &DavResponse) {
+fn write_response(out: &mut String, namespaces: &mut Namespaces, response: &MultiStatusResponse) {
     out.push_str("  <D:response>\n    <D:href>");
     escape_text(out, &response.href);
     out.push_str("</D:href>\n");

@@ -3,7 +3,7 @@ use std::io;
 use bytes::{Bytes, BytesMut};
 use silent_http::{
     BodyKind, Headers, Method, RequestContext, RequestDecoder, RequestHead, ResponseEncoder,
-    ResponseHead, StatusCode,
+    ResponseHead, StatusCode, Version,
 };
 use silent_ws::{
     Extensions, HandshakeOptions, HandshakeRejection, HandshakeRequest, HandshakeResponse, Role,
@@ -21,6 +21,7 @@ pub(crate) async fn serve<T: Transport, S: Service>(
     limits: silent_http::Limits,
 ) -> io::Result<()> {
     let mut decoder = RequestDecoder::with_limits(limits);
+    let mut encoder = ResponseEncoder::new(RequestContext::new(Method::Get, Version::Http11));
     let mut buffer = vec![0_u8; READ_CHUNK];
     let mut pending_head: Option<RequestHead> = None;
     let mut pending_body = Vec::new();
@@ -47,7 +48,7 @@ pub(crate) async fn serve<T: Transport, S: Service>(
             if head.is_connect() {
                 let response =
                     Response::text("tunnel is not supported").status(StatusCode::NOT_IMPLEMENTED);
-                let _ = write_response(transport, &head, response).await;
+                let _ = write_response(transport, &mut encoder, &head, response).await;
                 return Ok(());
             }
             pending_head = Some(head);
@@ -73,7 +74,7 @@ pub(crate) async fn serve<T: Transport, S: Service>(
             if upgrade_requested {
                 let _ = response.headers.append_str("connection", "close");
             }
-            let keep_alive = write_response(transport, &head, response).await?;
+            let keep_alive = write_response(transport, &mut encoder, &head, response).await?;
             if !keep_alive || upgrade_requested {
                 return Ok(());
             }
@@ -180,10 +181,11 @@ async fn write_plain<T: Transport>(
 
 async fn write_response<T: Transport>(
     transport: &mut T,
+    encoder: &mut ResponseEncoder,
     request: &RequestHead,
     response: Response,
 ) -> io::Result<bool> {
-    let mut encoder = ResponseEncoder::new(RequestContext::from_head(request));
+    encoder.reset(RequestContext::from_head(request));
     let mut head = ResponseHead::new(response.status);
     head.headers = response.headers;
     let length = response.body.len() as u64;
