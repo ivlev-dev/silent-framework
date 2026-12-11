@@ -1,6 +1,6 @@
 //! Sans-io QUIC connection и handshake (RFC 9000, RFC 9001).
 
-use crate::cid::ConnectionId;
+use crate::cid::{ConnectionId, ConnectionIdGenerator};
 use crate::congestion::{CongestionController, CongestionControllerKind, CongestionStats};
 use crate::crypto::{retry_tag, verify_retry_tag};
 use crate::crypto::{InitialKeys, PacketProtector, Side};
@@ -8,7 +8,7 @@ use crate::ecn::{EcnCodepoint, EcnConfig, EcnState, EcnValidation};
 use crate::error::{Error, Result};
 use crate::frame::{
     AckFrame, AckRange, ConnectionCloseFrame, CryptoFrame, Direction, EcnCounts, Frame, Limits,
-    MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame, StopSendingFrame,
+    MaxStreamDataFrame, MaxStreamsFrame, NewConnectionIdFrame, ResetStreamFrame, StopSendingFrame,
     StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
 };
 use crate::header::{
@@ -16,6 +16,7 @@ use crate::header::{
     QUIC_VERSION_1,
 };
 use crate::packet_number;
+use crate::path::{NetworkPath, PathState, PATH_CHALLENGE_LEN};
 use crate::recovery::{LossRecovery, SentFrame, SentPacket, TimeoutEvent};
 use crate::retry::{RetryConfig, RetryTokenManager};
 use crate::stream::{Stream, StreamId, StreamWrite, MAX_SEND_BUFFER};
@@ -40,6 +41,24 @@ const MAX_CRYPTO_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_CRYPTO_GAP: u64 = 64 * 1024;
 const MIN_ONE_RTT_PAYLOAD: usize = 32;
 const AMPLIFICATION_FACTOR: u64 = 3;
+const MAX_PENDING_PATH_RESPONSES: usize = 8;
+
+pub type AddressedTransmit = (Vec<u8>, Option<EcnCodepoint>, SocketAddr);
+type InnerTransmit = (Vec<u8>, Option<EcnCodepoint>, Option<SocketAddr>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathAdmission {
+    Active,
+    Adopt,
+    Probe,
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PathFrame {
+    Challenge([u8; PATH_CHALLENGE_LEN]),
+    Response([u8; PATH_CHALLENGE_LEN]),
+}
 #[cfg(feature = "datagram")]
 const MAX_DATAGRAM_QUEUE: usize = 64;
 #[cfg(feature = "datagram")]
@@ -204,6 +223,19 @@ pub struct Connection {
     server_retry: Option<ServerRetryState>,
     pending_retry: Option<Vec<u8>>,
     peer_address: Option<SocketAddr>,
+    active_path: Option<PathState>,
+    probing_path: Option<PathState>,
+    pending_path_responses: VecDeque<([u8; PATH_CHALLENGE_LEN], SocketAddr)>,
+    local_cids: BTreeMap<u64, ConnectionId>,
+    retired_local_cids: BTreeSet<u64>,
+    peer_cids: BTreeMap<u64, ConnectionId>,
+    peer_retire_prior_to: u64,
+    pending_new_cids: VecDeque<NewConnectionIdFrame>,
+    pending_retire_cids: VecDeque<u64>,
+    current_cid_sequence: u64,
+    remote_cid_sequence: u64,
+    cid_generator: Option<ConnectionIdGenerator>,
+    spare_cid_issued: bool,
     tls_server_config: Option<Arc<ServerConfig>>,
     early_data_policy: EarlyDataPolicy,
     zero_rtt_keys: Option<quic::DirectionalKeys>,
@@ -332,7 +364,9 @@ impl Connection {
         )?;
         connection.tls_server_config = Some(config);
         connection.early_data_policy = options.early_data;
-        connection.peer_address = options.peer_address;
+        if let Some(address) = options.peer_address {
+            connection.set_peer_address(address);
+        }
         if let Some(retry) = options.retry {
             connection.server_retry = Some(ServerRetryState {
                 manager: retry.manager(),
@@ -360,6 +394,11 @@ impl Connection {
         let local_max_streams_bidi = parameters.initial_max_streams_bidi.unwrap_or(0);
         let local_max_streams_uni = parameters.initial_max_streams_uni.unwrap_or(0);
         let recv_max_data = parameters.initial_max_data.unwrap_or(0);
+        let cid_generator = if local_cid.is_empty() {
+            None
+        } else {
+            ConnectionIdGenerator::new(cid_seed(&local_cid), local_cid.len()).ok()
+        };
         Ok(Self {
             role,
             state: State::Initial,
@@ -439,6 +478,19 @@ impl Connection {
             server_retry: None,
             pending_retry: None,
             peer_address: None,
+            active_path: None,
+            probing_path: None,
+            pending_path_responses: VecDeque::new(),
+            local_cids: BTreeMap::from([(0, local_cid)]),
+            retired_local_cids: BTreeSet::new(),
+            peer_cids: BTreeMap::new(),
+            peer_retire_prior_to: 0,
+            pending_new_cids: VecDeque::new(),
+            pending_retire_cids: VecDeque::new(),
+            current_cid_sequence: 0,
+            remote_cid_sequence: 0,
+            cid_generator,
+            spare_cid_issued: false,
             tls_server_config: None,
             early_data_policy: EarlyDataPolicy::Disabled,
             zero_rtt_keys: None,
@@ -568,8 +620,101 @@ impl Connection {
         self.early_streams.contains(&id)
     }
 
+    /// Явно задаёт активный адрес пира без PATH_CHALLENGE (single-path режим).
     pub fn set_peer_address(&mut self, address: SocketAddr) {
         self.peer_address = Some(address);
+        let validated = self.address_validated;
+        let now = self.clock;
+        match self.active_path.as_mut() {
+            Some(path) if path.remote() == address => {}
+            Some(_) => {
+                self.active_path = Some(PathState::new(NetworkPath::new(address), validated, now));
+                self.probing_path = None;
+                self.pending_path_responses
+                    .retain(|(_, peer)| *peer == address);
+            }
+            None => {
+                self.active_path = Some(PathState::new(NetworkPath::new(address), validated, now));
+            }
+        }
+    }
+
+    pub fn peer_address(&self) -> Option<SocketAddr> {
+        self.active_path
+            .as_ref()
+            .map(PathState::remote)
+            .or(self.peer_address)
+    }
+
+    pub fn set_local_address(&mut self, address: SocketAddr) {
+        if let Some(path) = self.active_path.as_mut() {
+            path.set_local(Some(address));
+        }
+        if let Some(path) = self.probing_path.as_mut() {
+            path.set_local(Some(address));
+        }
+    }
+
+    pub fn active_path(&self) -> Option<&PathState> {
+        self.active_path.as_ref()
+    }
+
+    pub fn probing_path(&self) -> Option<&PathState> {
+        self.probing_path.as_ref()
+    }
+
+    /// Пакеты с нового адреса отбрасываются при `disable_active_migration`,
+    /// включая NAT rebinding (консервативная политика безопасности).
+    pub fn path_migration_disabled(&self) -> bool {
+        self.peer_parameters
+            .as_ref()
+            .is_some_and(|parameters| parameters.disable_active_migration)
+    }
+
+    pub fn peer_preferred_address(&self) -> Option<&crate::transport_params::PreferredAddress> {
+        self.peer_parameters.as_ref()?.preferred_address.as_ref()
+    }
+
+    pub const fn cids_issued(&self) -> u64 {
+        self.cids_issued
+    }
+
+    pub const fn local_cid_sequence(&self) -> u64 {
+        self.current_cid_sequence
+    }
+
+    pub const fn remote_cid_sequence(&self) -> u64 {
+        self.remote_cid_sequence
+    }
+
+    pub fn retired_local_cids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.retired_local_cids.iter().copied()
+    }
+
+    /// Явно запускает probe нового адреса в Established (RFC 9000 §9).
+    pub fn probe_path(&mut self, address: SocketAddr) -> Result<()> {
+        if self.state != State::Established || self.one_rtt_keys.is_none() {
+            return Err(Error::InvalidState("миграция доступна в Established"));
+        }
+        if self.path_migration_disabled() {
+            return Err(Error::InvalidState("peer запретил активную миграцию"));
+        }
+        if self
+            .active_path
+            .as_ref()
+            .is_some_and(|path| path.remote() == address)
+        {
+            return Ok(());
+        }
+        if self.probing_path.is_some() {
+            return Ok(());
+        }
+        let data = random_path_challenge()?;
+        let now = self.clock;
+        let mut path = PathState::new(NetworkPath::new(address), false, now);
+        path.set_challenge(now, data);
+        self.probing_path = Some(path);
+        Ok(())
     }
 
     pub fn enable_early_data(&mut self, remembered: &TransportParameters) -> Result<()> {
@@ -814,8 +959,7 @@ impl Connection {
     }
 
     pub fn receive_from(&mut self, datagram: &[u8], peer: SocketAddr) -> Result<()> {
-        self.peer_address = Some(peer);
-        self.receive_at(Instant::now(), datagram)
+        self.on_datagram_from_at(Instant::now(), peer, datagram)
     }
 
     pub fn receive_from_at(
@@ -824,8 +968,32 @@ impl Connection {
         datagram: &[u8],
         peer: SocketAddr,
     ) -> Result<()> {
-        self.peer_address = Some(peer);
-        self.receive_at(now, datagram)
+        self.on_datagram_from_at(now, peer, datagram)
+    }
+
+    pub fn on_datagram_from(&mut self, peer: SocketAddr, datagram: &[u8]) -> Result<()> {
+        self.on_datagram_from_at(Instant::now(), peer, datagram)
+    }
+
+    /// Приём датаграммы с адресом источника: новый адрес валидируется через
+    /// PATH_CHALLENGE, активный путь меняется только после PATH_RESPONSE.
+    pub fn on_datagram_from_at(
+        &mut self,
+        now: Instant,
+        peer: SocketAddr,
+        datagram: &[u8],
+    ) -> Result<()> {
+        self.receive_datagram(now, Some(peer), datagram, None)
+    }
+
+    pub fn on_datagram_from_at_with_ecn(
+        &mut self,
+        now: Instant,
+        peer: SocketAddr,
+        datagram: &[u8],
+        ecn: Option<EcnCodepoint>,
+    ) -> Result<()> {
+        self.receive_datagram(now, Some(peer), datagram, ecn)
     }
 
     pub fn on_datagram_received(
@@ -855,6 +1023,16 @@ impl Connection {
         datagram: &[u8],
         ecn: Option<EcnCodepoint>,
     ) -> Result<()> {
+        self.receive_datagram(now, None, datagram, ecn)
+    }
+
+    fn receive_datagram(
+        &mut self,
+        now: Instant,
+        source: Option<SocketAddr>,
+        datagram: &[u8],
+        ecn: Option<EcnCodepoint>,
+    ) -> Result<()> {
         if now > self.clock {
             self.clock = now;
         }
@@ -862,6 +1040,31 @@ impl Connection {
             return Ok(());
         }
         let received_len = datagram.len() as u64;
+        let admission = match source {
+            Some(address) => self.path_admission(address),
+            None => PathAdmission::Active,
+        };
+        if admission == PathAdmission::Reject {
+            return Ok(());
+        }
+        if admission == PathAdmission::Adopt {
+            if let Some(address) = source {
+                self.adopt_path(now, address);
+            }
+        }
+        let outcome = self.process_datagram(datagram, ecn, source);
+        if outcome.is_ok() {
+            self.finish_receive_path(now, source, received_len, admission)?;
+        }
+        outcome
+    }
+
+    fn process_datagram(
+        &mut self,
+        datagram: &[u8],
+        ecn: Option<EcnCodepoint>,
+        source: Option<SocketAddr>,
+    ) -> Result<()> {
         let mut datagram = datagram.to_vec();
         let mut offset = 0;
         while offset < datagram.len() {
@@ -877,12 +1080,7 @@ impl Connection {
                 self.send_retry(&decoded.header)?;
                 break;
             }
-            if let Err(error) = self.validate_retry_token(&decoded.header) {
-                if self.role == Role::Server && !self.address_validated {
-                    self.bytes_received = self.bytes_received.saturating_add(received_len);
-                }
-                return Err(error);
-            }
+            self.validate_retry_token(&decoded.header)?;
             let Some(packet_len) = decoded_packet_length(&decoded, datagram.len() - offset)? else {
                 break;
             };
@@ -892,16 +1090,96 @@ impl Connection {
             if packet_len == 0 || end > datagram.len() {
                 return Err(Error::LengthExceedsPacket);
             }
-            self.process_packet(&mut datagram[offset..end], ecn)?;
+            self.process_packet(&mut datagram[offset..end], ecn, source)?;
             offset = end;
             if self.state == State::Draining {
                 break;
+            }
+        }
+        Ok(())
+    }
+
+    fn path_admission(&self, source: SocketAddr) -> PathAdmission {
+        let Some(active) = self.active_path.as_ref() else {
+            return PathAdmission::Adopt;
+        };
+        if active.remote() == source {
+            return PathAdmission::Active;
+        }
+        if self
+            .probing_path
+            .as_ref()
+            .is_some_and(|path| path.remote() == source)
+        {
+            return PathAdmission::Active;
+        }
+        if self.probing_path.is_some() {
+            return PathAdmission::Reject;
+        }
+        if self.state != State::Established || self.path_migration_disabled() {
+            return PathAdmission::Reject;
+        }
+        PathAdmission::Probe
+    }
+
+    fn adopt_path(&mut self, now: Instant, source: SocketAddr) {
+        self.peer_address = Some(source);
+        let validated = self.address_validated;
+        self.active_path = Some(PathState::new(NetworkPath::new(source), validated, now));
+    }
+
+    fn finish_receive_path(
+        &mut self,
+        now: Instant,
+        source: Option<SocketAddr>,
+        received_len: u64,
+        admission: PathAdmission,
+    ) -> Result<()> {
+        if let Some(address) = source {
+            match admission {
+                PathAdmission::Probe => self.start_probe(now, address, received_len)?,
+                PathAdmission::Active | PathAdmission::Adopt => {
+                    if let Some(path) = self.path_mut(address) {
+                        path.record_received(received_len);
+                    }
+                }
+                PathAdmission::Reject => {}
             }
         }
         if self.role == Role::Server && !self.address_validated {
             self.bytes_received = self.bytes_received.saturating_add(received_len);
         }
         Ok(())
+    }
+
+    fn start_probe(&mut self, now: Instant, address: SocketAddr, received_len: u64) -> Result<()> {
+        if self.probing_path.is_some() {
+            return Ok(());
+        }
+        let data = random_path_challenge()?;
+        let mut path = PathState::new(NetworkPath::new(address), false, now);
+        path.record_received(received_len);
+        path.set_challenge(now, data);
+        self.probing_path = Some(path);
+        Ok(())
+    }
+
+    fn path_mut(&mut self, address: SocketAddr) -> Option<&mut PathState> {
+        if self
+            .active_path
+            .as_ref()
+            .is_some_and(|path| path.remote() == address)
+        {
+            return self.active_path.as_mut();
+        }
+        if self
+            .probing_path
+            .as_ref()
+            .is_some_and(|path| path.remote() == address)
+        {
+            return self.probing_path.as_mut();
+        }
+        None
     }
 
     fn should_send_retry(&self, header: &Header) -> bool {
@@ -987,6 +1265,7 @@ impl Connection {
         };
         state.processed = true;
         self.address_validated = true;
+        self.validate_active_path();
         Ok(())
     }
 
@@ -1060,7 +1339,24 @@ impl Connection {
     pub fn poll_transmit_at(&mut self, now: Instant) -> Result<Option<Vec<u8>>> {
         Ok(self
             .poll_transmit_inner(now, false)?
-            .map(|(datagram, _)| datagram))
+            .map(|(datagram, _, _)| datagram))
+    }
+
+    /// Возвращает датаграмму и адрес получателя (активный или probing путь).
+    pub fn poll_transmit_to(&mut self) -> Result<Option<(Vec<u8>, SocketAddr)>> {
+        self.poll_transmit_to_at(Instant::now())
+    }
+
+    pub fn poll_transmit_to_at(&mut self, now: Instant) -> Result<Option<(Vec<u8>, SocketAddr)>> {
+        if self.next_transmit_address().is_none() {
+            if now > self.clock {
+                self.clock = now;
+            }
+            return Ok(None);
+        }
+        Ok(self
+            .poll_transmit_inner(now, false)?
+            .and_then(|(datagram, _, address)| address.map(|address| (datagram, address))))
     }
 
     pub fn poll_transmit_ecn(&mut self) -> Result<Option<(Vec<u8>, Option<EcnCodepoint>)>> {
@@ -1071,14 +1367,85 @@ impl Connection {
         &mut self,
         now: Instant,
     ) -> Result<Option<(Vec<u8>, Option<EcnCodepoint>)>> {
-        self.poll_transmit_inner(now, true)
+        Ok(self
+            .poll_transmit_inner(now, true)?
+            .map(|(datagram, ecn, _)| (datagram, ecn)))
+    }
+
+    pub fn poll_transmit_to_ecn_at(&mut self, now: Instant) -> Result<Option<AddressedTransmit>> {
+        if self.next_transmit_address().is_none() {
+            if now > self.clock {
+                self.clock = now;
+            }
+            return Ok(None);
+        }
+        Ok(self
+            .poll_transmit_inner(now, true)?
+            .and_then(|(datagram, ecn, address)| address.map(|address| (datagram, ecn, address))))
+    }
+
+    fn next_transmit_address(&self) -> Option<SocketAddr> {
+        if let Some((_, address)) = self.pending_path_responses.front() {
+            return Some(*address);
+        }
+        if let Some(probe) = self.probing_path.as_ref() {
+            if probe.pending_challenge().is_some() {
+                return Some(probe.remote());
+            }
+        }
+        self.active_path.as_ref().map(PathState::remote)
+    }
+
+    fn next_path_work(&self) -> Option<(SocketAddr, PathFrame)> {
+        if let Some((data, address)) = self.pending_path_responses.front() {
+            return Some((*address, PathFrame::Response(*data)));
+        }
+        let probe = self.probing_path.as_ref()?;
+        let data = probe.pending_challenge()?;
+        Some((probe.remote(), PathFrame::Challenge(data)))
+    }
+
+    fn has_path_work(&self) -> bool {
+        self.next_path_work().is_some()
+    }
+
+    fn record_path_sent(&mut self, address: SocketAddr, bytes: u64) {
+        if let Some(path) = self.path_mut(address) {
+            path.record_sent(bytes);
+        }
+    }
+
+    fn path_frame_sent(&mut self, frame: Option<PathFrame>) {
+        let now = self.clock;
+        match frame {
+            Some(PathFrame::Challenge(data)) => {
+                if let Some(probe) = self.probing_path.as_mut() {
+                    if probe.challenge() == Some(data) {
+                        probe.mark_challenge_sent(now);
+                    }
+                }
+            }
+            Some(PathFrame::Response(_)) => {
+                self.pending_path_responses.pop_front();
+            }
+            None => {}
+        }
+    }
+
+    fn probe_deadline(&self) -> Option<Instant> {
+        let probe = self.probing_path.as_ref()?;
+        let pto = self
+            .recovery
+            .rtt()
+            .pto_duration(self.recovery.pto_count(), true);
+        probe.deadline(pto)
     }
 
     fn poll_transmit_inner(
         &mut self,
         now: Instant,
         mark_ecn: bool,
-    ) -> Result<Option<(Vec<u8>, Option<EcnCodepoint>)>> {
+    ) -> Result<Option<InnerTransmit>> {
         if now > self.clock {
             self.clock = now;
         }
@@ -1087,19 +1454,49 @@ impl Connection {
             return Ok(None);
         }
         if let Some(packet) = self.pending_retry.take() {
-            self.bytes_sent = self.bytes_sent.saturating_add(packet.len() as u64);
-            return Ok(Some(self.finish_transmit(packet, mark_ecn)));
+            let size = packet.len() as u64;
+            let destination = self.active_path.as_ref().map(PathState::remote);
+            self.bytes_sent = self.bytes_sent.saturating_add(size);
+            if let Some(address) = destination {
+                self.record_path_sent(address, size);
+            }
+            let (datagram, ecn) = self.finish_transmit(packet, mark_ecn);
+            return Ok(Some((datagram, ecn, destination)));
         }
-        let Some(level) = self.next_level() else {
+        let minimum_packet =
+            (MIN_ONE_RTT_PAYLOAD as u64).saturating_add(self.packet_overhead() as u64);
+        let mut path_work = self.next_path_work();
+        if path_work.is_some_and(|(address, _)| {
+            self.path_allowance(Some(address))
+                .is_some_and(|allowance| allowance < minimum_packet)
+        }) {
+            path_work = None;
+        }
+        let destination = match path_work {
+            Some((address, _)) => Some(address),
+            None => self.active_path.as_ref().map(PathState::remote),
+        };
+        if self.amplification_blocked_for(destination) {
             return Ok(None);
+        }
+        let allowance = self.path_allowance(destination);
+        if allowance.is_some_and(|allowance| allowance < minimum_packet) {
+            return Ok(None);
+        }
+        let level = if path_work.is_some() && self.one_rtt_keys.is_some() {
+            Level::OneRtt
+        } else {
+            match self.next_level() {
+                Some(level) => level,
+                None => return Ok(None),
+            }
         };
         let space = level.index();
-        let ack_only = self.is_ack_only(level);
         let probe = self.probe_pending[space] > 0;
-        if self.amplification_blocked() {
-            return Ok(None);
-        }
-        if !ack_only && level.is_application() && !probe {
+        let path_only =
+            path_work.is_some() && destination != self.active_path.as_ref().map(PathState::remote);
+        let ack_only = path_work.is_none() && self.is_ack_only(level);
+        if !path_only && path_work.is_none() && !ack_only && level.is_application() && !probe {
             let minimum = MIN_ONE_RTT_PAYLOAD as u64;
             if !self.congestion.can_send(minimum) {
                 return Ok(None);
@@ -1112,11 +1509,24 @@ impl Connection {
                 return Ok(None);
             }
         }
-        let budget = self.payload_budget(level, ack_only);
-        if !ack_only && budget < MIN_ONE_RTT_PAYLOAD.min(self.max_payload_size()) {
+        let budget = if path_work.is_some() || path_only {
+            self.max_payload_size()
+        } else {
+            self.payload_budget(level, ack_only)
+        };
+        let budget = match allowance {
+            Some(allowance) => {
+                let capped = allowance.saturating_sub(self.packet_overhead() as u64);
+                budget.min(usize::try_from(capped).unwrap_or(usize::MAX))
+            }
+            None => budget,
+        };
+        if !ack_only && !path_only && budget < MIN_ONE_RTT_PAYLOAD.min(self.max_payload_size()) {
             return Ok(None);
         }
-        let (payload, ack_eliciting, frames) = self.build_payload(level, budget)?;
+        let path_frame = path_work.map(|(_, frame)| frame);
+        let (payload, ack_eliciting, frames, path_sent) =
+            self.build_payload(level, budget, path_frame, path_only)?;
         if payload.is_empty() {
             return Ok(None);
         }
@@ -1124,6 +1534,12 @@ impl Connection {
         let (packet, number) = self.build_packet(level, payload)?;
         let size = packet.len();
         self.bytes_sent = self.bytes_sent.saturating_add(size as u64);
+        if let Some(address) = destination {
+            self.record_path_sent(address, size as u64);
+        }
+        if path_sent {
+            self.path_frame_sent(path_frame);
+        }
         if closing && self.pending_close.is_none() {
             self.state = State::Draining;
         }
@@ -1133,7 +1549,8 @@ impl Connection {
             self.congestion.on_packet_sent(size);
         }
         self.pacing_deadline = self.next_pacing_deadline(now);
-        Ok(Some(self.finish_transmit(packet, mark_ecn)))
+        let (datagram, ecn) = self.finish_transmit(packet, mark_ecn);
+        Ok(Some((datagram, ecn, destination)))
     }
 
     fn finish_transmit(
@@ -1153,12 +1570,14 @@ impl Connection {
         if self.state == State::Draining {
             return None;
         }
-        let recovery = self.recovery.timer();
-        match (recovery, self.pacing_deadline) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
-            (None, None) => None,
+        let mut deadline = self.recovery.timer();
+        if let Some(pacing) = self.pacing_deadline {
+            deadline = Some(deadline.map_or(pacing, |value| value.min(pacing)));
         }
+        if let Some(probe) = self.probe_deadline() {
+            deadline = Some(deadline.map_or(probe, |value| value.min(probe)));
+        }
+        deadline
     }
 
     pub fn on_timeout(&mut self, now: Instant) {
@@ -1170,6 +1589,7 @@ impl Connection {
             return;
         }
         self.pacing_deadline = None;
+        let probe_deadline = self.probe_deadline();
         match self.recovery.on_timeout(now) {
             Some(TimeoutEvent::Loss { space, lost }) => {
                 self.handle_lost(space, &lost);
@@ -1185,6 +1605,13 @@ impl Connection {
                 }
             }
             None => {}
+        }
+        if probe_deadline.is_some_and(|deadline| now >= deadline) {
+            let Some(probe) = self.probing_path.take() else {
+                return;
+            };
+            self.pending_path_responses
+                .retain(|(_, address)| *address != probe.remote());
         }
         self.pacing_deadline = self.next_pacing_deadline(now);
     }
@@ -1230,11 +1657,49 @@ impl Connection {
         }
     }
 
-    fn amplification_blocked(&self) -> bool {
-        self.role == Role::Server
-            && !self.address_validated
-            && self.bytes_sent.saturating_add(MAX_DATAGRAM_SIZE as u64)
-                > self.bytes_received.saturating_mul(AMPLIFICATION_FACTOR)
+    fn amplification_blocked_for(&self, destination: Option<SocketAddr>) -> bool {
+        if self.role != Role::Server {
+            return false;
+        }
+        let path = destination.and_then(|address| {
+            self.active_path
+                .as_ref()
+                .filter(|path| path.remote() == address)
+                .or_else(|| {
+                    self.probing_path
+                        .as_ref()
+                        .filter(|path| path.remote() == address)
+                })
+        });
+        match path {
+            Some(_) => false,
+            None => {
+                !self.address_validated
+                    && self.bytes_sent.saturating_add(MAX_DATAGRAM_SIZE as u64)
+                        > self.bytes_received.saturating_mul(AMPLIFICATION_FACTOR)
+            }
+        }
+    }
+
+    fn path_allowance(&self, destination: Option<SocketAddr>) -> Option<u64> {
+        let address = destination?;
+        let path = self
+            .active_path
+            .as_ref()
+            .filter(|path| path.remote() == address)
+            .or_else(|| {
+                self.probing_path
+                    .as_ref()
+                    .filter(|path| path.remote() == address)
+            })?;
+        if path.validated() {
+            return None;
+        }
+        Some(
+            path.bytes_received()
+                .saturating_mul(AMPLIFICATION_FACTOR)
+                .saturating_sub(path.bytes_sent()),
+        )
     }
 
     fn payload_budget(&self, level: Level, ack_only: bool) -> usize {
@@ -1264,6 +1729,9 @@ impl Connection {
 
     fn is_ack_only(&self, level: Level) -> bool {
         let space = level.index();
+        if self.has_path_work() {
+            return false;
+        }
         if !self.ack_pending[space] {
             return false;
         }
@@ -1625,6 +2093,8 @@ impl Connection {
             || !self.pending_stream_data_blocked.is_empty()
             || self.pending_streams_blocked.iter().any(Option::is_some)
             || !self.send_datagrams.is_empty()
+            || !self.pending_new_cids.is_empty()
+            || !self.pending_retire_cids.is_empty()
             || self.streams.values().any(Stream::has_send_work)
     }
 
@@ -1929,6 +2399,7 @@ impl Connection {
             && (self.ack_pending[Level::OneRtt.index()]
                 || self.handshake_done_pending
                 || self.has_one_rtt_work()
+                || self.has_path_work()
                 || self.probe_pending[Level::OneRtt.index()] > 0
                 || self.retransmit_has(Level::OneRtt.index()))
         {
@@ -1952,7 +2423,9 @@ impl Connection {
         &mut self,
         level: Level,
         budget: usize,
-    ) -> Result<(Vec<u8>, bool, Vec<SentFrame>)> {
+        path_frame: Option<PathFrame>,
+        path_only: bool,
+    ) -> Result<(Vec<u8>, bool, Vec<SentFrame>, bool)> {
         let mut payload = Vec::new();
         let mut ack_eliciting = false;
         let mut frames = Vec::new();
@@ -1963,68 +2436,118 @@ impl Connection {
             }
             self.ack_pending[space] = false;
         }
-        let queue = std::mem::take(&mut self.retransmit);
-        let mut deferred = VecDeque::new();
-        let mut blocked = false;
-        for (frame_space, frame) in queue {
-            if frame_space != space || blocked {
-                deferred.push_back((frame_space, frame));
-                continue;
+        let mut path_sent = false;
+        if level == Level::OneRtt {
+            if let Some(frame) = path_frame {
+                let frame = match frame {
+                    PathFrame::Challenge(data) => Frame::PathChallenge(data),
+                    PathFrame::Response(data) => Frame::PathResponse(data),
+                };
+                let encoded = frame.encode_to_vec()?;
+                if payload.len() + encoded.len() <= budget {
+                    payload.extend_from_slice(&encoded);
+                    ack_eliciting = true;
+                    path_sent = true;
+                }
             }
-            let encoded = frame.to_frame().encode_to_vec()?;
+        }
+        if !path_only {
+            let queue = std::mem::take(&mut self.retransmit);
+            let mut deferred = VecDeque::new();
+            let mut blocked = false;
+            for (frame_space, frame) in queue {
+                if frame_space != space || blocked {
+                    deferred.push_back((frame_space, frame));
+                    continue;
+                }
+                let encoded = frame.to_frame().encode_to_vec()?;
+                if payload.len() + encoded.len() > budget {
+                    blocked = true;
+                    deferred.push_back((frame_space, frame));
+                    continue;
+                }
+                payload.extend_from_slice(&encoded);
+                frames.push(frame);
+                ack_eliciting = true;
+            }
+            self.retransmit = deferred;
+            let pending = self.crypto_send[space]
+                .len()
+                .saturating_sub(self.crypto_sent[space]);
+            if pending > 0 && level != Level::ZeroRtt {
+                let start = self.crypto_sent[space];
+                let end = start + MAX_CRYPTO_CHUNK.min(pending);
+                let data = Bytes::copy_from_slice(&self.crypto_send[space][start..end]);
+                Frame::Crypto(CryptoFrame {
+                    offset: start as u64,
+                    data: data.clone(),
+                })
+                .encode(&mut payload)?;
+                self.crypto_sent[space] = end;
+                ack_eliciting = true;
+                frames.push(SentFrame::Crypto {
+                    offset: start as u64,
+                    data,
+                });
+            }
+            if level == Level::OneRtt && self.handshake_done_pending {
+                Frame::HandshakeDone.encode(&mut payload)?;
+                self.handshake_done_pending = false;
+                ack_eliciting = true;
+                frames.push(SentFrame::HandshakeDone);
+            }
+            if level == Level::OneRtt {
+                self.build_cid_control(&mut payload, budget, &mut ack_eliciting, &mut frames)?;
+            }
+            if level.is_application() && self.state != State::Closing {
+                self.build_one_rtt_frames(&mut payload, budget, &mut ack_eliciting, &mut frames)?;
+            }
+            if self.probe_pending[space] > 0 {
+                self.probe_pending[space] = self.probe_pending[space].saturating_sub(1);
+                if !ack_eliciting {
+                    Frame::Ping.encode(&mut payload)?;
+                    ack_eliciting = true;
+                    frames.push(SentFrame::Ping);
+                }
+            }
+            if let Some((close_level, frame)) = &self.pending_close {
+                if *close_level == level {
+                    Frame::ConnectionClose(frame.clone()).encode(&mut payload)?;
+                    self.pending_close = None;
+                }
+            }
+        }
+        Ok((payload, ack_eliciting, frames, path_sent))
+    }
+
+    fn build_cid_control(
+        &mut self,
+        payload: &mut Vec<u8>,
+        budget: usize,
+        ack_eliciting: &mut bool,
+        frames: &mut Vec<SentFrame>,
+    ) -> Result<()> {
+        while let Some(frame) = self.pending_new_cids.front().cloned() {
+            let encoded = Frame::NewConnectionId(frame.clone()).encode_to_vec()?;
             if payload.len() + encoded.len() > budget {
-                blocked = true;
-                deferred.push_back((frame_space, frame));
-                continue;
+                break;
             }
             payload.extend_from_slice(&encoded);
-            frames.push(frame);
-            ack_eliciting = true;
+            *ack_eliciting = true;
+            frames.push(SentFrame::NewConnectionId(frame));
+            self.pending_new_cids.pop_front();
         }
-        self.retransmit = deferred;
-        let pending = self.crypto_send[space]
-            .len()
-            .saturating_sub(self.crypto_sent[space]);
-        if pending > 0 && level != Level::ZeroRtt {
-            let start = self.crypto_sent[space];
-            let end = start + MAX_CRYPTO_CHUNK.min(pending);
-            let data = Bytes::copy_from_slice(&self.crypto_send[space][start..end]);
-            Frame::Crypto(CryptoFrame {
-                offset: start as u64,
-                data: data.clone(),
-            })
-            .encode(&mut payload)?;
-            self.crypto_sent[space] = end;
-            ack_eliciting = true;
-            frames.push(SentFrame::Crypto {
-                offset: start as u64,
-                data,
-            });
-        }
-        if level == Level::OneRtt && self.handshake_done_pending {
-            Frame::HandshakeDone.encode(&mut payload)?;
-            self.handshake_done_pending = false;
-            ack_eliciting = true;
-            frames.push(SentFrame::HandshakeDone);
-        }
-        if level.is_application() && self.state != State::Closing {
-            self.build_one_rtt_frames(&mut payload, budget, &mut ack_eliciting, &mut frames)?;
-        }
-        if self.probe_pending[space] > 0 {
-            self.probe_pending[space] = self.probe_pending[space].saturating_sub(1);
-            if !ack_eliciting {
-                Frame::Ping.encode(&mut payload)?;
-                ack_eliciting = true;
-                frames.push(SentFrame::Ping);
+        while let Some(sequence) = self.pending_retire_cids.front().copied() {
+            let encoded = Frame::RetireConnectionId(sequence).encode_to_vec()?;
+            if payload.len() + encoded.len() > budget {
+                break;
             }
+            payload.extend_from_slice(&encoded);
+            *ack_eliciting = true;
+            frames.push(SentFrame::RetireConnectionId(sequence));
+            self.pending_retire_cids.pop_front();
         }
-        if let Some((close_level, frame)) = &self.pending_close {
-            if *close_level == level {
-                Frame::ConnectionClose(frame.clone()).encode(&mut payload)?;
-                self.pending_close = None;
-            }
-        }
-        Ok((payload, ack_eliciting, frames))
+        Ok(())
     }
 
     fn ack_frame_for(&self, level: Level) -> Option<AckFrame> {
@@ -2241,7 +2764,12 @@ impl Connection {
         Ok(())
     }
 
-    fn process_packet(&mut self, packet: &mut [u8], ecn: Option<EcnCodepoint>) -> Result<()> {
+    fn process_packet(
+        &mut self,
+        packet: &mut [u8],
+        ecn: Option<EcnCodepoint>,
+        source: Option<SocketAddr>,
+    ) -> Result<()> {
         let decoded = Header::decode(packet, self.local_cid.len())?;
         let level = match decoded.header.packet_type() {
             PacketType::Initial => Level::Initial,
@@ -2328,12 +2856,13 @@ impl Connection {
         }
         if self.role == Role::Server && matches!(level, Level::Handshake | Level::OneRtt) {
             self.address_validated = true;
+            self.validate_active_path();
         }
         if self.largest_received[space].is_none_or(|value| number > value) {
             self.largest_received[space] = Some(number);
             self.largest_received_time[space] = Some(self.clock);
         }
-        let result = self.process_frames(level, &plaintext);
+        let result = self.process_frames(level, &plaintext, source);
         if result.is_ok() {
             self.record_ecn(level, ecn);
         }
@@ -2359,7 +2888,12 @@ impl Connection {
         }
     }
 
-    fn process_frames(&mut self, level: Level, plaintext: &[u8]) -> Result<()> {
+    fn process_frames(
+        &mut self,
+        level: Level,
+        plaintext: &[u8],
+        source: Option<SocketAddr>,
+    ) -> Result<()> {
         if plaintext.is_empty() {
             return Err(Error::ProtocolViolation("пакет не содержит фреймов"));
         }
@@ -2477,22 +3011,28 @@ impl Connection {
                         ));
                     }
                     ack_eliciting = true;
+                    self.retire_local_cid(sequence);
+                }
+                Frame::NewConnectionId(frame) => {
+                    require_one_rtt(level, "NEW_CONNECTION_ID")?;
+                    ack_eliciting = true;
+                    self.on_new_connection_id(frame)?;
+                }
+                Frame::PathChallenge(data) => {
+                    require_one_rtt(level, "PATH_CHALLENGE")?;
+                    ack_eliciting = true;
+                    self.on_path_challenge(data, source);
+                }
+                Frame::PathResponse(data) => {
+                    require_one_rtt(level, "PATH_RESPONSE")?;
+                    ack_eliciting = true;
+                    self.on_path_response(data, source);
                 }
                 #[cfg(feature = "datagram")]
                 Frame::Datagram(frame) => {
                     require_application(level, "DATAGRAM")?;
                     ack_eliciting = true;
                     self.on_datagram(frame)?;
-                }
-                other => {
-                    if level != Level::OneRtt {
-                        return Err(Error::ProtocolViolation(
-                            "фрейм недопустим на этом уровне шифрования",
-                        ));
-                    }
-                    if frame_type_is_ack_eliciting(&other) {
-                        ack_eliciting = true;
-                    }
                 }
             }
         }
@@ -2503,6 +3043,184 @@ impl Connection {
             self.pump_tls()?;
         }
         Ok(())
+    }
+
+    fn validate_active_path(&mut self) {
+        if let Some(path) = self.active_path.as_mut() {
+            path.set_validated();
+        }
+    }
+
+    fn on_new_connection_id(&mut self, frame: NewConnectionIdFrame) -> Result<()> {
+        if frame.retire_prior_to > frame.sequence_number {
+            return Err(Error::ProtocolViolation(
+                "retire_prior_to больше sequence_number",
+            ));
+        }
+        if frame.connection_id.is_empty() {
+            return Err(Error::ProtocolViolation("пустой NEW_CONNECTION_ID"));
+        }
+        if let Some(existing) = self.peer_cids.get(&frame.sequence_number) {
+            if *existing != frame.connection_id {
+                return Err(Error::ProtocolViolation(
+                    "повторный NEW_CONNECTION_ID с другим CID",
+                ));
+            }
+            return Ok(());
+        }
+        if frame.retire_prior_to > self.peer_retire_prior_to {
+            self.peer_retire_prior_to = frame.retire_prior_to;
+            let retired: Vec<u64> = self
+                .peer_cids
+                .range(..frame.retire_prior_to)
+                .map(|(sequence, _)| *sequence)
+                .collect();
+            for sequence in retired {
+                self.peer_cids.remove(&sequence);
+                if sequence != self.remote_cid_sequence {
+                    self.pending_retire_cids.push_back(sequence);
+                }
+            }
+            if self.remote_cid_sequence < frame.retire_prior_to {
+                let previous = self.remote_cid_sequence;
+                self.remote_cid = Some(frame.connection_id);
+                self.remote_cid_sequence = frame.sequence_number;
+                self.pending_retire_cids.push_back(previous);
+            }
+        }
+        self.peer_cids
+            .insert(frame.sequence_number, frame.connection_id);
+        Ok(())
+    }
+
+    fn retire_local_cid(&mut self, sequence: u64) {
+        if self.local_cids.remove(&sequence).is_some() || sequence < self.cids_issued {
+            self.retired_local_cids.insert(sequence);
+        }
+        if self.current_cid_sequence == sequence {
+            if let Some((&next_sequence, &next_cid)) = self.local_cids.iter().next() {
+                self.local_cid = next_cid;
+                self.current_cid_sequence = next_sequence;
+            }
+        }
+        self.pending_new_cids
+            .retain(|frame| frame.sequence_number != sequence);
+    }
+
+    fn on_path_challenge(&mut self, data: [u8; PATH_CHALLENGE_LEN], source: Option<SocketAddr>) {
+        let address = source.or_else(|| self.active_path.as_ref().map(PathState::remote));
+        let Some(address) = address else {
+            return;
+        };
+        if self.pending_path_responses.len() >= MAX_PENDING_PATH_RESPONSES {
+            return;
+        }
+        if !self.pending_path_responses.contains(&(data, address)) {
+            self.pending_path_responses.push_back((data, address));
+        }
+    }
+
+    fn on_path_response(&mut self, data: [u8; PATH_CHALLENGE_LEN], source: Option<SocketAddr>) {
+        let Some(probe) = self.probing_path.as_ref() else {
+            return;
+        };
+        if probe.challenge() != Some(data) {
+            return;
+        }
+        if source.is_some_and(|address| address != probe.remote()) {
+            return;
+        }
+        self.complete_migration();
+    }
+
+    fn complete_migration(&mut self) {
+        let Some(mut path) = self.probing_path.take() else {
+            return;
+        };
+        let remote = path.remote();
+        path.set_validated();
+        self.active_path = Some(path);
+        self.peer_address = Some(remote);
+        self.address_validated = true;
+        self.pending_path_responses
+            .retain(|(_, address)| *address == remote);
+        self.congestion.reset();
+        self.recovery.reset_rtt();
+        self.ecn.reset();
+        self.ecn_feedback = false;
+        self.pacing_deadline = None;
+        self.rotate_local_cid();
+        self.rotate_remote_cid();
+    }
+
+    fn rotate_local_cid(&mut self) {
+        let sequence = self.cids_issued;
+        let Some(generator) = self.cid_generator.as_mut() else {
+            return;
+        };
+        let connection_id = generator.generate();
+        self.cids_issued = self.cids_issued.saturating_add(1);
+        let previous = self.current_cid_sequence;
+        self.local_cid = connection_id;
+        self.current_cid_sequence = sequence;
+        self.local_cids.clear();
+        self.local_cids.insert(sequence, connection_id);
+        if previous != sequence {
+            self.retired_local_cids.insert(previous);
+        }
+        self.pending_new_cids
+            .retain(|frame| frame.sequence_number >= sequence);
+        self.pending_new_cids.push_back(NewConnectionIdFrame {
+            sequence_number: sequence,
+            retire_prior_to: sequence,
+            connection_id,
+            stateless_reset_token: stateless_reset_token(&connection_id, sequence),
+        });
+    }
+
+    fn rotate_remote_cid(&mut self) {
+        let Some((&sequence, &connection_id)) = self
+            .peer_cids
+            .iter()
+            .find(|(sequence, _)| **sequence > self.remote_cid_sequence)
+        else {
+            return;
+        };
+        self.peer_cids.remove(&sequence);
+        let previous = self.remote_cid_sequence;
+        self.remote_cid = Some(connection_id);
+        self.remote_cid_sequence = sequence;
+        if previous != sequence {
+            self.pending_retire_cids.push_back(previous);
+        }
+    }
+
+    fn ensure_spare_cid(&mut self) {
+        if self.spare_cid_issued || self.local_cid.is_empty() {
+            return;
+        }
+        let limit = self
+            .peer_parameters
+            .as_ref()
+            .and_then(|parameters| parameters.active_connection_id_limit)
+            .unwrap_or(2);
+        if limit <= self.local_cids.len() as u64 {
+            return;
+        }
+        self.spare_cid_issued = true;
+        let sequence = self.cids_issued;
+        let Some(generator) = self.cid_generator.as_mut() else {
+            return;
+        };
+        let connection_id = generator.generate();
+        self.cids_issued = self.cids_issued.saturating_add(1);
+        self.local_cids.insert(sequence, connection_id);
+        self.pending_new_cids.push_back(NewConnectionIdFrame {
+            sequence_number: sequence,
+            retire_prior_to: 0,
+            connection_id,
+            stateless_reset_token: stateless_reset_token(&connection_id, sequence),
+        });
     }
 
     fn on_ack(&mut self, level: Level, ack: &AckFrame) -> Result<()> {
@@ -2668,8 +3386,41 @@ impl Connection {
                 }
             }
         }
+        if self.state == State::Established && !was_established {
+            self.ensure_spare_cid();
+        }
         Ok(())
     }
+}
+
+fn cid_seed(cid: &ConnectionId) -> [u8; 32] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(cid.as_slice());
+    context.update(b"silent-quic cid");
+    let digest = context.finish();
+    let mut seed = [0_u8; 32];
+    seed.copy_from_slice(digest.as_ref());
+    seed
+}
+
+fn stateless_reset_token(cid: &ConnectionId, sequence: u64) -> [u8; 16] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(cid.as_slice());
+    context.update(&sequence.to_le_bytes());
+    context.update(b"silent-quic reset");
+    let digest = context.finish();
+    let mut token = [0_u8; 16];
+    token.copy_from_slice(&digest.as_ref()[..16]);
+    token
+}
+
+fn random_path_challenge() -> Result<[u8; PATH_CHALLENGE_LEN]> {
+    use ring::rand::SecureRandom;
+    let mut data = [0_u8; PATH_CHALLENGE_LEN];
+    ring::rand::SystemRandom::new()
+        .fill(&mut data)
+        .map_err(|_| Error::InvalidCryptoKey("не удалось получить PATH_CHALLENGE"))?;
+    Ok(data)
 }
 
 #[derive(Default)]
@@ -2725,13 +3476,6 @@ impl CryptoStream {
         }
         Ok(contiguous)
     }
-}
-
-fn frame_type_is_ack_eliciting(frame: &Frame) -> bool {
-    !matches!(
-        frame,
-        Frame::Padding | Frame::Ack(_) | Frame::ConnectionClose(_)
-    )
 }
 
 fn client_hello_uses_only_draft_transport_parameters(data: &[u8]) -> bool {
@@ -3249,6 +3993,80 @@ mod tests {
         }
     }
 
+    fn addressed_pair(
+        client_parameters: TransportParameters,
+        server_parameters: TransportParameters,
+        client_config: ConnectionConfig,
+        server_config: ConnectionConfig,
+    ) -> (Connection, Connection, SocketAddr, SocketAddr) {
+        let (client_tls, server_tls) = configs_with_alpn(&[b"h3"], &[b"h3"]);
+        let initial_dcid = cid(&[9, 10, 11, 12]);
+        let client_address: SocketAddr = "127.0.0.1:51000".parse().expect("client addr");
+        let server_address: SocketAddr = "127.0.0.1:4433".parse().expect("server addr");
+        let mut client = Connection::new_client_with_config(
+            client_tls,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[1, 2, 3, 4]),
+            initial_dcid,
+            client_parameters,
+            client_config,
+        )
+        .expect("client");
+        let mut server = Connection::new_server_with_config(
+            server_tls,
+            cid(&[5, 6, 7, 8]),
+            initial_dcid,
+            server_parameters,
+            ServerOptions::default(),
+            server_config,
+        )
+        .expect("server");
+        client.set_peer_address(server_address);
+        server.set_peer_address(client_address);
+        drive_addressed(&mut client, &mut server, client_address, server_address, 80);
+        (client, server, client_address, server_address)
+    }
+
+    fn drive_addressed(
+        client: &mut Connection,
+        server: &mut Connection,
+        client_address: SocketAddr,
+        server_address: SocketAddr,
+        max_rounds: usize,
+    ) {
+        let start = Instant::now();
+        for round in 0..max_rounds {
+            let now = start + Duration::from_millis(round as u64);
+            let mut progress = false;
+            while let Some((datagram, ecn, address)) =
+                client.poll_transmit_to_ecn_at(now).expect("tx")
+            {
+                assert_eq!(address, server_address);
+                server
+                    .on_datagram_from_at_with_ecn(
+                        now,
+                        client_address,
+                        &datagram,
+                        ecn.or(Some(EcnCodepoint::NotEct)),
+                    )
+                    .expect("server rx");
+                progress = true;
+            }
+            while let Some((datagram, ecn, address)) =
+                server.poll_transmit_to_ecn_at(now).expect("tx")
+            {
+                assert_eq!(address, client_address);
+                client
+                    .on_datagram_from_at_with_ecn(now, server_address, &datagram, ecn)
+                    .expect("client rx");
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
     fn pair(max_rounds: usize) -> (Connection, Connection) {
         let (mut client, mut server) = new_pair();
         drive(&mut client, &mut server, max_rounds);
@@ -3493,7 +4311,7 @@ mod tests {
         .encode_to_vec()
         .expect("encode");
         assert_eq!(
-            server.process_frames(Level::ZeroRtt, &frame),
+            server.process_frames(Level::ZeroRtt, &frame, None),
             Err(Error::ProtocolViolation("CRYPTO в 0-RTT"))
         );
     }
@@ -4412,5 +5230,400 @@ mod tests {
         assert!(server.ecn_counts().ce >= 1);
         assert!(client.congestion_window() < before);
         assert_eq!(client.congestion_window(), client.slow_start_threshold());
+    }
+
+    fn new_client_address(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn start_migration(
+        client: &mut Connection,
+        server: &mut Connection,
+        server_address: SocketAddr,
+        new_client: SocketAddr,
+        now: Instant,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let id = client.open_bidi().expect("open");
+        client.write_stream(id, data, false).expect("write");
+        let (packet, address) = client
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("datagram");
+        assert_eq!(address, server_address);
+        let received = packet.len() as u64;
+        server
+            .on_datagram_from_at(now, new_client, &packet)
+            .expect("server rx");
+        assert_eq!(
+            server.probing_path().expect("probe").bytes_received(),
+            received
+        );
+        packet
+    }
+
+    fn complete_migration(
+        client: &mut Connection,
+        server: &mut Connection,
+        server_address: SocketAddr,
+        new_client: SocketAddr,
+        now: Instant,
+    ) {
+        let (challenge, address) = server
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("challenge");
+        assert_eq!(address, new_client);
+        client
+            .on_datagram_from_at(now, server_address, &challenge)
+            .expect("client rx challenge");
+        let (response, address) = client
+            .poll_transmit_to_at(now + Duration::from_millis(1))
+            .expect("tx")
+            .expect("response");
+        assert_eq!(address, server_address);
+        server
+            .on_datagram_from_at(now + Duration::from_millis(1), new_client, &response)
+            .expect("server rx response");
+    }
+
+    #[test]
+    fn nat_rebinding_keeps_cid_and_validates_new_address() {
+        let (mut client, mut server, _old_client, server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        let client_cid = client.local_cid();
+        assert_eq!(server.remote_cid(), Some(client_cid));
+        let new_client = new_client_address(51008);
+        let now = Instant::now() + Duration::from_secs(1);
+        let packet = start_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            new_client,
+            now,
+            b"rebinding",
+        );
+        assert_eq!(client.local_cid(), client_cid);
+        assert_eq!(server.remote_cid(), Some(client_cid));
+        assert_eq!(server.probing_path().expect("probe").remote(), new_client);
+        assert!(!packet.is_empty());
+        complete_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            new_client,
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(server.active_path().expect("active").remote(), new_client);
+        assert!(server.active_path().expect("active").validated());
+    }
+
+    fn drain_addressed(
+        client: &mut Connection,
+        server: &mut Connection,
+        client_address: SocketAddr,
+        server_address: SocketAddr,
+        now: Instant,
+    ) {
+        for _ in 0..10 {
+            let mut progress = false;
+            while let Some((datagram, address)) =
+                server.poll_transmit_to_at(now).expect("server tx")
+            {
+                assert_eq!(address, client_address);
+                client
+                    .on_datagram_from_at(now, server_address, &datagram)
+                    .expect("client rx");
+                progress = true;
+            }
+            while let Some((datagram, address)) =
+                client.poll_transmit_to_at(now).expect("client tx")
+            {
+                assert_eq!(address, server_address);
+                server
+                    .on_datagram_from_at(now, client_address, &datagram)
+                    .expect("server rx");
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn path_migration_validates_new_address_and_resets_path_state() {
+        let (mut client, mut server, old_client, server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig {
+                congestion_controller: CongestionControllerKind::NewReno,
+                ecn: EcnConfig::Enabled,
+            },
+            ConnectionConfig {
+                congestion_controller: CongestionControllerKind::NewReno,
+                ecn: EcnConfig::Enabled,
+            },
+        );
+        let new_client = new_client_address(51001);
+        let old_local_cid = server.local_cid();
+        let old_remote_cid = server.remote_cid();
+        let old_sequence = server.local_cid_sequence();
+        let old_remote_sequence = server.remote_cid_sequence();
+        assert!(server.ecn_state().is_active());
+        let now = Instant::now() + Duration::from_secs(1);
+        let packet = start_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            new_client,
+            now,
+            b"migration",
+        );
+        assert_eq!(server.active_path().expect("active").remote(), old_client);
+        assert_eq!(server.peer_address(), Some(old_client));
+        assert!(!packet.is_empty());
+        complete_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            new_client,
+            now + Duration::from_millis(1),
+        );
+        let path = server.active_path().expect("active");
+        assert_eq!(path.remote(), new_client);
+        assert!(path.validated());
+        assert!(server.probing_path().is_none());
+        assert_eq!(server.peer_address(), Some(new_client));
+        assert_eq!(server.congestion_window(), 12_000);
+        assert_eq!(server.slow_start_threshold(), u64::MAX);
+        assert_eq!(server.bytes_in_flight(), 0);
+        assert!(server.latest_rtt().is_none());
+        assert!(server.min_rtt().is_none());
+        assert_eq!(server.ecn_state(), EcnState::Testing);
+        assert_ne!(server.local_cid(), old_local_cid);
+        assert!(server.local_cid_sequence() > old_sequence);
+        assert_ne!(server.remote_cid(), old_remote_cid);
+        assert!(server.remote_cid_sequence() > old_remote_sequence);
+        assert!(server
+            .retired_local_cids()
+            .any(|sequence| sequence == old_sequence));
+        drain_addressed(
+            &mut client,
+            &mut server,
+            new_client,
+            server_address,
+            now + Duration::from_millis(2),
+        );
+        assert!(client.retired_local_cids().any(|sequence| sequence == 0));
+        assert_eq!(client.local_cid_sequence(), 1);
+        assert_eq!(server.remote_cid_sequence(), 1);
+    }
+
+    #[test]
+    fn path_challenge_from_peer_is_echoed_without_migration() {
+        let (_client, mut server, client_address, _server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        let data = [11, 22, 33, 44, 55, 66, 77, 88];
+        let active = server.active_path().expect("active").remote();
+        let frame = Frame::PathChallenge(data).encode_to_vec().expect("frame");
+        server
+            .process_frames(Level::OneRtt, &frame, Some(client_address))
+            .expect("challenge");
+        assert_eq!(
+            server.pending_path_responses.front(),
+            Some(&(data, client_address))
+        );
+        assert_eq!(server.active_path().expect("active").remote(), active);
+        assert!(server.probing_path().is_none());
+    }
+
+    #[test]
+    fn path_response_with_wrong_data_does_not_validate_probe() {
+        let (mut client, mut server, old_client, server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        let new_client = new_client_address(51002);
+        let now = Instant::now() + Duration::from_secs(1);
+        start_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            new_client,
+            now,
+            b"probe",
+        );
+        let frame = Frame::PathResponse([0; 8]).encode_to_vec().expect("frame");
+        server
+            .process_frames(Level::OneRtt, &frame, Some(new_client))
+            .expect("response");
+        assert_eq!(server.active_path().expect("active").remote(), old_client);
+        assert!(server.probing_path().is_some());
+    }
+
+    #[test]
+    fn probe_timeout_abandons_migration() {
+        let (mut client, mut server, old_client, server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        let new_client = new_client_address(51003);
+        let now = Instant::now() + Duration::from_secs(1);
+        start_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            new_client,
+            now,
+            b"timeout",
+        );
+        let (_, address) = server
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("challenge");
+        assert_eq!(address, new_client);
+        server.on_timeout(now + Duration::from_secs(10));
+        assert!(server.probing_path().is_none());
+        assert_eq!(server.active_path().expect("active").remote(), old_client);
+        assert_eq!(server.peer_address(), Some(old_client));
+    }
+
+    #[test]
+    fn disable_active_migration_rejects_new_address() {
+        let mut client_parameters = transport_parameters();
+        client_parameters.disable_active_migration = true;
+        let (mut client, mut server, old_client, server_address) = addressed_pair(
+            client_parameters,
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        assert!(server.path_migration_disabled());
+        let new_client = new_client_address(51004);
+        let now = Instant::now() + Duration::from_secs(1);
+        let id = client.open_bidi().expect("open");
+        client.write_stream(id, b"disabled", false).expect("write");
+        let (packet, address) = client
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("datagram");
+        assert_eq!(address, server_address);
+        server
+            .on_datagram_from_at(now, new_client, &packet)
+            .expect("rejected path");
+        assert!(server.probing_path().is_none());
+        assert_eq!(server.active_path().expect("active").remote(), old_client);
+        server
+            .on_datagram_from_at(now + Duration::from_millis(1), old_client, &packet)
+            .expect("old path rx");
+        let mut buffer = [0_u8; 16];
+        let (length, _) = server
+            .read_stream(cid_stream(&server), &mut buffer)
+            .expect("read");
+        assert_eq!(&buffer[..length], b"disabled");
+    }
+
+    fn cid_stream(server: &Connection) -> StreamId {
+        let mut ids: Vec<StreamId> = server.streams.keys().copied().collect();
+        ids.sort();
+        *ids.first().expect("stream")
+    }
+
+    #[test]
+    fn anti_amplification_limits_new_path_until_validation() {
+        let (mut client, mut server, _old_client, server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        let new_client = new_client_address(51005);
+        let now = Instant::now() + Duration::from_secs(1);
+        start_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            new_client,
+            now,
+            b"amplify",
+        );
+        let received = server.probing_path().expect("probe").bytes_received();
+        let mut sent = 0_u64;
+        for round in 0..10u64 {
+            let Some((datagram, address)) = server
+                .poll_transmit_to_at(now + Duration::from_millis(round))
+                .expect("tx")
+            else {
+                break;
+            };
+            if address == new_client {
+                sent += datagram.len() as u64;
+            }
+        }
+        assert!(sent > 0);
+        assert!(sent <= received * 3);
+    }
+
+    #[test]
+    fn second_probe_is_ignored_while_one_is_pending() {
+        let (mut client, mut server, _old_client, server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        let first = new_client_address(51006);
+        let second = new_client_address(51007);
+        let now = Instant::now() + Duration::from_secs(1);
+        let packet = start_migration(
+            &mut client,
+            &mut server,
+            server_address,
+            first,
+            now,
+            b"first",
+        );
+        assert_eq!(server.probing_path().expect("probe").remote(), first);
+        server
+            .on_datagram_from_at(now + Duration::from_millis(1), second, &packet)
+            .expect("second address");
+        assert_eq!(server.probing_path().expect("probe").remote(), first);
+    }
+
+    #[test]
+    fn garbage_path_frames_do_not_panic() {
+        let (_client, mut server, client_address, _server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        let active = server.active_path().expect("active").remote();
+        for data in [[0_u8; 8], [0xff; 8], [1, 2, 3, 4, 5, 6, 7, 8]] {
+            let response = Frame::PathResponse(data).encode_to_vec().expect("frame");
+            server
+                .process_frames(Level::OneRtt, &response, Some(client_address))
+                .expect("response");
+            let challenge = Frame::PathChallenge(data).encode_to_vec().expect("frame");
+            server
+                .process_frames(Level::OneRtt, &challenge, Some(client_address))
+                .expect("challenge");
+        }
+        assert_eq!(server.active_path().expect("active").remote(), active);
+        assert!(server.probing_path().is_none());
+        assert!(server.pending_path_responses.len() <= MAX_PENDING_PATH_RESPONSES);
     }
 }

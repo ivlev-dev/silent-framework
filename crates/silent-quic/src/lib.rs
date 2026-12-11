@@ -69,6 +69,7 @@ pub mod error;
 pub mod frame;
 pub mod header;
 pub mod packet_number;
+pub mod path;
 pub mod protection;
 pub mod recovery;
 pub mod retry;
@@ -83,7 +84,8 @@ pub use congestion::{
     NewReno, Pacer, MAX_CONGESTION_WINDOW,
 };
 pub use connection::{
-    Connection, ConnectionConfig, ConnectionEvent, EarlyDataPolicy, Role, ServerOptions, State,
+    AddressedTransmit, Connection, ConnectionConfig, ConnectionEvent, EarlyDataPolicy, Role,
+    ServerOptions, State,
 };
 pub use crypto::{
     client_initial_secret, derive_initial, hkdf_expand, hkdf_expand_label, hkdf_extract,
@@ -97,6 +99,7 @@ pub use header::{
     DecodedHeader, Header, LongHeader, LongHeaderKind, PacketLayout, PacketType, RetryHeader,
     ShortHeader, VersionNegotiationHeader, QUIC_VERSION_1, RETRY_INTEGRITY_TAG_LEN,
 };
+pub use path::{NetworkPath, PathState};
 pub use protection::{Algorithm, HeaderProtectionKey};
 pub use recovery::{
     AckOutcome, AckedPacket, LossRecovery, LostPacket, RttEstimator, SentFrame, SentPacket,

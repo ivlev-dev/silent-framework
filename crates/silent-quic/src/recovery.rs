@@ -2,8 +2,9 @@
 
 use crate::error::Result;
 use crate::frame::{
-    AckFrame, CryptoFrame, Direction, Frame, MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame,
-    StopSendingFrame, StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
+    AckFrame, CryptoFrame, Direction, Frame, MaxStreamDataFrame, MaxStreamsFrame,
+    NewConnectionIdFrame, ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamFrame,
+    StreamsBlockedFrame,
 };
 use bytes::Bytes;
 use std::collections::BTreeMap;
@@ -58,6 +59,8 @@ pub enum SentFrame {
     },
     HandshakeDone,
     Ping,
+    NewConnectionId(NewConnectionIdFrame),
+    RetireConnectionId(u64),
 }
 
 impl SentFrame {
@@ -127,6 +130,8 @@ impl SentFrame {
             }),
             Self::HandshakeDone => Frame::HandshakeDone,
             Self::Ping => Frame::Ping,
+            Self::NewConnectionId(frame) => Frame::NewConnectionId(frame.clone()),
+            Self::RetireConnectionId(sequence) => Frame::RetireConnectionId(*sequence),
         }
     }
 
@@ -320,6 +325,14 @@ impl LossRecovery {
 
     pub fn rtt_mut(&mut self) -> &mut RttEstimator {
         &mut self.rtt
+    }
+
+    pub fn reset_rtt(&mut self) {
+        let max_ack_delay = self.rtt.max_ack_delay();
+        self.rtt = RttEstimator::new();
+        self.rtt.set_max_ack_delay(max_ack_delay);
+        self.pto_count = 0;
+        self.pto_anchor = None;
     }
 
     pub const fn pto_count(&self) -> u32 {

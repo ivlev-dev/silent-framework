@@ -213,6 +213,10 @@ impl EcnValidation {
     pub fn fail(&mut self) {
         self.state = EcnState::Failed;
     }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.config);
+    }
 }
 
 impl EcnCounts {
