@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub enum Level {
     Initial,
     Handshake,
+    ZeroRtt,
     OneRtt,
 }
 
@@ -19,15 +20,19 @@ impl Level {
         match self {
             Self::Initial => 0,
             Self::Handshake => 1,
-            Self::OneRtt => 2,
+            Self::ZeroRtt | Self::OneRtt => 2,
         }
+    }
+
+    pub const fn is_application(self) -> bool {
+        matches!(self, Self::ZeroRtt | Self::OneRtt)
     }
 
     pub(crate) const fn space(self) -> Space {
         match self {
             Self::Initial => Space::Initial,
             Self::Handshake => Space::Handshake,
-            Self::OneRtt => Space::ApplicationData,
+            Self::ZeroRtt | Self::OneRtt => Space::ApplicationData,
         }
     }
 }
@@ -85,6 +90,23 @@ impl Session {
 
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.connection.alpn_protocol()
+    }
+
+    pub fn zero_rtt_keys(&self) -> Option<quic::DirectionalKeys> {
+        self.connection.zero_rtt_keys()
+    }
+
+    pub fn early_data_accepted(&self) -> Option<bool> {
+        match &self.connection {
+            quic::Connection::Client(connection) => Some(connection.is_early_data_accepted()),
+            quic::Connection::Server(_) => None,
+        }
+    }
+
+    pub fn reject_early_data(&mut self) {
+        if let quic::Connection::Server(connection) = &mut self.connection {
+            connection.reject_early_data();
+        }
     }
 
     pub fn peer_transport_parameters(&self) -> Result<Option<TransportParameters>> {

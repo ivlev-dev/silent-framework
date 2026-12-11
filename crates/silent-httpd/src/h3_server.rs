@@ -4,10 +4,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use silent_http::StatusCode;
 use silent_io::UdpSocket;
 use silent_quic::{
-    Connection, ConnectionEvent, ConnectionId, ConnectionIdGenerator, Error as QuicError, Header,
-    PacketType, State, StreamId, TransportParameters,
+    Connection, ConnectionEvent, ConnectionId, ConnectionIdGenerator, EarlyDataPolicy,
+    Error as QuicError, Header, PacketType, RetryConfig, ServerOptions, State, StreamId,
+    TransportParameters,
 };
 use silent_tls::TlsAcceptor;
 
@@ -36,6 +38,8 @@ pub struct Http3Server {
     max_connections: usize,
     idle_timeout: Duration,
     webtransport: Option<WebTransportSetup>,
+    early_data: EarlyDataPolicy,
+    retry: Option<RetryConfig>,
 }
 
 impl fmt::Debug for Http3Server {
@@ -46,6 +50,7 @@ impl fmt::Debug for Http3Server {
             .field("max_connections", &self.max_connections)
             .field("idle_timeout", &self.idle_timeout)
             .field("webtransport", &self.webtransport)
+            .field("early_data", &self.early_data)
             .finish()
     }
 }
@@ -59,7 +64,19 @@ impl Http3Server {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             webtransport: None,
+            early_data: EarlyDataPolicy::Disabled,
+            retry: None,
         })
+    }
+
+    pub fn early_data(mut self, policy: EarlyDataPolicy) -> Self {
+        self.early_data = policy;
+        self
+    }
+
+    pub fn retry(mut self, config: RetryConfig) -> Self {
+        self.retry = Some(config);
+        self
     }
 
     pub fn webtransport(mut self, handler: Arc<dyn WebTransportService>) -> Self {
@@ -109,10 +126,19 @@ impl Http3Server {
             max_connections,
             idle_timeout,
             webtransport,
+            early_data,
+            retry,
         } = self;
         let tls = tls.with_alpn(&[H3_PROTOCOL]);
-        let mut table =
-            ConnectionTable::new(tls, limits, max_connections, idle_timeout, webtransport)?;
+        let mut table = ConnectionTable::new(
+            tls,
+            limits,
+            max_connections,
+            idle_timeout,
+            webtransport,
+            early_data,
+            retry,
+        )?;
         let mut buffer = vec![0_u8; MAX_DATAGRAM];
         loop {
             let now = Instant::now();
@@ -148,6 +174,7 @@ struct Entry {
     failed: bool,
     goaway_at: Option<Instant>,
     goaway_sent: bool,
+    early_data: EarlyDataPolicy,
 }
 
 impl Entry {
@@ -156,6 +183,7 @@ impl Entry {
         peer: SocketAddr,
         limits: silent_http::Limits,
         webtransport: Option<WebTransportSetup>,
+        early_data: EarlyDataPolicy,
     ) -> Self {
         let session = match webtransport {
             Some(setup) => Http3Session::webtransport(limits, setup.handler, setup.config),
@@ -172,6 +200,7 @@ impl Entry {
             failed: false,
             goaway_at: None,
             goaway_sent: false,
+            early_data,
         }
     }
 
@@ -181,6 +210,17 @@ impl Entry {
         }
         let requests = self.collect_requests()?;
         for request in requests {
+            if self.early_data == EarlyDataPolicy::SafeMethodsOnly
+                && self
+                    .connection
+                    .is_early_stream(StreamId::from_raw(request.stream_id))
+                && !request.request.method().is_safe()
+            {
+                let _ = self
+                    .session
+                    .respond(request.stream_id, &Response::empty(StatusCode::TOO_EARLY));
+                continue;
+            }
             let response = service.call(request.request).await;
             if let Err(error) = self.session.respond(request.stream_id, &response) {
                 let status = session_error_status(&error);
@@ -458,6 +498,8 @@ struct ConnectionTable {
     max_connections: usize,
     idle_timeout: Duration,
     webtransport: Option<WebTransportSetup>,
+    early_data: EarlyDataPolicy,
+    retry: Option<RetryConfig>,
 }
 
 impl ConnectionTable {
@@ -467,6 +509,8 @@ impl ConnectionTable {
         max_connections: usize,
         idle_timeout: Duration,
         webtransport: Option<WebTransportSetup>,
+        early_data: EarlyDataPolicy,
+        retry: Option<RetryConfig>,
     ) -> Result<Self, ServerError> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -502,6 +546,8 @@ impl ConnectionTable {
             max_connections,
             idle_timeout,
             webtransport,
+            early_data,
+            retry,
         })
     }
 
@@ -528,7 +574,7 @@ impl ConnectionTable {
             return;
         };
         entry.last_activity = Instant::now();
-        if let Err(error) = entry.connection.receive(datagram) {
+        if let Err(error) = entry.connection.receive_from(datagram, peer) {
             entry.close_quic(&error);
         }
     }
@@ -547,16 +593,27 @@ impl ConnectionTable {
             }
         }
         let local = local?;
-        let connection = Connection::new_server(
+        let connection = Connection::new_server_with_options(
             Arc::clone(self.tls.config()),
             local,
             initial,
             self.parameters.clone(),
+            ServerOptions {
+                early_data: self.early_data,
+                retry: self.retry.clone(),
+                peer_address: Some(peer),
+            },
         )
         .ok()?;
         let id = self.next_id;
         self.next_id += 1;
-        let mut entry = Entry::new(connection, peer, self.limits, self.webtransport.clone());
+        let mut entry = Entry::new(
+            connection,
+            peer,
+            self.limits,
+            self.webtransport.clone(),
+            self.early_data,
+        );
         let mut routes = vec![local.as_slice().to_vec()];
         if local.as_slice() != initial_dcid {
             routes.push(initial_dcid.to_vec());

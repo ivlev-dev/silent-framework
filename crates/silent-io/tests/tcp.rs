@@ -441,6 +441,13 @@ fn reuseport_listeners_share_port_and_accept_connections() {
                                 if let Some(count) = counts.lock().unwrap().get_mut(index) {
                                     *count += 1;
                                 }
+                                let mut request = [0u8; 64];
+                                loop {
+                                    match stream.read(&mut request).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
+                                }
                                 let payload = format!("{index}");
                                 stream.write_all(payload.as_bytes()).await.unwrap();
                                 stream.shutdown(Shutdown::Write).await.unwrap();

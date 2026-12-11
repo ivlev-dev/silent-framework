@@ -179,6 +179,43 @@ impl TransportParameters {
         }
     }
 
+    pub fn validate_server(
+        &self,
+        original_dcid: &ConnectionId,
+        retry_scid: Option<&ConnectionId>,
+    ) -> Result<()> {
+        match &self.original_destination_connection_id {
+            Some(cid) if cid == original_dcid => {}
+            Some(_) => {
+                return Err(Error::InvalidTransportParameter(
+                    "original_destination_connection_id не совпадает",
+                ))
+            }
+            None => {
+                return Err(Error::InvalidTransportParameter(
+                    "отсутствует original_destination_connection_id",
+                ))
+            }
+        }
+        match retry_scid {
+            Some(expected) => match &self.retry_source_connection_id {
+                Some(cid) if cid == expected => Ok(()),
+                _ => Err(Error::InvalidTransportParameter(
+                    "retry_source_connection_id не совпадает",
+                )),
+            },
+            None => {
+                if self.retry_source_connection_id.is_some() {
+                    Err(Error::InvalidTransportParameter(
+                        "retry_source_connection_id без Retry",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut parameters = Self::default();
         let mut seen = BTreeSet::new();
@@ -661,6 +698,28 @@ mod tests {
         parameters.initial_source_connection_id = None;
         assert!(parameters.validate_client(Some(&scid)).is_err());
         assert!(parameters.validate_client(None).is_err());
+    }
+
+    #[test]
+    fn server_parameters_validate_original_and_retry_cids() {
+        let odcid = ConnectionId::from_slice(&[1, 2, 3]).expect("cid");
+        let retry = ConnectionId::from_slice(&[4, 5, 6]).expect("cid");
+        let mut parameters = TransportParameters {
+            original_destination_connection_id: Some(odcid),
+            ..TransportParameters::default()
+        };
+        assert!(parameters.validate_server(&odcid, None).is_ok());
+        assert!(parameters
+            .validate_server(&ConnectionId::from_slice(&[9, 9]).expect("cid"), None)
+            .is_err());
+        parameters.retry_source_connection_id = Some(retry);
+        assert!(parameters.validate_server(&odcid, Some(&retry)).is_ok());
+        assert!(parameters
+            .validate_server(&odcid, Some(&ConnectionId::from_slice(&[7]).expect("cid")))
+            .is_err());
+        assert!(parameters.validate_server(&odcid, None).is_err());
+        parameters.original_destination_connection_id = None;
+        assert!(parameters.validate_server(&odcid, None).is_err());
     }
 
     #[test]

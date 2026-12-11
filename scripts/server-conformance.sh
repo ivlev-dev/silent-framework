@@ -27,10 +27,10 @@ TLS_CERT="$TMP/cert.pem" TLS_KEY="$TMP/key.pem" \
 SERVER_PID=$!
 sleep 1
 
-"$H2SPEC" -h 127.0.0.1 -p "$TCP_PORT" -t -k || true
+"$H2SPEC" -h 127.0.0.1 -p "$TCP_PORT" -t -k -o 10 || true
 
 if command -v "$H3SPEC" >/dev/null 2>&1; then
-  "$H3SPEC" -h 127.0.0.1 -p "$UDP_PORT" -k || true
+  "$H3SPEC" 127.0.0.1 "$UDP_PORT" -n || true
 else
   echo "h3spec not found; HTTP/3 conformance skipped" >&2
 fi

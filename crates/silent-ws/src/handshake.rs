@@ -6,6 +6,8 @@ use sha1::{Digest, Sha1};
 
 use crate::error::{HandshakeRejection, HttpStatus, WsError};
 use crate::extensions::Extensions;
+#[cfg(feature = "permessage-deflate")]
+use crate::extensions::{PerMessageDeflateConfig, MAX_WINDOW_BITS, MIN_WINDOW_BITS};
 
 pub const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -288,6 +290,7 @@ pub struct HandshakeOptions {
 pub struct HandshakeResponse {
     status: HttpStatus,
     headers: Headers,
+    extensions: Extensions,
 }
 
 impl HandshakeResponse {
@@ -316,12 +319,31 @@ impl HandshakeResponse {
             ));
         }
 
-        if options.extensions.permessage_deflate.is_some() && request.offers_permessage_deflate() {
-            return Err(rejection(
-                HttpStatus::BadRequest,
-                "permessage-deflate is not implemented",
-            ));
-        }
+        #[cfg(feature = "permessage-deflate")]
+        let (extensions, extension_header) = {
+            let mut extensions = Extensions::default();
+            let mut extension_header: Option<String> = None;
+            if let Some(config) = options.extensions.permessage_deflate {
+                config.validate()?;
+                let negotiated = request
+                    .extensions
+                    .iter()
+                    .filter(|offer| offer.name.eq_ignore_ascii_case("permessage-deflate"))
+                    .find_map(|offer| negotiate_permessage_deflate(config, offer));
+                if let Some(negotiated) = negotiated {
+                    extensions.permessage_deflate = Some(negotiated);
+                    extension_header = Some(permessage_deflate_response(negotiated));
+                }
+            }
+            (extensions, extension_header)
+        };
+        #[cfg(not(feature = "permessage-deflate"))]
+        let (extensions, extension_header): (Extensions, Option<String>) = {
+            if options.extensions.permessage_deflate.is_some() {
+                return Err(WsError::UnsupportedExtension);
+            }
+            (Extensions::default(), None)
+        };
 
         let mut response = Self::new(HttpStatus::SwitchingProtocols);
         response.headers.push("Upgrade", "websocket");
@@ -332,6 +354,10 @@ impl HandshakeResponse {
         if let Some(subprotocol) = selected {
             response.headers.push("Sec-WebSocket-Protocol", subprotocol);
         }
+        if let Some(value) = extension_header {
+            response.headers.push("Sec-WebSocket-Extensions", value);
+        }
+        response.extensions = extensions;
         Ok(response)
     }
 
@@ -349,6 +375,7 @@ impl HandshakeResponse {
         Self {
             status,
             headers: Headers::default(),
+            extensions: Extensions::default(),
         }
     }
 
@@ -358,6 +385,10 @@ impl HandshakeResponse {
 
     pub fn headers(&self) -> &Headers {
         &self.headers
+    }
+
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -411,6 +442,126 @@ fn is_token_byte(byte: u8) -> bool {
                 | b'|'
                 | b'~'
         )
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[derive(Debug, Default)]
+struct PerMessageDeflateOffer {
+    server_no_context_takeover: bool,
+    client_no_context_takeover: bool,
+    server_max_window_bits: Option<u8>,
+    client_max_window_bits: Option<Option<u8>>,
+}
+
+#[cfg(feature = "permessage-deflate")]
+impl PerMessageDeflateOffer {
+    fn parse(offer: &ExtensionOffer) -> Option<Self> {
+        let mut parsed = Self::default();
+        for parameter in &offer.parameters {
+            if parameter
+                .name
+                .eq_ignore_ascii_case("server_no_context_takeover")
+            {
+                if parameter.value.is_some() || parsed.server_no_context_takeover {
+                    return None;
+                }
+                parsed.server_no_context_takeover = true;
+            } else if parameter
+                .name
+                .eq_ignore_ascii_case("client_no_context_takeover")
+            {
+                if parameter.value.is_some() || parsed.client_no_context_takeover {
+                    return None;
+                }
+                parsed.client_no_context_takeover = true;
+            } else if parameter
+                .name
+                .eq_ignore_ascii_case("server_max_window_bits")
+            {
+                if parsed.server_max_window_bits.is_some() {
+                    return None;
+                }
+                parsed.server_max_window_bits =
+                    Some(parse_window_bits(parameter.value.as_deref()?)?);
+            } else if parameter
+                .name
+                .eq_ignore_ascii_case("client_max_window_bits")
+            {
+                if parsed.client_max_window_bits.is_some() {
+                    return None;
+                }
+                parsed.client_max_window_bits = Some(match parameter.value.as_deref() {
+                    Some(value) => Some(parse_window_bits(value)?),
+                    None => None,
+                });
+            } else {
+                return None;
+            }
+        }
+        Some(parsed)
+    }
+}
+
+#[cfg(feature = "permessage-deflate")]
+fn negotiate_permessage_deflate(
+    config: PerMessageDeflateConfig,
+    offer: &ExtensionOffer,
+) -> Option<PerMessageDeflateConfig> {
+    let offer = PerMessageDeflateOffer::parse(offer)?;
+    let server_limit = offer.server_max_window_bits.unwrap_or(MAX_WINDOW_BITS);
+    let server_bits = config.server_window_bits().min(server_limit);
+    let include_server_bits =
+        offer.server_max_window_bits.is_some() || config.server_max_window_bits.is_some();
+
+    let (client_bits, include_client_bits) = match offer.client_max_window_bits {
+        None => (MAX_WINDOW_BITS, false),
+        Some(offered) => {
+            let limit = offered.unwrap_or(MAX_WINDOW_BITS);
+            (config.client_window_bits().min(limit), true)
+        }
+    };
+
+    Some(PerMessageDeflateConfig {
+        server_max_window_bits: include_server_bits.then_some(server_bits),
+        client_max_window_bits: include_client_bits.then_some(client_bits),
+        server_no_context_takeover: config.server_no_context_takeover
+            || offer.server_no_context_takeover,
+        client_no_context_takeover: config.client_no_context_takeover
+            || offer.client_no_context_takeover,
+    })
+}
+
+#[cfg(feature = "permessage-deflate")]
+fn parse_window_bits(value: &str) -> Option<u8> {
+    if value.is_empty()
+        || value.len() > 2
+        || value.starts_with('0')
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|bits| (MIN_WINDOW_BITS..=MAX_WINDOW_BITS).contains(bits))
+}
+
+#[cfg(feature = "permessage-deflate")]
+fn permessage_deflate_response(config: PerMessageDeflateConfig) -> String {
+    let mut value = String::from("permessage-deflate");
+    if let Some(bits) = config.server_max_window_bits {
+        let _ = write!(value, "; server_max_window_bits={bits}");
+    }
+    if let Some(bits) = config.client_max_window_bits {
+        let _ = write!(value, "; client_max_window_bits={bits}");
+    }
+    if config.server_no_context_takeover {
+        value.push_str("; server_no_context_takeover");
+    }
+    if config.client_no_context_takeover {
+        value.push_str("; client_no_context_takeover");
+    }
+    value
 }
 
 fn parse_extensions(headers: &Headers) -> Result<Vec<ExtensionOffer>, WsError> {

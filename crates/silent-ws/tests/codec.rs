@@ -4,9 +4,11 @@ use common::{
     client_frame, close_payload, oversized_client_header, raw_frame, server_frame, CLIENT_MASK,
 };
 use silent_ws::{
-    apply_mask, parse_header, CloseCode, CloseFrame, Event, Extensions, Frame, OpCode,
-    PerMessageDeflateConfig, ProtocolError, Role, WsCodec, WsConfig, WsError,
+    apply_mask, parse_header, CloseCode, CloseFrame, Event, Frame, OpCode, ProtocolError, Role,
+    WsCodec, WsConfig, WsError,
 };
+#[cfg(feature = "permessage-deflate")]
+use silent_ws::{Extensions, PerMessageDeflateConfig};
 
 fn codec(role: Role) -> WsCodec {
     WsCodec::new(role, WsConfig::default()).expect("codec configuration is valid")
@@ -655,18 +657,40 @@ fn rejects_invalid_configuration() {
     );
 }
 
+#[cfg(feature = "permessage-deflate")]
 #[test]
-fn rejects_unsupported_extension_configuration() {
+fn accepts_permessage_deflate_configuration() {
     let config = WsConfig {
         extensions: Extensions {
             permessage_deflate: Some(PerMessageDeflateConfig::default()),
         },
         ..WsConfig::default()
     };
+    let codec = WsCodec::new(Role::Server, config).expect("configuration is supported");
     assert_eq!(
-        WsCodec::new(Role::Server, config).expect_err("unsupported"),
-        WsError::UnsupportedExtension
+        codec.config().extensions.permessage_deflate,
+        Some(PerMessageDeflateConfig::default())
     );
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[test]
+fn rejects_invalid_permessage_deflate_window_bits() {
+    for bits in [7u8, 16] {
+        let config = WsConfig {
+            extensions: Extensions {
+                permessage_deflate: Some(PerMessageDeflateConfig {
+                    server_max_window_bits: Some(bits),
+                    ..PerMessageDeflateConfig::default()
+                }),
+            },
+            ..WsConfig::default()
+        };
+        assert!(matches!(
+            WsCodec::new(Role::Server, config).expect_err("invalid window bits"),
+            WsError::InvalidConfig(_)
+        ));
+    }
 }
 
 #[test]

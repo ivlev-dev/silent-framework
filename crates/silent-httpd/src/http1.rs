@@ -6,8 +6,8 @@ use silent_http::{
     ResponseHead, StatusCode, Version,
 };
 use silent_ws::{
-    Extensions, HandshakeOptions, HandshakeRejection, HandshakeRequest, HandshakeResponse, Role,
-    WsCodec, WsError,
+    HandshakeOptions, HandshakeRejection, HandshakeRequest, HandshakeResponse, Role, WsCodec,
+    WsError,
 };
 
 use crate::service::{Request, Response, Service, WebSocketUpgrade};
@@ -111,13 +111,15 @@ async fn serve_upgrade<T: Transport>(
     let options = HandshakeOptions {
         subprotocols: upgrade.config.subprotocols.clone(),
         require_subprotocol: upgrade.config.require_subprotocol,
-        extensions: Extensions::default(),
+        extensions: upgrade.config.limits.extensions,
     };
     let response = match handshake.accept(&options) {
         Ok(response) => response,
         Err(error) => return write_rejection(transport, &error).await,
     };
-    let codec = match WsCodec::new(Role::Server, upgrade.config.limits.clone()) {
+    let mut limits = upgrade.config.limits.clone();
+    limits.extensions = *response.extensions();
+    let codec = match WsCodec::new(Role::Server, limits) {
         Ok(codec) => codec,
         Err(_) => {
             return write_plain(

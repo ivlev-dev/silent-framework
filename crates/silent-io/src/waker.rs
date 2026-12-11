@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -5,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Wake, Waker};
 use std::thread::{self, ThreadId};
+
+thread_local! {
+    static LOCAL_WAKES: RefCell<Vec<(usize, WakeKey)>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WakeKey {
@@ -36,6 +41,14 @@ impl WakeQueue {
         self.in_loop.store(value, Ordering::Release);
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        self.in_loop.load(Ordering::Acquire) && thread::current().id() == self.owner
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
     pub(crate) fn fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
@@ -54,9 +67,9 @@ impl WakeQueue {
         signal(self.fd.as_raw_fd());
     }
 
-    pub(crate) fn drain(&self) -> Vec<WakeKey> {
+    pub(crate) fn drain_into(&self, output: &mut Vec<WakeKey>) {
         let mut queue = lock(&self.queue);
-        queue.drain(..).collect()
+        output.extend(queue.drain(..));
     }
 
     pub(crate) fn drain_eventfd(&self) -> io::Result<()> {
@@ -87,15 +100,55 @@ impl WakeQueue {
 struct TaskWaker {
     queue: Arc<WakeQueue>,
     key: WakeKey,
+    queued: Option<Arc<AtomicBool>>,
+}
+
+impl TaskWaker {
+    fn schedule(&self) {
+        if self.queue.is_local() {
+            if let Some(queued) = &self.queued {
+                if queued.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+            }
+            push_local(&self.queue, self.key);
+            return;
+        }
+        self.queue.wake(self.key);
+    }
+}
+
+pub(crate) fn push_local(queue: &WakeQueue, key: WakeKey) {
+    LOCAL_WAKES.with(|local| local.borrow_mut().push((queue.identity(), key)));
+}
+
+pub(crate) fn discard_local(queue: &WakeQueue) {
+    let mut discarded = Vec::new();
+    drain_local(queue, &mut discarded);
+}
+
+pub(crate) fn drain_local(queue: &WakeQueue, output: &mut Vec<WakeKey>) {
+    let identity = queue.identity();
+    LOCAL_WAKES.with(|local| {
+        let mut local = local.borrow_mut();
+        let mut index = 0;
+        while index < local.len() {
+            if local[index].0 == identity {
+                output.push(local.swap_remove(index).1);
+            } else {
+                index += 1;
+            }
+        }
+    });
 }
 
 impl Wake for TaskWaker {
     fn wake(self: Arc<Self>) {
-        self.queue.wake(self.key);
+        self.schedule();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.queue.wake(self.key);
+        self.schedule();
     }
 }
 
@@ -103,6 +156,15 @@ pub(crate) fn create(queue: &Arc<WakeQueue>, key: WakeKey) -> Waker {
     Waker::from(Arc::new(TaskWaker {
         queue: Arc::clone(queue),
         key,
+        queued: None,
+    }))
+}
+
+pub(crate) fn create_task(queue: &Arc<WakeQueue>, key: WakeKey, queued: Arc<AtomicBool>) -> Waker {
+    Waker::from(Arc::new(TaskWaker {
+        queue: Arc::clone(queue),
+        key,
+        queued: Some(queued),
     }))
 }
 

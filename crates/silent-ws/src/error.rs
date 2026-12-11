@@ -76,6 +76,8 @@ pub enum ProtocolError {
     InvalidCloseFrame,
     InvalidCloseCode(u16),
     InvalidCloseReason,
+    InvalidCompressedData,
+    CompressionFailed,
 }
 
 impl fmt::Display for ProtocolError {
@@ -100,6 +102,10 @@ impl fmt::Display for ProtocolError {
             Self::InvalidCloseFrame => formatter.write_str("invalid close frame"),
             Self::InvalidCloseCode(code) => write!(formatter, "invalid close code {code}"),
             Self::InvalidCloseReason => formatter.write_str("close reason is not valid UTF-8"),
+            Self::InvalidCompressedData => {
+                formatter.write_str("invalid permessage-deflate compressed data")
+            }
+            Self::CompressionFailed => formatter.write_str("permessage-deflate compression failed"),
         }
     }
 }

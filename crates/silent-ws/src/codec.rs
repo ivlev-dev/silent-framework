@@ -1,3 +1,5 @@
+#[cfg(feature = "permessage-deflate")]
+use crate::compression::{Deflater, Inflater};
 use crate::error::{ProtocolError, WsError};
 use crate::extensions::Extensions;
 use crate::frame::{apply_mask, parse_header, CloseFrame, Frame, FrameHeader, OpCode};
@@ -78,6 +80,14 @@ pub enum Event {
 struct Fragment {
     kind: MessageKind,
     data: Vec<u8>,
+    compressed: bool,
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[derive(Debug)]
+struct DeflateState {
+    outbound: Deflater,
+    inbound: Inflater,
 }
 
 #[derive(Debug)]
@@ -89,6 +99,8 @@ pub struct WsCodec {
     close_received: bool,
     failure: Option<WsError>,
     mask_state: u64,
+    #[cfg(feature = "permessage-deflate")]
+    deflate: Option<DeflateState>,
 }
 
 impl WsCodec {
@@ -108,7 +120,33 @@ impl WsCodec {
                 "fragment_size must not exceed max_frame_size",
             ));
         }
-        if !config.extensions.is_empty() {
+        #[cfg(feature = "permessage-deflate")]
+        let deflate = match config.extensions.permessage_deflate {
+            Some(pmd) => {
+                pmd.validate()?;
+                let (out_bits, in_bits, out_takeover, in_takeover) = match role {
+                    Role::Server => (
+                        pmd.server_window_bits(),
+                        pmd.client_window_bits(),
+                        !pmd.server_no_context_takeover,
+                        !pmd.client_no_context_takeover,
+                    ),
+                    Role::Client => (
+                        pmd.client_window_bits(),
+                        pmd.server_window_bits(),
+                        !pmd.client_no_context_takeover,
+                        !pmd.server_no_context_takeover,
+                    ),
+                };
+                Some(DeflateState {
+                    outbound: Deflater::new(out_bits, out_takeover),
+                    inbound: Inflater::new(in_bits, in_takeover),
+                })
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "permessage-deflate"))]
+        if config.extensions.permessage_deflate.is_some() {
             return Err(WsError::UnsupportedExtension);
         }
         let mask_state = config.mask_seed;
@@ -120,6 +158,8 @@ impl WsCodec {
             close_received: false,
             failure: None,
             mask_state,
+            #[cfg(feature = "permessage-deflate")]
+            deflate,
         })
     }
 
@@ -262,11 +302,41 @@ impl WsCodec {
             (Role::Client, None) => return Err(WsError::MaskRequired),
             _ => {}
         }
-        encode_frame_bytes(frame.fin, frame.opcode, &frame.payload, frame.mask)
+        encode_frame_bytes(frame.fin, false, frame.opcode, &frame.payload, frame.mask)
+    }
+
+    fn encode_frame_with_rsv1(&self, frame: &Frame, rsv1: bool) -> Result<Vec<u8>, WsError> {
+        if frame.opcode.is_control() {
+            if !frame.fin {
+                return Err(ProtocolError::FragmentedControlFrame.into());
+            }
+            if frame.payload.len() > 125 {
+                return Err(ProtocolError::ControlPayloadTooLarge.into());
+            }
+        }
+        if frame.payload.len() > self.config.max_frame_size {
+            return Err(WsError::FrameTooLarge {
+                limit: self.config.max_frame_size,
+                actual: u64::try_from(frame.payload.len()).unwrap_or(u64::MAX),
+            });
+        }
+        match (self.role, frame.mask) {
+            (Role::Server, Some(_)) => return Err(WsError::MaskForbidden),
+            (Role::Client, None) => return Err(WsError::MaskRequired),
+            _ => {}
+        }
+        let rsv1 = rsv1 && matches!(frame.opcode, OpCode::Text | OpCode::Binary);
+        encode_frame_bytes(frame.fin, rsv1, frame.opcode, &frame.payload, frame.mask)
     }
 
     fn validate_header(&self, header: &FrameHeader) -> Result<(), WsError> {
-        if header.rsv1 || header.rsv2 || header.rsv3 {
+        if header.rsv2 || header.rsv3 {
+            return Err(ProtocolError::ReservedBits.into());
+        }
+        if header.rsv1
+            && (!self.permessage_deflate_enabled()
+                || !matches!(header.opcode, OpCode::Text | OpCode::Binary))
+        {
             return Err(ProtocolError::ReservedBits.into());
         }
         if header.opcode.is_control() {
@@ -312,7 +382,9 @@ impl WsCodec {
     ) -> Result<Option<Event>, WsError> {
         match header.opcode {
             OpCode::Continuation => self.process_continuation(header.fin, payload),
-            OpCode::Text | OpCode::Binary => self.process_data(header.opcode, header.fin, payload),
+            OpCode::Text | OpCode::Binary => {
+                self.process_data(header.opcode, header.fin, header.rsv1, payload)
+            }
             OpCode::Ping => Ok(Some(Event::Ping(payload.to_vec()))),
             OpCode::Pong => Ok(Some(Event::Pong(payload.to_vec()))),
             OpCode::Close => {
@@ -327,12 +399,13 @@ impl WsCodec {
         &mut self,
         opcode: OpCode,
         fin: bool,
+        compressed: bool,
         payload: &[u8],
     ) -> Result<Option<Event>, WsError> {
         if self.incoming.is_some() {
             return Err(ProtocolError::DataFrameDuringFragmentation.into());
         }
-        self.ensure_message_size(payload.len())?;
+        self.ensure_incoming_size(payload.len(), compressed)?;
         let kind = match opcode {
             OpCode::Text => MessageKind::Text,
             OpCode::Binary => MessageKind::Binary,
@@ -340,9 +413,17 @@ impl WsCodec {
         };
         let data = payload.to_vec();
         if fin {
-            Ok(Some(finish_message(Fragment { kind, data })?))
+            Ok(Some(self.finish_message(Fragment {
+                kind,
+                data,
+                compressed,
+            })?))
         } else {
-            self.incoming = Some(Fragment { kind, data });
+            self.incoming = Some(Fragment {
+                kind,
+                data,
+                compressed,
+            });
             Ok(None)
         }
     }
@@ -352,8 +433,8 @@ impl WsCodec {
         fin: bool,
         payload: &[u8],
     ) -> Result<Option<Event>, WsError> {
-        let current_len = match &self.incoming {
-            Some(fragment) => fragment.data.len(),
+        let (current_len, compressed) = match &self.incoming {
+            Some(fragment) => (fragment.data.len(), fragment.compressed),
             None => return Err(ProtocolError::UnexpectedContinuation.into()),
         };
         let total = current_len
@@ -361,7 +442,7 @@ impl WsCodec {
             .ok_or(WsError::MessageTooLarge {
                 limit: self.config.max_message_size,
             })?;
-        self.ensure_message_size(total)?;
+        self.ensure_incoming_size(total, compressed)?;
 
         let fragment = self
             .incoming
@@ -376,7 +457,64 @@ impl WsCodec {
             .incoming
             .take()
             .ok_or(ProtocolError::UnexpectedContinuation)?;
-        Ok(Some(finish_message(fragment)?))
+        Ok(Some(self.finish_message(fragment)?))
+    }
+
+    fn finish_message(&mut self, fragment: Fragment) -> Result<Event, WsError> {
+        let data = if fragment.compressed {
+            #[cfg(feature = "permessage-deflate")]
+            {
+                match &mut self.deflate {
+                    Some(state) => state
+                        .inbound
+                        .decompress(&fragment.data, self.config.max_message_size)?,
+                    None => return Err(ProtocolError::ReservedBits.into()),
+                }
+            }
+            #[cfg(not(feature = "permessage-deflate"))]
+            {
+                return Err(ProtocolError::ReservedBits.into());
+            }
+        } else {
+            fragment.data
+        };
+        match fragment.kind {
+            MessageKind::Text => String::from_utf8(data)
+                .map(Event::Text)
+                .map_err(|error| WsError::Utf8(error.utf8_error())),
+            MessageKind::Binary => Ok(Event::Binary(data)),
+        }
+    }
+
+    fn ensure_incoming_size(&self, length: usize, compressed: bool) -> Result<(), WsError> {
+        if compressed {
+            let limit = self.compressed_input_limit();
+            if length > limit {
+                Err(WsError::MessageTooLarge { limit })
+            } else {
+                Ok(())
+            }
+        } else {
+            self.ensure_message_size(length)
+        }
+    }
+
+    fn compressed_input_limit(&self) -> usize {
+        self.config
+            .max_message_size
+            .saturating_add(self.config.max_message_size / 8)
+            .saturating_add(1024)
+    }
+
+    fn permessage_deflate_enabled(&self) -> bool {
+        #[cfg(feature = "permessage-deflate")]
+        {
+            self.deflate.is_some()
+        }
+        #[cfg(not(feature = "permessage-deflate"))]
+        {
+            false
+        }
     }
 
     fn ensure_message_size(&self, length: usize) -> Result<(), WsError> {
@@ -390,15 +528,19 @@ impl WsCodec {
     }
 
     fn encode_data(&mut self, opcode: OpCode, data: &[u8]) -> Result<Vec<u8>, WsError> {
-        let chunk = self.chunk_size(data.len());
-        if data.len() <= chunk {
+        let (payload, compressed) = self.prepare_outgoing(data)?;
+        let chunk = self.chunk_size(payload.len());
+        if payload.len() <= chunk {
             let mask = self.outbound_mask();
-            return self.encode_frame(&Frame {
-                fin: true,
-                opcode,
-                payload: data.to_vec(),
-                mask,
-            });
+            return self.encode_frame_with_rsv1(
+                &Frame {
+                    fin: true,
+                    opcode,
+                    payload,
+                    mask,
+                },
+                compressed,
+            );
         }
         if chunk == 0 {
             return Err(WsError::InvalidConfig("fragment size resolves to zero"));
@@ -407,25 +549,41 @@ impl WsCodec {
         let mut output = Vec::new();
         let mut offset = 0;
         let mut first = true;
-        while offset < data.len() {
-            let end = offset.saturating_add(chunk).min(data.len());
-            let fin = end == data.len();
+        while offset < payload.len() {
+            let end = offset.saturating_add(chunk).min(payload.len());
+            let fin = end == payload.len();
             let frame_opcode = if first { opcode } else { OpCode::Continuation };
-            let payload = match data.get(offset..end) {
+            let slice = match payload.get(offset..end) {
                 Some(slice) => slice.to_vec(),
                 None => return Err(WsError::InvalidConfig("invalid fragment range")),
             };
             let mask = self.outbound_mask();
-            output.extend_from_slice(&self.encode_frame(&Frame {
-                fin,
-                opcode: frame_opcode,
-                payload,
-                mask,
-            })?);
+            output.extend_from_slice(&self.encode_frame_with_rsv1(
+                &Frame {
+                    fin,
+                    opcode: frame_opcode,
+                    payload: slice,
+                    mask,
+                },
+                first && compressed,
+            )?);
             offset = end;
             first = false;
         }
         Ok(output)
+    }
+
+    fn prepare_outgoing(&mut self, data: &[u8]) -> Result<(Vec<u8>, bool), WsError> {
+        #[cfg(feature = "permessage-deflate")]
+        {
+            if data.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            if let Some(state) = &mut self.deflate {
+                return Ok((state.outbound.compress(data)?, true));
+            }
+        }
+        Ok((data.to_vec(), false))
     }
 
     fn encode_control(&mut self, opcode: OpCode, payload: &[u8]) -> Result<Vec<u8>, WsError> {
@@ -471,17 +629,9 @@ impl WsCodec {
     }
 }
 
-fn finish_message(fragment: Fragment) -> Result<Event, WsError> {
-    match fragment.kind {
-        MessageKind::Text => String::from_utf8(fragment.data)
-            .map(Event::Text)
-            .map_err(|error| WsError::Utf8(error.utf8_error())),
-        MessageKind::Binary => Ok(Event::Binary(fragment.data)),
-    }
-}
-
 fn encode_frame_bytes(
     fin: bool,
+    rsv1: bool,
     opcode: OpCode,
     payload: &[u8],
     mask: Option<[u8; 4]>,
@@ -492,8 +642,14 @@ fn encode_frame_bytes(
     })?;
 
     let mut header = Vec::with_capacity(14);
-    let fin_bit = if fin { 0x80 } else { 0 };
-    header.push(fin_bit | opcode.as_u8());
+    let mut first = opcode.as_u8();
+    if fin {
+        first |= 0x80;
+    }
+    if rsv1 {
+        first |= 0x40;
+    }
+    header.push(first);
     let mask_bit = if mask.is_some() { 0x80 } else { 0 };
 
     if payload_len <= 125 {

@@ -2,6 +2,7 @@
 
 use crate::cid::ConnectionId;
 use crate::congestion::CongestionControl;
+use crate::crypto::{retry_tag, verify_retry_tag};
 use crate::crypto::{InitialKeys, PacketProtector, Side};
 use crate::error::{Error, Result};
 use crate::frame::{
@@ -10,21 +11,24 @@ use crate::frame::{
     StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
 };
 use crate::header::{
-    Header, LongHeader, LongHeaderKind, PacketLayout, PacketType, ShortHeader, QUIC_VERSION_1,
+    Header, LongHeader, LongHeaderKind, PacketLayout, PacketType, RetryHeader, ShortHeader,
+    QUIC_VERSION_1,
 };
 use crate::packet_number;
 use crate::recovery::{LossRecovery, SentFrame, SentPacket, TimeoutEvent};
+use crate::retry::{RetryConfig, RetryTokenManager};
 use crate::stream::{Stream, StreamId, StreamWrite, MAX_SEND_BUFFER};
 use crate::tls::{self, Level};
 use crate::transport_params::TransportParameters;
 use crate::varint;
 use bytes::Bytes;
 use rustls::pki_types::ServerName;
-use rustls::quic;
+use rustls::quic::{self, HeaderProtectionKey, PacketKey};
 use rustls::{ClientConfig, ServerConfig};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const MAX_DATAGRAM_SIZE: usize = 1200;
 pub const MAX_CRYPTO_CHUNK: usize = 1000;
@@ -53,6 +57,51 @@ pub enum State {
     Established,
     Closing,
     Draining,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EarlyDataPolicy {
+    #[default]
+    Disabled,
+    SafeMethodsOnly,
+    Allow,
+}
+
+impl EarlyDataPolicy {
+    pub const fn enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub const fn max_early_data_size(self) -> u32 {
+        if self.enabled() {
+            u32::MAX
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerOptions {
+    pub early_data: EarlyDataPolicy,
+    pub retry: Option<RetryConfig>,
+    pub peer_address: Option<SocketAddr>,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            early_data: EarlyDataPolicy::Disabled,
+            retry: None,
+            peer_address: None,
+        }
+    }
+}
+
+struct ServerRetryState {
+    manager: RetryTokenManager,
+    original_dcid: ConnectionId,
+    processed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +178,28 @@ pub struct Connection {
     recv_datagrams: VecDeque<Vec<u8>>,
     dropped_datagrams: u64,
     cids_issued: u64,
+    original_dcid: ConnectionId,
+    initial_token: Bytes,
+    retry_source_cid: Option<ConnectionId>,
+    retry_count: u32,
+    server_retry: Option<ServerRetryState>,
+    pending_retry: Option<Vec<u8>>,
+    peer_address: Option<SocketAddr>,
+    tls_server_config: Option<Arc<ServerConfig>>,
+    early_data_policy: EarlyDataPolicy,
+    zero_rtt_keys: Option<quic::DirectionalKeys>,
+    early_peer_parameters: Option<TransportParameters>,
+    early_active: bool,
+    early_accepted: Option<bool>,
+    early_streams: BTreeSet<StreamId>,
+    key_phase: bool,
+    next_rtt_secrets: Option<quic::Secrets>,
+    next_rtt_packet_keys: Option<quic::PacketKeySet>,
+    prev_rtt_packet_keys: Option<(bool, quic::PacketKeySet)>,
+    key_update_allowed: bool,
+    key_update_remote: bool,
+    key_update_first_pn: u64,
+    key_update_count: u64,
 }
 
 impl std::fmt::Debug for Connection {
@@ -161,6 +232,7 @@ impl Connection {
             parameters,
         )?;
         connection.pump_tls()?;
+        connection.zero_rtt_keys = connection.tls.zero_rtt_keys();
         Ok(connection)
     }
 
@@ -168,12 +240,43 @@ impl Connection {
         config: Arc<ServerConfig>,
         local_cid: ConnectionId,
         initial_dcid: ConnectionId,
-        mut parameters: TransportParameters,
+        parameters: TransportParameters,
     ) -> Result<Self> {
+        Self::new_server_with_options(
+            config,
+            local_cid,
+            initial_dcid,
+            parameters,
+            ServerOptions::default(),
+        )
+    }
+
+    pub fn new_server_with_options(
+        config: Arc<ServerConfig>,
+        local_cid: ConnectionId,
+        initial_dcid: ConnectionId,
+        mut parameters: TransportParameters,
+        options: ServerOptions,
+    ) -> Result<Self> {
+        let mut server_config = (*config).clone();
+        server_config.max_early_data_size = options.early_data.max_early_data_size();
+        let config = Arc::new(server_config);
         parameters.initial_source_connection_id = Some(local_cid);
         parameters.original_destination_connection_id = Some(initial_dcid);
-        let tls = tls::Session::server(config, &parameters)?;
-        Self::new(Role::Server, tls, local_cid, None, initial_dcid, parameters)
+        let tls = tls::Session::server(Arc::clone(&config), &parameters)?;
+        let mut connection =
+            Self::new(Role::Server, tls, local_cid, None, initial_dcid, parameters)?;
+        connection.tls_server_config = Some(config);
+        connection.early_data_policy = options.early_data;
+        connection.peer_address = options.peer_address;
+        if let Some(retry) = options.retry {
+            connection.server_retry = Some(ServerRetryState {
+                manager: retry.manager(),
+                original_dcid: initial_dcid,
+                processed: false,
+            });
+        }
+        Ok(connection)
     }
 
     fn new(
@@ -258,6 +361,28 @@ impl Connection {
             recv_datagrams: VecDeque::new(),
             dropped_datagrams: 0,
             cids_issued: 1,
+            original_dcid: initial_dcid,
+            initial_token: Bytes::new(),
+            retry_source_cid: None,
+            retry_count: 0,
+            server_retry: None,
+            pending_retry: None,
+            peer_address: None,
+            tls_server_config: None,
+            early_data_policy: EarlyDataPolicy::Disabled,
+            zero_rtt_keys: None,
+            early_peer_parameters: None,
+            early_active: false,
+            early_accepted: None,
+            early_streams: BTreeSet::new(),
+            key_phase: false,
+            next_rtt_secrets: None,
+            next_rtt_packet_keys: None,
+            prev_rtt_packet_keys: None,
+            key_update_allowed: true,
+            key_update_remote: false,
+            key_update_first_pn: 0,
+            key_update_count: 0,
         })
     }
 
@@ -343,6 +468,66 @@ impl Connection {
 
     pub const fn address_validated(&self) -> bool {
         self.address_validated
+    }
+
+    pub const fn retry_count(&self) -> u32 {
+        self.retry_count
+    }
+
+    pub const fn key_phase(&self) -> bool {
+        self.key_phase
+    }
+
+    pub const fn key_update_count(&self) -> u64 {
+        self.key_update_count
+    }
+
+    pub fn early_data_available(&self) -> bool {
+        self.role == Role::Client
+            && self.zero_rtt_keys.is_some()
+            && self.one_rtt_keys.is_none()
+            && self.early_active
+    }
+
+    pub const fn early_data_accepted(&self) -> Option<bool> {
+        self.early_accepted
+    }
+
+    pub fn is_early_stream(&self, id: StreamId) -> bool {
+        self.early_streams.contains(&id)
+    }
+
+    pub fn set_peer_address(&mut self, address: SocketAddr) {
+        self.peer_address = Some(address);
+    }
+
+    pub fn enable_early_data(&mut self, remembered: &TransportParameters) -> Result<()> {
+        if self.role != Role::Client {
+            return Err(Error::InvalidState("0-RTT доступен только клиенту"));
+        }
+        if self.state == State::Established || self.one_rtt_keys.is_some() {
+            return Err(Error::InvalidState("рукопожатие уже завершено"));
+        }
+        if self.zero_rtt_keys.is_none() {
+            return Err(Error::InvalidState("нет 0-RTT ключей"));
+        }
+        self.send_max_data = remembered.initial_max_data.unwrap_or(0);
+        self.peer_max_streams_bidi = remembered.initial_max_streams_bidi.unwrap_or(0);
+        self.peer_max_streams_uni = remembered.initial_max_streams_uni.unwrap_or(0);
+        self.early_peer_parameters = Some(remembered.clone());
+        self.early_active = true;
+        Ok(())
+    }
+
+    pub fn initiate_key_update(&mut self) -> Result<()> {
+        if self.state != State::Established || self.one_rtt_keys.is_none() {
+            return Err(Error::InvalidState("Key Update доступен в Established"));
+        }
+        if !self.key_update_allowed {
+            return Err(Error::KeyUpdate("предыдущий Key Update не подтверждён"));
+        }
+        let phase = !self.key_phase;
+        self.perform_key_update(phase, false)
     }
 
     pub const fn congestion_window(&self) -> u64 {
@@ -527,6 +712,21 @@ impl Connection {
         self.receive_at(Instant::now(), datagram)
     }
 
+    pub fn receive_from(&mut self, datagram: &[u8], peer: SocketAddr) -> Result<()> {
+        self.peer_address = Some(peer);
+        self.receive_at(Instant::now(), datagram)
+    }
+
+    pub fn receive_from_at(
+        &mut self,
+        now: Instant,
+        datagram: &[u8],
+        peer: SocketAddr,
+    ) -> Result<()> {
+        self.peer_address = Some(peer);
+        self.receive_at(now, datagram)
+    }
+
     pub fn receive_at(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
         if now > self.clock {
             self.clock = now;
@@ -538,9 +738,26 @@ impl Connection {
         let mut datagram = datagram.to_vec();
         let mut offset = 0;
         while offset < datagram.len() {
-            let packet_len = match packet_length(&datagram[offset..], self.local_cid.len())? {
-                Some(length) => length,
-                None => break,
+            let decoded = Header::decode(&datagram[offset..], self.local_cid.len())?;
+            if let Header::Retry(retry) = &decoded.header {
+                self.handle_retry(&datagram[offset..], retry)?;
+                break;
+            }
+            if matches!(decoded.header, Header::VersionNegotiation(_)) {
+                break;
+            }
+            if self.should_send_retry(&decoded.header) {
+                self.send_retry(&decoded.header)?;
+                break;
+            }
+            if let Err(error) = self.validate_retry_token(&decoded.header) {
+                if self.role == Role::Server && !self.address_validated {
+                    self.bytes_received = self.bytes_received.saturating_add(received_len);
+                }
+                return Err(error);
+            }
+            let Some(packet_len) = decoded_packet_length(&decoded, datagram.len() - offset)? else {
+                break;
             };
             let end = offset
                 .checked_add(packet_len)
@@ -560,6 +777,155 @@ impl Connection {
         Ok(())
     }
 
+    fn should_send_retry(&self, header: &Header) -> bool {
+        if self.role != Role::Server || self.state != State::Initial {
+            return false;
+        }
+        let Some(state) = self.server_retry.as_ref() else {
+            return false;
+        };
+        if state.processed {
+            return false;
+        }
+        match header {
+            Header::Long(header) => {
+                header.kind == LongHeaderKind::Initial && header.token.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    fn send_retry(&mut self, header: &Header) -> Result<()> {
+        let Header::Long(initial) = header else {
+            return Ok(());
+        };
+        let Some(state) = self.server_retry.as_ref() else {
+            return Ok(());
+        };
+        let token = state.manager.generate(
+            &state.original_dcid,
+            self.peer_address.as_ref(),
+            SystemTime::now(),
+        )?;
+        let retry_header = RetryHeader {
+            version: QUIC_VERSION_1,
+            dcid: initial.scid,
+            scid: self.local_cid,
+            token: Bytes::from(token),
+            integrity_tag: [0_u8; 16],
+        };
+        let mut packet = Vec::new();
+        retry_header.encode(&mut packet)?;
+        packet.truncate(
+            packet
+                .len()
+                .saturating_sub(crate::header::RETRY_INTEGRITY_TAG_LEN),
+        );
+        let tag = retry_tag(state.original_dcid.as_slice(), &packet)?;
+        packet.extend_from_slice(&tag);
+        self.pending_retry = Some(packet);
+        self.retry_source_cid = Some(self.local_cid);
+        self.rederive_initial_keys(self.local_cid)?;
+        self.local_parameters.retry_source_connection_id = Some(self.local_cid);
+        self.rebuild_server_tls()?;
+        Ok(())
+    }
+
+    fn validate_retry_token(&mut self, header: &Header) -> Result<()> {
+        let Some(state) = self.server_retry.as_ref() else {
+            return Ok(());
+        };
+        if state.processed {
+            return Ok(());
+        }
+        let Header::Long(initial) = header else {
+            return Ok(());
+        };
+        if initial.kind != LongHeaderKind::Initial || initial.token.is_empty() {
+            return Ok(());
+        }
+        let odcid = state.manager.validate(
+            &initial.token,
+            self.peer_address.as_ref(),
+            SystemTime::now(),
+        )?;
+        if odcid != state.original_dcid {
+            return Err(Error::InvalidToken);
+        }
+        if initial.dcid != self.local_cid {
+            return Err(Error::InvalidToken);
+        }
+        let Some(state) = self.server_retry.as_mut() else {
+            return Ok(());
+        };
+        state.processed = true;
+        self.address_validated = true;
+        Ok(())
+    }
+
+    fn rederive_initial_keys(&mut self, dcid: ConnectionId) -> Result<()> {
+        let keys = InitialKeys::derive(dcid.as_slice())?;
+        let (local_side, remote_side) = match self.role {
+            Role::Client => (Side::Client, Side::Server),
+            Role::Server => (Side::Server, Side::Client),
+        };
+        self.initial_local = PacketProtector::new(keys.get(local_side))?;
+        self.initial_remote = PacketProtector::new(keys.get(remote_side))?;
+        Ok(())
+    }
+
+    fn rebuild_server_tls(&mut self) -> Result<()> {
+        let Some(config) = self.tls_server_config.as_ref() else {
+            return Ok(());
+        };
+        self.tls = tls::Session::server(Arc::clone(config), &self.local_parameters)?;
+        self.crypto_send = [Vec::new(), Vec::new(), Vec::new()];
+        self.crypto_sent = [0; 3];
+        self.crypto_recv = [
+            CryptoStream::default(),
+            CryptoStream::default(),
+            CryptoStream::default(),
+        ];
+        self.client_hello_checked = false;
+        Ok(())
+    }
+
+    fn handle_retry(&mut self, packet: &[u8], retry: &RetryHeader) -> Result<()> {
+        if self.role != Role::Client || self.state != State::Initial {
+            return Ok(());
+        }
+        if self.retry_count > 0 || retry.token.is_empty() {
+            return Ok(());
+        }
+        if retry.scid.is_empty() {
+            return Err(Error::InvalidRetryPacket);
+        }
+        verify_retry_tag(self.original_dcid.as_slice(), packet)?;
+        self.remote_cid = Some(retry.scid);
+        self.retry_source_cid = Some(retry.scid);
+        self.initial_token = retry.token.clone();
+        self.retry_count = self.retry_count.saturating_add(1);
+        self.rederive_initial_keys(retry.scid)?;
+        self.reset_initial_space();
+        self.zero_rtt_keys = None;
+        self.early_active = false;
+        Ok(())
+    }
+
+    fn reset_initial_space(&mut self) {
+        let space = Level::Initial.index();
+        self.packet_number[space] = 0;
+        self.largest_sent[space] = None;
+        self.largest_acked[space] = None;
+        self.largest_received[space] = None;
+        self.largest_received_time[space] = None;
+        self.received[space].clear();
+        self.ack_pending[space] = false;
+        self.crypto_sent[space] = 0;
+        self.probe_pending[space] = 0;
+        self.retransmit.retain(|(entry, _)| *entry != space);
+    }
+
     pub fn poll_transmit(&mut self) -> Result<Option<Vec<u8>>> {
         self.poll_transmit_at(Instant::now())
     }
@@ -572,6 +938,10 @@ impl Connection {
         if self.state == State::Draining {
             return Ok(None);
         }
+        if let Some(packet) = self.pending_retry.take() {
+            self.bytes_sent = self.bytes_sent.saturating_add(packet.len() as u64);
+            return Ok(Some(packet));
+        }
         let Some(level) = self.next_level() else {
             return Ok(None);
         };
@@ -581,7 +951,7 @@ impl Connection {
         if self.amplification_blocked() {
             return Ok(None);
         }
-        if !ack_only && level == Level::OneRtt && !probe {
+        if !ack_only && level.is_application() && !probe {
             let minimum = MIN_ONE_RTT_PAYLOAD as u64;
             if !self.congestion.can_send(minimum) {
                 return Ok(None);
@@ -708,7 +1078,7 @@ impl Connection {
 
     fn payload_budget(&self, level: Level, ack_only: bool) -> usize {
         let base = self.max_payload_size();
-        if level != Level::OneRtt || ack_only || self.probe_pending[level.index()] > 0 {
+        if !level.is_application() || ack_only || self.probe_pending[level.index()] > 0 {
             return base;
         }
         let allowance = usize::try_from(self.congestion.send_allowance()).unwrap_or(usize::MAX);
@@ -720,7 +1090,7 @@ impl Connection {
     }
 
     fn next_pacing_deadline(&mut self, now: Instant) -> Option<Instant> {
-        if self.next_level() != Some(Level::OneRtt) {
+        if !matches!(self.next_level(), Some(Level::OneRtt | Level::ZeroRtt)) {
             return None;
         }
         let delay = self.congestion.pacing_delay(
@@ -741,6 +1111,8 @@ impl Connection {
         }
         if level == Level::OneRtt {
             !self.handshake_done_pending && !self.has_one_rtt_work()
+        } else if level == Level::ZeroRtt {
+            !self.has_one_rtt_work()
         } else {
             self.crypto_send[space].len() <= self.crypto_sent[space]
         }
@@ -751,7 +1123,7 @@ impl Connection {
     }
 
     fn open_stream(&mut self, direction: Direction) -> Result<StreamId> {
-        if self.state != State::Established {
+        if !self.can_open_streams() {
             return Err(Error::InvalidState("потоки доступны только в Established"));
         }
         let limit = match direction {
@@ -782,8 +1154,23 @@ impl Connection {
         Ok(id)
     }
 
+    fn can_open_streams(&self) -> bool {
+        self.state == State::Established
+            || (self.role == Role::Client
+                && self.early_active
+                && self.zero_rtt_keys.is_some()
+                && self.one_rtt_keys.is_none()
+                && !matches!(self.state, State::Closing | State::Draining))
+    }
+
+    fn send_parameters(&self) -> Option<&TransportParameters> {
+        self.peer_parameters
+            .as_ref()
+            .or(self.early_peer_parameters.as_ref())
+    }
+
     fn send_stream_limit(&self, id: StreamId) -> u64 {
-        let Some(parameters) = self.peer_parameters.as_ref() else {
+        let Some(parameters) = self.send_parameters() else {
             return 0;
         };
         match (id.direction(), id.is_local(self.role)) {
@@ -1062,8 +1449,7 @@ impl Connection {
 
     fn max_payload_size(&self) -> usize {
         let mtu = self
-            .peer_parameters
-            .as_ref()
+            .send_parameters()
             .and_then(|parameters| parameters.max_udp_payload_size)
             .unwrap_or(MAX_DATAGRAM_SIZE as u64);
         let mtu = usize::try_from(mtu).unwrap_or(MAX_DATAGRAM_SIZE);
@@ -1387,6 +1773,17 @@ impl Connection {
         {
             return Some(Level::OneRtt);
         }
+        if self.role == Role::Client
+            && self.early_active
+            && self.zero_rtt_keys.is_some()
+            && self.one_rtt_keys.is_none()
+            && (self.ack_pending[Level::ZeroRtt.index()]
+                || self.has_one_rtt_work()
+                || self.probe_pending[Level::ZeroRtt.index()] > 0
+                || self.retransmit_has(Level::ZeroRtt.index()))
+        {
+            return Some(Level::ZeroRtt);
+        }
         None
     }
 
@@ -1427,7 +1824,7 @@ impl Connection {
         let pending = self.crypto_send[space]
             .len()
             .saturating_sub(self.crypto_sent[space]);
-        if pending > 0 {
+        if pending > 0 && level != Level::ZeroRtt {
             let start = self.crypto_sent[space];
             let end = start + MAX_CRYPTO_CHUNK.min(pending);
             let data = Bytes::copy_from_slice(&self.crypto_send[space][start..end]);
@@ -1449,7 +1846,7 @@ impl Connection {
             ack_eliciting = true;
             frames.push(SentFrame::HandshakeDone);
         }
-        if level == Level::OneRtt && self.state != State::Closing {
+        if level.is_application() && self.state != State::Closing {
             self.build_one_rtt_frames(&mut payload, budget, &mut ack_eliciting, &mut frames)?;
         }
         if self.probe_pending[space] > 0 {
@@ -1471,7 +1868,7 @@ impl Connection {
 
     fn ack_frame_for(&self, level: Level) -> Option<AckFrame> {
         let space = level.index();
-        let delay = if level == Level::OneRtt {
+        let delay = if level.is_application() {
             let exponent = self
                 .local_parameters
                 .ack_delay_exponent
@@ -1506,26 +1903,32 @@ impl Connection {
                 dcid: remote,
                 spin: false,
                 reserved_bits: 0,
-                key_phase: false,
+                key_phase: self.key_phase,
                 packet_number_len: number_len,
                 truncated_packet_number: truncated,
                 payload_len: payload.len() + TAG_LEN,
             }
             .encode(&mut packet)?,
-            Level::Initial | Level::Handshake => {
+            Level::Initial | Level::Handshake | Level::ZeroRtt => {
                 if level == Level::Initial {
                     pad_initial(&mut payload, remote.len(), self.local_cid.len(), number_len);
                 }
+                let kind = match level {
+                    Level::Initial => LongHeaderKind::Initial,
+                    Level::ZeroRtt => LongHeaderKind::ZeroRtt,
+                    _ => LongHeaderKind::Handshake,
+                };
+                let token = if level == Level::Initial {
+                    self.initial_token.clone()
+                } else {
+                    Bytes::new()
+                };
                 LongHeader {
-                    kind: if level == Level::Initial {
-                        LongHeaderKind::Initial
-                    } else {
-                        LongHeaderKind::Handshake
-                    },
+                    kind,
                     version: QUIC_VERSION_1,
                     dcid: remote,
                     scid: self.local_cid,
-                    token: Bytes::new(),
+                    token,
                     reserved_bits: 0,
                     packet_number_len: number_len,
                     truncated_packet_number: truncated,
@@ -1548,27 +1951,131 @@ impl Connection {
     ) -> Result<()> {
         match level {
             Level::Initial => self.initial_local.protect(packet, layout, number),
-            Level::Handshake => protect_rustls(
-                &self
+            Level::Handshake => {
+                let keys = self
                     .handshake_keys
                     .as_ref()
-                    .ok_or(Error::InvalidState("нет handshake ключей"))?
-                    .local,
-                packet,
-                layout,
-                number,
-            ),
-            Level::OneRtt => protect_rustls(
-                &self
+                    .ok_or(Error::InvalidState("нет handshake ключей"))?;
+                protect_rustls(
+                    &*keys.local.header,
+                    &*keys.local.packet,
+                    packet,
+                    layout,
+                    number,
+                )
+            }
+            Level::ZeroRtt => {
+                let keys = self
+                    .zero_rtt_keys
+                    .as_ref()
+                    .ok_or(Error::InvalidState("нет 0-RTT ключей"))?;
+                protect_rustls(&*keys.header, &*keys.packet, packet, layout, number)
+            }
+            Level::OneRtt => {
+                let keys = self
                     .one_rtt_keys
                     .as_ref()
-                    .ok_or(Error::InvalidState("нет 1-RTT ключей"))?
-                    .local,
-                packet,
-                layout,
-                number,
-            ),
+                    .ok_or(Error::InvalidState("нет 1-RTT ключей"))?;
+                protect_rustls(
+                    &*keys.local.header,
+                    &*keys.local.packet,
+                    packet,
+                    layout,
+                    number,
+                )
+            }
         }
+    }
+
+    fn unprotect_zero_rtt(
+        &mut self,
+        packet: &mut [u8],
+        layout: PacketLayout,
+        largest: u64,
+    ) -> Result<(u64, Vec<u8>)> {
+        let keys = self.zero_rtt_keys.as_ref().ok_or(Error::DecryptionFailed)?;
+        unprotect_rustls(&*keys.header, &*keys.packet, packet, layout, largest)
+    }
+
+    fn unprotect_one_rtt(
+        &mut self,
+        packet: &mut [u8],
+        layout: PacketLayout,
+        largest: u64,
+    ) -> Result<(u64, Vec<u8>, bool)> {
+        let header = &*self
+            .one_rtt_keys
+            .as_ref()
+            .ok_or(Error::InvalidState("нет 1-RTT ключей"))?
+            .remote
+            .header;
+        let layout = remove_header_protection_rustls(header, packet, layout)?;
+        let first_byte = *packet.first().ok_or(Error::UnexpectedEnd)?;
+        let phase = first_byte & 0x04 != 0;
+        if phase == self.key_phase {
+            let keys = self
+                .one_rtt_keys
+                .as_ref()
+                .ok_or(Error::InvalidState("нет 1-RTT ключей"))?;
+            let (number, plaintext) =
+                decrypt_rustls(&*keys.remote.packet, packet, layout, largest)?;
+            if !self.key_update_allowed && self.key_update_remote {
+                self.key_update_allowed = true;
+                self.prev_rtt_packet_keys = None;
+            }
+            return Ok((number, plaintext, false));
+        }
+        if let Some((previous_phase, keys)) = self.prev_rtt_packet_keys.as_ref() {
+            if *previous_phase == phase {
+                let (number, plaintext) = decrypt_rustls(&*keys.remote, packet, layout, largest)?;
+                return Ok((number, plaintext, false));
+            }
+        }
+        let keys = self
+            .next_rtt_packet_keys
+            .as_ref()
+            .ok_or(Error::KeyUpdate("нет следующих 1-RTT ключей"))?;
+        let (number, plaintext) = decrypt_rustls(&*keys.remote, packet, layout, largest)?;
+        Ok((number, plaintext, true))
+    }
+
+    fn perform_key_update(&mut self, phase: bool, remote: bool) -> Result<()> {
+        if !self.key_update_allowed {
+            return Err(Error::KeyUpdate("слишком частый KeyUpdate"));
+        }
+        if phase == self.key_phase {
+            return Ok(());
+        }
+        let next = self
+            .next_rtt_packet_keys
+            .take()
+            .ok_or(Error::KeyUpdate("нет следующих 1-RTT ключей"))?;
+        let previous_phase = self.key_phase;
+        {
+            let keys = self
+                .one_rtt_keys
+                .as_mut()
+                .ok_or(Error::InvalidState("нет 1-RTT ключей"))?;
+            let old_local = std::mem::replace(&mut keys.local.packet, next.local);
+            let old_remote = std::mem::replace(&mut keys.remote.packet, next.remote);
+            self.prev_rtt_packet_keys = Some((
+                previous_phase,
+                quic::PacketKeySet {
+                    local: old_local,
+                    remote: old_remote,
+                },
+            ));
+        }
+        self.key_phase = phase;
+        self.key_update_remote = remote;
+        self.key_update_allowed = false;
+        self.key_update_first_pn = self.packet_number[Level::OneRtt.index()];
+        self.key_update_count = self.key_update_count.saturating_add(1);
+        self.next_rtt_packet_keys = self
+            .next_rtt_secrets
+            .as_mut()
+            .map(quic::Secrets::next_packet_keys);
+        Ok(())
     }
 
     fn process_packet(&mut self, packet: &mut [u8]) -> Result<()> {
@@ -1576,11 +2083,23 @@ impl Connection {
         let level = match decoded.header.packet_type() {
             PacketType::Initial => Level::Initial,
             PacketType::Handshake => Level::Handshake,
+            PacketType::ZeroRtt => Level::ZeroRtt,
             PacketType::Short => Level::OneRtt,
-            PacketType::ZeroRtt | PacketType::Retry | PacketType::VersionNegotiation => {
+            PacketType::Retry | PacketType::VersionNegotiation => {
                 return Ok(());
             }
         };
+        if level == Level::ZeroRtt {
+            if self.role != Role::Server || !self.early_data_policy.enabled() {
+                return Ok(());
+            }
+            if self.zero_rtt_keys.is_none() {
+                self.zero_rtt_keys = self.tls.zero_rtt_keys();
+            }
+            if self.zero_rtt_keys.is_none() {
+                return Ok(());
+            }
+        }
         let layout = decoded.layout.ok_or(Error::UnexpectedEnd)?;
         if let Header::Long(header) = &decoded.header {
             if self.role == Role::Client || self.remote_cid.is_none() {
@@ -1589,34 +2108,41 @@ impl Connection {
         }
         let space = level.index();
         let largest = self.largest_received[space].unwrap_or(0);
-        let (number, plaintext) = match level {
+        let (number, plaintext, changed_phase) = match level {
             Level::Initial => {
                 let unprotected = self.initial_remote.unprotect(packet, layout, largest)?;
                 (
                     unprotected.packet_number,
                     unprotected.plaintext(packet)?.to_vec(),
+                    false,
                 )
             }
-            Level::Handshake => unprotect_rustls(
-                &self
+            Level::Handshake => {
+                let keys = self
                     .handshake_keys
                     .as_ref()
-                    .ok_or(Error::InvalidState("нет handshake ключей"))?
-                    .remote,
-                packet,
-                layout,
-                largest,
-            )?,
-            Level::OneRtt => unprotect_rustls(
-                &self
-                    .one_rtt_keys
-                    .as_ref()
-                    .ok_or(Error::InvalidState("нет 1-RTT ключей"))?
-                    .remote,
-                packet,
-                layout,
-                largest,
-            )?,
+                    .ok_or(Error::InvalidState("нет handshake ключей"))?;
+                let (number, plaintext) = unprotect_rustls(
+                    &*keys.remote.header,
+                    &*keys.remote.packet,
+                    packet,
+                    layout,
+                    largest,
+                )?;
+                (number, plaintext, false)
+            }
+            Level::ZeroRtt => {
+                let Ok((number, plaintext)) = self.unprotect_zero_rtt(packet, layout, largest)
+                else {
+                    return Ok(());
+                };
+                (number, plaintext, false)
+            }
+            Level::OneRtt => {
+                let (number, plaintext, changed_phase) =
+                    self.unprotect_one_rtt(packet, layout, largest)?;
+                (number, plaintext, changed_phase)
+            }
         };
         let first_byte = *packet.first().ok_or(Error::UnexpectedEnd)?;
         match level {
@@ -1625,7 +2151,7 @@ impl Connection {
                     return Err(Error::ProtocolViolation("reserved bits в Short-пакете"));
                 }
             }
-            Level::Initial | Level::Handshake => {
+            Level::Initial | Level::Handshake | Level::ZeroRtt => {
                 if first_byte & 0x0c != 0 {
                     return Err(Error::ProtocolViolation("reserved bits в Long-пакете"));
                 }
@@ -1634,7 +2160,10 @@ impl Connection {
         if !self.received[space].insert(number) {
             return Ok(());
         }
-        if self.role == Role::Server && level != Level::Initial {
+        if changed_phase {
+            self.perform_key_update(!self.key_phase, true)?;
+        }
+        if self.role == Role::Server && matches!(level, Level::Handshake | Level::OneRtt) {
             self.address_validated = true;
         }
         if self.largest_received[space].is_none_or(|value| number > value) {
@@ -1642,6 +2171,12 @@ impl Connection {
             self.largest_received_time[space] = Some(self.clock);
         }
         self.process_frames(level, &plaintext)
+    }
+
+    fn mark_early(&mut self, level: Level, stream_id: u64) {
+        if level == Level::ZeroRtt {
+            self.early_streams.insert(StreamId::from_raw(stream_id));
+        }
     }
 
     fn process_frames(&mut self, level: Level, plaintext: &[u8]) -> Result<()> {
@@ -1663,6 +2198,9 @@ impl Connection {
                 Frame::Padding => {}
                 Frame::Ack(ack) => self.on_ack(level, &ack)?,
                 Frame::Crypto(frame) => {
+                    if level == Level::ZeroRtt {
+                        return Err(Error::ProtocolViolation("CRYPTO в 0-RTT"));
+                    }
                     if level == Level::OneRtt && self.role == Role::Server {
                         return Err(Error::TlsHandshakeFailed);
                     }
@@ -1681,6 +2219,7 @@ impl Connection {
                 }
                 Frame::Ping => ack_eliciting = true,
                 Frame::HandshakeDone => {
+                    require_one_rtt(level, "HANDSHAKE_DONE")?;
                     if self.role == Role::Server {
                         return Err(Error::ProtocolViolation("HANDSHAKE_DONE получен сервером"));
                     }
@@ -1688,6 +2227,7 @@ impl Connection {
                     self.state = State::Established;
                 }
                 Frame::NewToken(_) => {
+                    require_one_rtt(level, "NEW_TOKEN")?;
                     if self.role == Role::Server {
                         return Err(Error::ProtocolViolation("NEW_TOKEN получен сервером"));
                     }
@@ -1699,32 +2239,35 @@ impl Connection {
                     return Ok(());
                 }
                 Frame::Stream(frame) => {
-                    require_one_rtt(level, "STREAM")?;
+                    require_application(level, "STREAM")?;
+                    self.mark_early(level, frame.stream_id);
                     ack_eliciting = true;
                     self.on_stream_frame(frame)?;
                 }
                 Frame::ResetStream(frame) => {
-                    require_one_rtt(level, "RESET_STREAM")?;
+                    require_application(level, "RESET_STREAM")?;
+                    self.mark_early(level, frame.stream_id);
                     ack_eliciting = true;
                     self.on_reset_stream(frame)?;
                 }
                 Frame::StopSending(frame) => {
-                    require_one_rtt(level, "STOP_SENDING")?;
+                    require_application(level, "STOP_SENDING")?;
+                    self.mark_early(level, frame.stream_id);
                     ack_eliciting = true;
                     self.on_stop_sending(frame)?;
                 }
                 Frame::MaxData(value) => {
-                    require_one_rtt(level, "MAX_DATA")?;
+                    require_application(level, "MAX_DATA")?;
                     ack_eliciting = true;
                     self.on_max_data(value);
                 }
                 Frame::MaxStreamData(frame) => {
-                    require_one_rtt(level, "MAX_STREAM_DATA")?;
+                    require_application(level, "MAX_STREAM_DATA")?;
                     ack_eliciting = true;
                     self.on_max_stream_data(frame)?;
                 }
                 Frame::MaxStreams(frame) => {
-                    require_one_rtt(level, "MAX_STREAMS")?;
+                    require_application(level, "MAX_STREAMS")?;
                     if frame.maximum_streams > crate::transport_params::MAX_STREAMS_LIMIT {
                         return Err(Error::MalformedFrame("MAX_STREAMS > 2^60"));
                     }
@@ -1732,15 +2275,15 @@ impl Connection {
                     self.on_max_streams(frame);
                 }
                 Frame::DataBlocked(_) => {
-                    require_one_rtt(level, "DATA_BLOCKED")?;
+                    require_application(level, "DATA_BLOCKED")?;
                     ack_eliciting = true;
                 }
                 Frame::StreamDataBlocked(_) => {
-                    require_one_rtt(level, "STREAM_DATA_BLOCKED")?;
+                    require_application(level, "STREAM_DATA_BLOCKED")?;
                     ack_eliciting = true;
                 }
                 Frame::StreamsBlocked(frame) => {
-                    require_one_rtt(level, "STREAMS_BLOCKED")?;
+                    require_application(level, "STREAMS_BLOCKED")?;
                     if frame.stream_limit > crate::transport_params::MAX_STREAMS_LIMIT {
                         return Err(Error::MalformedFrame("STREAMS_BLOCKED > 2^60"));
                     }
@@ -1757,14 +2300,14 @@ impl Connection {
                 }
                 #[cfg(feature = "datagram")]
                 Frame::Datagram(frame) => {
-                    require_one_rtt(level, "DATAGRAM")?;
+                    require_application(level, "DATAGRAM")?;
                     ack_eliciting = true;
                     self.on_datagram(frame)?;
                 }
                 other => {
                     if level != Level::OneRtt {
                         return Err(Error::ProtocolViolation(
-                            "фрейм недопустим в Initial/Handshake",
+                            "фрейм недопустим на этом уровне шифрования",
                         ));
                     }
                     if frame_type_is_ack_eliciting(&other) {
@@ -1816,6 +2359,13 @@ impl Connection {
         if self.largest_acked[space].is_none_or(|current| ack.largest_acknowledged > current) {
             self.largest_acked[space] = Some(ack.largest_acknowledged);
         }
+        if level == Level::OneRtt
+            && !self.key_update_allowed
+            && ack.largest_acknowledged >= self.key_update_first_pn
+        {
+            self.key_update_allowed = true;
+            self.prev_rtt_packet_keys = None;
+        }
         Ok(())
     }
 
@@ -1838,8 +2388,20 @@ impl Connection {
                     self.handshake_keys = Some(keys);
                     true
                 }
-                Some(quic::KeyChange::OneRtt { keys, .. }) => {
+                Some(quic::KeyChange::OneRtt { keys, next }) => {
                     self.one_rtt_keys = Some(keys);
+                    self.next_rtt_secrets = Some(next);
+                    self.next_rtt_packet_keys = self
+                        .next_rtt_secrets
+                        .as_mut()
+                        .map(quic::Secrets::next_packet_keys);
+                    self.key_update_allowed = true;
+                    self.key_update_first_pn = self.packet_number[Level::OneRtt.index()];
+                    if self.role == Role::Client {
+                        self.early_accepted = self.tls.early_data_accepted();
+                        self.early_active = false;
+                        self.zero_rtt_keys = None;
+                    }
                     true
                 }
                 None => false,
@@ -1867,22 +2429,38 @@ impl Connection {
             if self.role == Role::Server && !was_established {
                 self.handshake_done_pending = true;
             }
+            if self.role == Role::Client {
+                self.early_accepted = self.tls.early_data_accepted();
+                self.early_active = false;
+            }
         }
         if self.peer_parameters.is_none() {
             match self.tls.peer_transport_parameters()? {
                 Some(parameters) => {
-                    if self.role == Role::Server {
-                        parameters.validate_client(self.remote_cid.as_ref())?;
+                    if self.role == Role::Client && self.tls.is_handshaking() {
+                        if self.early_peer_parameters.is_none() {
+                            self.early_peer_parameters = Some(parameters);
+                        }
+                    } else {
+                        if self.role == Role::Server {
+                            parameters.validate_client(self.remote_cid.as_ref())?;
+                        } else {
+                            parameters.validate_server(
+                                &self.original_dcid,
+                                self.retry_source_cid.as_ref(),
+                            )?;
+                        }
+                        self.send_max_data = parameters.initial_max_data.unwrap_or(0);
+                        self.peer_max_streams_bidi =
+                            parameters.initial_max_streams_bidi.unwrap_or(0);
+                        self.peer_max_streams_uni = parameters.initial_max_streams_uni.unwrap_or(0);
+                        if let Some(max_ack_delay) = parameters.max_ack_delay {
+                            self.recovery
+                                .rtt_mut()
+                                .set_max_ack_delay(Duration::from_millis(max_ack_delay));
+                        }
+                        self.peer_parameters = Some(parameters);
                     }
-                    self.send_max_data = parameters.initial_max_data.unwrap_or(0);
-                    self.peer_max_streams_bidi = parameters.initial_max_streams_bidi.unwrap_or(0);
-                    self.peer_max_streams_uni = parameters.initial_max_streams_uni.unwrap_or(0);
-                    if let Some(max_ack_delay) = parameters.max_ack_delay {
-                        self.recovery
-                            .rtt_mut()
-                            .set_max_ack_delay(Duration::from_millis(max_ack_delay));
-                    }
-                    self.peer_parameters = Some(parameters);
                 }
                 None => {
                     if self.role == Role::Server && !self.tls.is_handshaking() {
@@ -2024,6 +2602,14 @@ fn require_one_rtt(level: Level, name: &'static str) -> Result<()> {
     }
 }
 
+fn require_application(level: Level, name: &'static str) -> Result<()> {
+    if level.is_application() {
+        Ok(())
+    } else {
+        Err(Error::ProtocolViolation(name))
+    }
+}
+
 fn direction_index(direction: Direction) -> usize {
     match direction {
         Direction::Bidi => 0,
@@ -2063,8 +2649,10 @@ fn ack_frame(received: &BTreeSet<u64>, ack_delay: u64) -> Option<AckFrame> {
     })
 }
 
-fn packet_length(buf: &[u8], short_dcid_len: usize) -> Result<Option<usize>> {
-    let decoded = Header::decode(buf, short_dcid_len)?;
+fn decoded_packet_length(
+    decoded: &crate::header::DecodedHeader,
+    remaining: usize,
+) -> Result<Option<usize>> {
     match decoded.header {
         Header::Long(_) => {
             let layout = decoded.layout.ok_or(Error::UnexpectedEnd)?;
@@ -2078,7 +2666,7 @@ fn packet_length(buf: &[u8], short_dcid_len: usize) -> Result<Option<usize>> {
                     .ok_or(Error::LengthExceedsPacket)?,
             ))
         }
-        Header::Short(_) => Ok(Some(buf.len())),
+        Header::Short(_) => Ok(decoded.layout.map(|_| remaining)),
         Header::Retry(_) | Header::VersionNegotiation(_) => Ok(None),
     }
 }
@@ -2104,21 +2692,21 @@ fn pad_initial(payload: &mut Vec<u8>, dcid_len: usize, scid_len: usize, number_l
 }
 
 fn protect_rustls(
-    keys: &quic::DirectionalKeys,
+    header: &dyn HeaderProtectionKey,
+    packet_key: &dyn PacketKey,
     packet: &mut Vec<u8>,
     layout: PacketLayout,
     number: u64,
 ) -> Result<()> {
     let payload_offset = layout.payload_offset;
-    let (header, payload) = packet.split_at_mut(payload_offset);
-    let tag = keys
-        .packet
-        .encrypt_in_place(number, header, payload)
+    let (packet_header, payload) = packet.split_at_mut(payload_offset);
+    let tag = packet_key
+        .encrypt_in_place(number, packet_header, payload)
         .map_err(|_| Error::EncryptionFailed)?;
     packet.extend_from_slice(tag.as_ref());
     let sample_start = layout.header_protection_sample_offset();
     let sample_end = sample_start
-        .checked_add(keys.header.sample_len())
+        .checked_add(header.sample_len())
         .ok_or(Error::LengthExceedsPacket)?;
     let sample = packet
         .get(sample_start..sample_end)
@@ -2135,21 +2723,20 @@ fn protect_rustls(
     let (first_part, rest) = packet.split_at_mut(1);
     let first = first_part.first_mut().ok_or(Error::UnexpectedEnd)?;
     let number_bytes = rest.get_mut(start..end).ok_or(Error::LengthExceedsPacket)?;
-    keys.header
+    header
         .encrypt_in_place(&sample, first, number_bytes)
         .map_err(|_| Error::EncryptionFailed)
 }
 
-fn unprotect_rustls(
-    keys: &quic::DirectionalKeys,
+fn remove_header_protection_rustls(
+    header: &dyn HeaderProtectionKey,
     packet: &mut [u8],
     layout: PacketLayout,
-    largest: u64,
-) -> Result<(u64, Vec<u8>)> {
+) -> Result<PacketLayout> {
     let number_offset = layout.packet_number_offset;
     let sample_start = layout.header_protection_sample_offset();
     let sample_end = sample_start
-        .checked_add(keys.header.sample_len())
+        .checked_add(header.sample_len())
         .ok_or(Error::LengthExceedsPacket)?;
     let sample = packet
         .get(sample_start..sample_end)
@@ -2163,26 +2750,78 @@ fn unprotect_rustls(
         let (first_part, rest) = packet.split_at_mut(1);
         let first = first_part.first_mut().ok_or(Error::UnexpectedEnd)?;
         let number_bytes = rest.get_mut(start..end).ok_or(Error::UnexpectedEnd)?;
-        keys.header
+        header
             .decrypt_in_place(&sample, first, number_bytes)
             .map_err(|_| Error::DecryptionFailed)?;
     }
     let first_byte = *packet.first().ok_or(Error::UnexpectedEnd)?;
     let number_len = (first_byte & 0x03) + 1;
-    let truncated = packet_number::read(
-        packet.get(number_offset..).ok_or(Error::UnexpectedEnd)?,
-        number_len,
-    )?;
-    let number = packet_number::decode(largest, truncated, number_len)?;
-    let header_end = number_offset
+    let number_end = number_offset
         .checked_add(usize::from(number_len))
         .ok_or(Error::LengthExceedsPacket)?;
+    let protected_len = if first_byte & 0x80 != 0 {
+        usize::from(layout.packet_number_len)
+            .checked_add(layout.payload_len.ok_or(Error::UnexpectedEnd)?)
+            .and_then(|declared| declared.checked_sub(usize::from(number_len)))
+            .ok_or(Error::LengthExceedsPacket)?
+    } else {
+        packet
+            .len()
+            .checked_sub(number_end)
+            .ok_or(Error::LengthExceedsPacket)?
+    };
+    if protected_len < TAG_LEN {
+        return Err(Error::InvalidPacketLength("payload короче AEAD-тега"));
+    }
+    if number_end
+        .checked_add(protected_len)
+        .is_none_or(|total| total > packet.len())
+    {
+        return Err(Error::LengthExceedsPacket);
+    }
+    Ok(PacketLayout {
+        packet_number_offset: number_offset,
+        packet_number_len: number_len,
+        payload_offset: number_end,
+        payload_len: Some(protected_len),
+    })
+}
+
+fn decrypt_rustls(
+    packet_key: &dyn PacketKey,
+    packet: &mut [u8],
+    layout: PacketLayout,
+    largest: u64,
+) -> Result<(u64, Vec<u8>)> {
+    let number_offset = layout.packet_number_offset;
+    let truncated = packet_number::read(
+        packet.get(number_offset..).ok_or(Error::UnexpectedEnd)?,
+        layout.packet_number_len,
+    )?;
+    let number = packet_number::decode(largest, truncated, layout.packet_number_len)?;
+    let header_end = layout.payload_offset;
+    let protected_len = layout
+        .payload_len
+        .ok_or(Error::InvalidPacketLength("у layout нет длины payload"))?;
     let (header, payload) = packet.split_at_mut(header_end);
-    let plaintext = keys
-        .packet
+    let payload = payload
+        .get_mut(..protected_len)
+        .ok_or(Error::LengthExceedsPacket)?;
+    let plaintext = packet_key
         .decrypt_in_place(number, header, payload)
         .map_err(|_| Error::DecryptionFailed)?;
     Ok((number, plaintext.to_vec()))
+}
+
+fn unprotect_rustls(
+    header: &dyn HeaderProtectionKey,
+    packet_key: &dyn PacketKey,
+    packet: &mut [u8],
+    layout: PacketLayout,
+    largest: u64,
+) -> Result<(u64, Vec<u8>)> {
+    let layout = remove_header_protection_rustls(header, packet, layout)?;
+    decrypt_rustls(packet_key, packet, layout, largest)
 }
 
 #[cfg(test)]
@@ -2251,6 +2890,15 @@ mod tests {
         client_alpn: &[&[u8]],
         server_alpn: &[&[u8]],
     ) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
+        configs_with_early_data(client_alpn, server_alpn, false)
+    }
+
+    #[allow(deprecated)]
+    fn configs_with_early_data(
+        client_alpn: &[&[u8]],
+        server_alpn: &[&[u8]],
+        enable_early_data: bool,
+    ) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
         let certified = certified();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let chain = vec![certified.cert.der().clone()];
@@ -2271,6 +2919,7 @@ mod tests {
             .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
             .with_no_client_auth();
         client.alpn_protocols = client_alpn.iter().map(|value| value.to_vec()).collect();
+        client.enable_early_data = enable_early_data;
         (Arc::new(client), Arc::new(server))
     }
 
@@ -2377,10 +3026,64 @@ mod tests {
         }
     }
 
+    fn drive_with_peer(
+        client: &mut Connection,
+        server: &mut Connection,
+        peer: SocketAddr,
+        max_rounds: usize,
+    ) {
+        for _ in 0..max_rounds {
+            let mut progress = false;
+            while let Some(datagram) = client.poll_transmit().expect("client tx") {
+                server
+                    .receive_from(&datagram, peer)
+                    .expect("server rx via peer");
+                progress = true;
+            }
+            while let Some(datagram) = server.poll_transmit().expect("server tx") {
+                client.receive(&datagram).expect("client rx");
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
     fn pair(max_rounds: usize) -> (Connection, Connection) {
         let (mut client, mut server) = new_pair();
         drive(&mut client, &mut server, max_rounds);
         (client, server)
+    }
+
+    fn retry_pair(
+        initial_dcid: ConnectionId,
+        server_cid: ConnectionId,
+        peer: SocketAddr,
+        early_data: EarlyDataPolicy,
+    ) -> (Connection, Connection, Arc<ClientConfig>, Arc<ServerConfig>) {
+        let (client_config, server_config) = configs_with_early_data(&[b"h3"], &[b"h3"], true);
+        let client = Connection::new_client(
+            Arc::clone(&client_config),
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[1, 2, 3, 4]),
+            initial_dcid,
+            transport_parameters(),
+        )
+        .expect("client");
+        let server = Connection::new_server_with_options(
+            Arc::clone(&server_config),
+            server_cid,
+            initial_dcid,
+            transport_parameters(),
+            ServerOptions {
+                early_data,
+                retry: Some(RetryConfig::new([0x42; 32], Duration::from_secs(10))),
+                peer_address: Some(peer),
+            },
+        )
+        .expect("server");
+        (client, server, client_config, server_config)
     }
 
     #[test]
@@ -2390,6 +3093,245 @@ mod tests {
         assert_eq!(server.state(), State::Established);
         assert_eq!(client.alpn_protocol(), Some(b"h3".as_slice()));
         assert_eq!(server.alpn_protocol(), Some(b"h3".as_slice()));
+    }
+
+    #[test]
+    fn retry_handshake_switches_cids_and_validates_address() {
+        let peer: SocketAddr = "127.0.0.1:4433".parse().expect("peer");
+        let initial_dcid = cid(&[9, 10, 11, 12]);
+        let server_cid = cid(&[5, 6, 7, 8]);
+        let (mut client, mut server, _, _) =
+            retry_pair(initial_dcid, server_cid, peer, EarlyDataPolicy::Disabled);
+        let initial = client
+            .poll_transmit()
+            .expect("tx")
+            .expect("initial datagram");
+        server.receive_from(&initial, peer).expect("server rx");
+        let retry = server
+            .poll_transmit()
+            .expect("retry tx")
+            .expect("retry datagram");
+        let decoded = Header::decode(&retry, 0).expect("decode retry");
+        assert_eq!(decoded.header.packet_type(), PacketType::Retry);
+        client.receive(&retry).expect("client rx retry");
+        assert_eq!(client.retry_count(), 1);
+        assert_eq!(client.remote_cid(), Some(server_cid));
+        drive_with_peer(&mut client, &mut server, peer, 40);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+        assert!(server.address_validated());
+        let params = client.peer_parameters().expect("client params");
+        assert_eq!(
+            params.original_destination_connection_id,
+            Some(initial_dcid)
+        );
+        assert_eq!(params.retry_source_connection_id, Some(server_cid));
+    }
+
+    #[test]
+    fn retry_token_is_required_after_retry() {
+        let peer: SocketAddr = "127.0.0.1:4434".parse().expect("peer");
+        let initial_dcid = cid(&[0x21, 0x22]);
+        let (mut client, mut server, _, _) = retry_pair(
+            initial_dcid,
+            cid(&[0x31, 0x32]),
+            peer,
+            EarlyDataPolicy::Disabled,
+        );
+        let initial = client
+            .poll_transmit()
+            .expect("tx")
+            .expect("initial datagram");
+        server.receive_from(&initial, peer).expect("server rx");
+        let retry = server
+            .poll_transmit()
+            .expect("retry tx")
+            .expect("retry datagram");
+        client.receive(&retry).expect("client rx retry");
+        client.initial_token = Bytes::from_static(b"bogus-token");
+        let tampered = client
+            .poll_transmit()
+            .expect("tx")
+            .expect("initial datagram");
+        assert_eq!(
+            server.receive_from(&tampered, peer),
+            Err(Error::InvalidToken)
+        );
+    }
+
+    #[test]
+    fn zero_rtt_stream_is_delivered_when_allowed() {
+        let peer: SocketAddr = "127.0.0.1:4435".parse().expect("peer");
+        let (client_config, server_config) = configs_with_early_data(&[b"h3"], &[b"h3"], true);
+        let params = transport_parameters();
+        let mut client = Connection::new_client(
+            Arc::clone(&client_config),
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[1, 2, 3, 4]),
+            cid(&[9, 10, 11, 12]),
+            params.clone(),
+        )
+        .expect("client");
+        let mut server = Connection::new_server_with_options(
+            Arc::clone(&server_config),
+            cid(&[5, 6, 7, 8]),
+            cid(&[9, 10, 11, 12]),
+            params.clone(),
+            ServerOptions {
+                early_data: EarlyDataPolicy::Allow,
+                retry: None,
+                peer_address: Some(peer),
+            },
+        )
+        .expect("server");
+        drive_with_peer(&mut client, &mut server, peer, 40);
+        assert_eq!(client.state(), State::Established);
+        let remembered = client.peer_parameters().cloned().expect("remembered");
+
+        let mut client = Connection::new_client(
+            client_config,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[0x11, 0x12, 0x13, 0x14]),
+            cid(&[0x21, 0x22, 0x23, 0x24]),
+            params.clone(),
+        )
+        .expect("resumed client");
+        assert!(client.zero_rtt_keys.is_some());
+        client.enable_early_data(&remembered).expect("enable 0-rtt");
+        let id = client.open_bidi().expect("early stream");
+        client
+            .write_stream(id, b"early-data", true)
+            .expect("early write");
+        let mut server = Connection::new_server_with_options(
+            server_config,
+            cid(&[0x31, 0x32, 0x33, 0x34]),
+            cid(&[0x21, 0x22, 0x23, 0x24]),
+            params,
+            ServerOptions {
+                early_data: EarlyDataPolicy::Allow,
+                retry: None,
+                peer_address: Some(peer),
+            },
+        )
+        .expect("resumed server");
+        drive_with_peer(&mut client, &mut server, peer, 40);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(client.early_data_accepted(), Some(true));
+        assert_eq!(server.accept_bidi(), Some(id));
+        assert!(server.is_early_stream(id));
+        let mut buffer = [0_u8; 16];
+        let (len, fin) = server.read_stream(id, &mut buffer).expect("read early");
+        assert_eq!(&buffer[..len], b"early-data");
+        assert!(fin);
+    }
+
+    #[test]
+    fn zero_rtt_stream_is_rejected_when_disabled() {
+        let peer: SocketAddr = "127.0.0.1:4436".parse().expect("peer");
+        let (client_config, server_config) = configs_with_early_data(&[b"h3"], &[b"h3"], true);
+        let params = transport_parameters();
+        let mut client = Connection::new_client(
+            Arc::clone(&client_config),
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[1, 2, 3, 4]),
+            cid(&[9, 10, 11, 12]),
+            params.clone(),
+        )
+        .expect("client");
+        let mut server = Connection::new_server_with_options(
+            Arc::clone(&server_config),
+            cid(&[5, 6, 7, 8]),
+            cid(&[9, 10, 11, 12]),
+            params.clone(),
+            ServerOptions {
+                early_data: EarlyDataPolicy::Allow,
+                retry: None,
+                peer_address: Some(peer),
+            },
+        )
+        .expect("server");
+        drive_with_peer(&mut client, &mut server, peer, 40);
+        let remembered = client.peer_parameters().cloned().expect("remembered");
+
+        let mut client = Connection::new_client(
+            client_config,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[0x11, 0x12, 0x13, 0x14]),
+            cid(&[0x21, 0x22, 0x23, 0x24]),
+            params.clone(),
+        )
+        .expect("resumed client");
+        client.enable_early_data(&remembered).expect("enable 0-rtt");
+        let id = client.open_bidi().expect("early stream");
+        client
+            .write_stream(id, b"early-data", true)
+            .expect("early write");
+        let mut server = Connection::new_server_with_options(
+            server_config,
+            cid(&[0x31, 0x32, 0x33, 0x34]),
+            cid(&[0x21, 0x22, 0x23, 0x24]),
+            params,
+            ServerOptions {
+                early_data: EarlyDataPolicy::Disabled,
+                retry: None,
+                peer_address: Some(peer),
+            },
+        )
+        .expect("resumed server");
+        drive_with_peer(&mut client, &mut server, peer, 40);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(client.early_data_accepted(), Some(false));
+        assert_eq!(server.accept_bidi(), None);
+    }
+
+    #[test]
+    fn crypto_frame_in_zero_rtt_is_a_protocol_violation() {
+        let (_client, mut server) = pair(20);
+        let frame = Frame::Crypto(CryptoFrame {
+            offset: 0,
+            data: Bytes::from_static(b"tls"),
+        })
+        .encode_to_vec()
+        .expect("encode");
+        assert_eq!(
+            server.process_frames(Level::ZeroRtt, &frame),
+            Err(Error::ProtocolViolation("CRYPTO в 0-RTT"))
+        );
+    }
+
+    #[test]
+    fn key_update_rotates_keys_and_keeps_streams_working() {
+        let (mut client, mut server) = pair(20);
+        assert!(!client.key_phase());
+        client.initiate_key_update().expect("key update");
+        assert!(client.key_phase());
+        assert_eq!(client.key_update_count(), 1);
+        let id = client.open_bidi().expect("open");
+        client
+            .write_stream(id, b"after-update", true)
+            .expect("write");
+        drive(&mut client, &mut server, 20);
+        assert!(server.key_phase());
+        assert_eq!(server.key_update_count(), 1);
+        assert_eq!(server.accept_bidi(), Some(id));
+        let mut buffer = [0_u8; 16];
+        let (len, fin) = server.read_stream(id, &mut buffer).expect("read");
+        assert_eq!(&buffer[..len], b"after-update");
+        assert!(fin);
+        assert!(client.key_update_allowed);
+        client.initiate_key_update().expect("second key update");
+        assert!(!client.key_phase());
+    }
+
+    #[test]
+    fn key_update_is_rate_limited_before_ack() {
+        let (mut client, mut server) = pair(20);
+        client.initiate_key_update().expect("key update");
+        assert_eq!(
+            client.initiate_key_update(),
+            Err(Error::KeyUpdate("предыдущий Key Update не подтверждён"))
+        );
+        drive(&mut client, &mut server, 10);
     }
 
     fn client_hello_with_extensions(extensions: &[(u16, &[u8])]) -> Vec<u8> {

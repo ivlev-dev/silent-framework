@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use silent_ws::OpCode;
 
 pub const CLIENT_MASK: [u8; 4] = [0x12, 0x34, 0x56, 0x78];

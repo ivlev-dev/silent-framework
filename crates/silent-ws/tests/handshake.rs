@@ -1,7 +1,8 @@
 use silent_ws::{
-    accept_key, Extensions, HandshakeOptions, HandshakeRejection, HandshakeRequest, HttpStatus,
-    PerMessageDeflateConfig, WsError,
+    accept_key, HandshakeOptions, HandshakeRejection, HandshakeRequest, HttpStatus, WsError,
 };
+#[cfg(feature = "permessage-deflate")]
+use silent_ws::{Extensions, PerMessageDeflateConfig};
 
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -240,8 +241,48 @@ fn parses_extension_offer() {
     assert_eq!(offer.parameters[0].value, None);
 }
 
+#[cfg(feature = "permessage-deflate")]
 #[test]
-fn rejects_requested_permessage_deflate_until_implemented() {
+fn negotiates_permessage_deflate_with_offer_parameters() {
+    let text = request_text().replace(
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+        "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; \
+         server_no_context_takeover; client_max_window_bits=12; server_max_window_bits=10\r\n",
+    );
+    let request = parse_ok(&text);
+    let options = HandshakeOptions {
+        extensions: Extensions {
+            permessage_deflate: Some(PerMessageDeflateConfig {
+                server_max_window_bits: Some(9),
+                client_max_window_bits: Some(11),
+                server_no_context_takeover: false,
+                client_no_context_takeover: false,
+            }),
+        },
+        ..HandshakeOptions::default()
+    };
+    let response = request.accept(&options).expect("handshake should pass");
+    assert_eq!(response.status(), HttpStatus::SwitchingProtocols);
+    assert_eq!(
+        response.header("Sec-WebSocket-Extensions"),
+        Some(
+            "permessage-deflate; server_max_window_bits=9; client_max_window_bits=11; \
+             server_no_context_takeover; client_no_context_takeover"
+        )
+    );
+    let negotiated = response
+        .extensions()
+        .permessage_deflate
+        .expect("extension negotiated");
+    assert_eq!(negotiated.server_max_window_bits, Some(9));
+    assert_eq!(negotiated.client_max_window_bits, Some(11));
+    assert!(negotiated.server_no_context_takeover);
+    assert!(negotiated.client_no_context_takeover);
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[test]
+fn negotiates_permessage_deflate_with_default_configuration() {
     let request = parse_ok(&request_text());
     let options = HandshakeOptions {
         extensions: Extensions {
@@ -249,10 +290,111 @@ fn rejects_requested_permessage_deflate_until_implemented() {
         },
         ..HandshakeOptions::default()
     };
-    let error = request
-        .accept(&options)
-        .expect_err("permessage-deflate is not implemented");
-    assert_eq!(rejection(error).status, HttpStatus::BadRequest);
+    let response = request.accept(&options).expect("handshake should pass");
+    assert_eq!(
+        response.header("Sec-WebSocket-Extensions"),
+        Some("permessage-deflate; client_max_window_bits=15")
+    );
+    let negotiated = response
+        .extensions()
+        .permessage_deflate
+        .expect("extension negotiated");
+    assert_eq!(negotiated.client_max_window_bits, Some(15));
+    assert_eq!(negotiated.server_max_window_bits, None);
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[test]
+fn does_not_advertise_client_window_bits_when_not_offered() {
+    let text = request_text().replace(
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+        "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+    );
+    let request = parse_ok(&text);
+    let options = HandshakeOptions {
+        extensions: Extensions {
+            permessage_deflate: Some(PerMessageDeflateConfig {
+                client_max_window_bits: Some(9),
+                ..PerMessageDeflateConfig::default()
+            }),
+        },
+        ..HandshakeOptions::default()
+    };
+    let response = request.accept(&options).expect("handshake should pass");
+    assert_eq!(
+        response.header("Sec-WebSocket-Extensions"),
+        Some("permessage-deflate")
+    );
+    let negotiated = response
+        .extensions()
+        .permessage_deflate
+        .expect("extension negotiated");
+    assert_eq!(negotiated.client_max_window_bits, None);
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[test]
+fn declines_invalid_permessage_deflate_offers() {
+    let invalid = [
+        "permessage-deflate; unknown_parameter",
+        "permessage-deflate; client_max_window_bits; client_max_window_bits",
+        "permessage-deflate; server_max_window_bits=7",
+        "permessage-deflate; server_max_window_bits=16",
+        "permessage-deflate; server_max_window_bits",
+        "permessage-deflate; client_max_window_bits=09",
+        "permessage-deflate; server_no_context_takeover=1",
+        "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+    ];
+    let options = HandshakeOptions {
+        extensions: Extensions {
+            permessage_deflate: Some(PerMessageDeflateConfig::default()),
+        },
+        ..HandshakeOptions::default()
+    };
+    for offer in invalid {
+        let text = request_text().replace(
+            "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+            &format!("Sec-WebSocket-Extensions: {offer}\r\n"),
+        );
+        let request = parse_ok(&text);
+        let response = request
+            .accept(&options)
+            .unwrap_or_else(|error| panic!("handshake must still pass for {offer}: {error}"));
+        assert_eq!(response.status(), HttpStatus::SwitchingProtocols);
+        assert_eq!(
+            response.header("Sec-WebSocket-Extensions"),
+            None,
+            "offer must be declined: {offer}"
+        );
+        assert!(response.extensions().is_empty(), "offer: {offer}");
+    }
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[test]
+fn rejects_invalid_server_permessage_deflate_configuration() {
+    let request = parse_ok(&request_text());
+    for config in [
+        PerMessageDeflateConfig {
+            server_max_window_bits: Some(7),
+            ..PerMessageDeflateConfig::default()
+        },
+        PerMessageDeflateConfig {
+            client_max_window_bits: Some(16),
+            ..PerMessageDeflateConfig::default()
+        },
+    ] {
+        let options = HandshakeOptions {
+            extensions: Extensions {
+                permessage_deflate: Some(config),
+            },
+            ..HandshakeOptions::default()
+        };
+        let error = request
+            .accept(&options)
+            .expect_err("invalid configuration must be rejected");
+        assert!(matches!(error, WsError::InvalidConfig(_)), "{error:?}");
+    }
 }
 
 #[test]

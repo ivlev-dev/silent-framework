@@ -5,7 +5,9 @@ compile_error!("silent-io поддерживает только Linux");
 
 mod addr;
 mod error;
+mod fixed;
 mod op;
+mod provided;
 mod reactor;
 mod runtime;
 mod slab;
@@ -17,7 +19,7 @@ mod waker;
 pub use error::{Error, Result};
 pub use runtime::{block_on, spawn, JoinHandle, Runtime};
 pub use std::net::Shutdown;
-pub use tcp::{TcpListener, TcpStream};
+pub use tcp::{TcpListener, TcpStream, ZERO_COPY_THRESHOLD};
 pub use time::{sleep, timeout, Sleep};
 pub use udp::UdpSocket;
 

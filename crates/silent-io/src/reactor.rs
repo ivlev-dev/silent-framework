@@ -7,27 +7,41 @@ use std::sync::Arc;
 use io_uring::{cqueue, opcode, squeue, types, IoUring};
 
 use crate::error::{Error, Result};
-use crate::op::{Completion, Spec};
+use crate::fixed::FixedBuffers;
+use crate::op::{Completion, Spec, ZcState};
+use crate::provided::{BufferPool, BUFFER_COUNT, BUFFER_SIZE};
 use crate::slab::Slab;
 use crate::tcp::listener::{AcceptSlot, AcceptStep};
+use crate::tcp::recv::{RecvSlot, RecvStep};
 use crate::waker::WakeQueue;
 
 const CANCEL_TAG: u64 = 1u64 << 63;
 const CQ_BATCH: usize = 64;
 const PUSH_RETRIES: usize = 16;
 const CANCEL_ROUNDS: usize = 1024;
+const RECV_BUFFER_GROUP: u16 = 0;
 
 enum OpKind {
     Request(Rc<Completion>),
+    ZeroCopy {
+        completion: Rc<Completion>,
+        state: Rc<ZcState>,
+    },
     Accept(Arc<AcceptSlot>),
     AcceptPoll(Arc<AcceptSlot>),
+    Recv(Rc<RecvSlot>),
     Wake,
 }
 
 enum Action {
     Request(Rc<Completion>),
+    ZeroCopy {
+        completion: Rc<Completion>,
+        state: Rc<ZcState>,
+    },
     Accept(Arc<AcceptSlot>),
     AcceptPoll(Arc<AcceptSlot>),
+    Recv(Rc<RecvSlot>),
     Wake,
 }
 
@@ -88,6 +102,54 @@ impl Reactor {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn submit_zc(
+        &mut self,
+        spec: Spec,
+        completion: &Rc<Completion>,
+        state: &Rc<ZcState>,
+    ) -> Result<usize> {
+        let id = self.ops.insert(OpKind::ZeroCopy {
+            completion: Rc::clone(completion),
+            state: Rc::clone(state),
+        });
+        match self.push(spec.entry(id as u64)) {
+            Ok(()) => Ok(id),
+            Err(error) => {
+                self.ops.remove(id);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn create_buffer_pool(&self) -> Result<Rc<BufferPool>> {
+        BufferPool::new(&self.ring, RECV_BUFFER_GROUP, BUFFER_COUNT, BUFFER_SIZE)
+    }
+
+    pub(crate) fn create_fixed_buffers(&self) -> Rc<FixedBuffers> {
+        FixedBuffers::new(&self.ring)
+    }
+
+    pub(crate) fn arm_recv(&mut self, slot: &Rc<RecvSlot>) {
+        if !slot.wants_arm() {
+            return;
+        }
+        let pool = Rc::clone(slot.pool());
+        if !pool.has_free() {
+            pool.wait_for_buffer(slot);
+            return;
+        }
+        let id = self.ops.insert(OpKind::Recv(Rc::clone(slot)));
+        let entry = opcode::RecvMulti::new(types::Fd(slot.fd()), pool.bgid())
+            .build()
+            .user_data(id as u64);
+        if let Err(error) = self.push(entry) {
+            self.ops.remove(id);
+            slot.fail(error);
+            return;
+        }
+        slot.set_armed(id, self.runtime);
     }
 
     pub(crate) fn arm_accept(&mut self, slot: &Arc<AcceptSlot>) -> Result<()> {
@@ -215,6 +277,18 @@ impl Reactor {
         slot.set_poll_id(id, self.runtime);
     }
 
+    fn schedule_recv_rearm(&mut self, slot: &Rc<RecvSlot>) {
+        if !slot.wants_arm() {
+            return;
+        }
+        let pool = Rc::clone(slot.pool());
+        if !pool.has_free() {
+            pool.wait_for_buffer(slot);
+            return;
+        }
+        self.arm_recv(slot);
+    }
+
     fn submit_accept(&mut self, slot: &Arc<AcceptSlot>) {
         if slot.is_closed() {
             return;
@@ -240,8 +314,13 @@ impl Reactor {
         let action = match self.ops.get(id) {
             None => return,
             Some(OpKind::Request(completion)) => Action::Request(Rc::clone(completion)),
+            Some(OpKind::ZeroCopy { completion, state }) => Action::ZeroCopy {
+                completion: Rc::clone(completion),
+                state: Rc::clone(state),
+            },
             Some(OpKind::Accept(slot)) => Action::Accept(Arc::clone(slot)),
             Some(OpKind::AcceptPoll(slot)) => Action::AcceptPoll(Arc::clone(slot)),
+            Some(OpKind::Recv(slot)) => Action::Recv(Rc::clone(slot)),
             Some(OpKind::Wake) => Action::Wake,
         };
         match action {
@@ -250,6 +329,30 @@ impl Reactor {
                 if let Some(waker) = completion.complete(result) {
                     waker.wake();
                 }
+            }
+            Action::ZeroCopy { completion, state } => {
+                if cqueue::notif(flags) {
+                    self.ops.remove(id);
+                    let result = state.sent().unwrap_or(0);
+                    if let Some(waker) = completion.complete(result) {
+                        waker.wake();
+                    }
+                } else {
+                    state.set_sent(result);
+                    if !cqueue::more(flags) {
+                        self.ops.remove(id);
+                        if let Some(waker) = completion.complete(result) {
+                            waker.wake();
+                        }
+                    }
+                }
+            }
+            Action::Recv(slot) => {
+                if matches!(slot.on_completion(result, flags), RecvStep::Continue) {
+                    return;
+                }
+                self.ops.remove(id);
+                self.schedule_recv_rearm(&slot);
             }
             Action::Accept(slot) => {
                 let more = cqueue::more(flags);

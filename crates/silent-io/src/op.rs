@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::os::fd::RawFd;
@@ -85,6 +85,17 @@ pub(crate) enum Spec {
         fd: RawFd,
         msg: *const libc::msghdr,
     },
+    WriteFixed {
+        fd: RawFd,
+        ptr: *const u8,
+        len: usize,
+        buf_index: u16,
+    },
+    SendZc {
+        fd: RawFd,
+        ptr: *const u8,
+        len: usize,
+    },
     Timeout {
         timespec: *const types::Timespec,
     },
@@ -97,7 +108,9 @@ impl Spec {
             | Self::Write { fd, .. }
             | Self::Shutdown { fd, .. }
             | Self::RecvMsg { fd, .. }
-            | Self::SendMsg { fd, .. } => Some(fd),
+            | Self::SendMsg { fd, .. }
+            | Self::WriteFixed { fd, .. }
+            | Self::SendZc { fd, .. } => Some(fd),
             Self::Timeout { .. } => None,
         }
     }
@@ -106,6 +119,7 @@ impl Spec {
         match self {
             Self::Read { .. } | Self::Shutdown { .. } | Self::RecvMsg { .. } => Some(POLLIN),
             Self::Write { .. } | Self::SendMsg { .. } => Some(POLLOUT),
+            Self::WriteFixed { .. } | Self::SendZc { .. } => Some(POLLOUT),
             Self::Timeout { .. } => None,
         }
     }
@@ -129,6 +143,17 @@ impl Spec {
             Self::SendMsg { fd, msg } => opcode::SendMsg::new(types::Fd(fd), msg)
                 .build()
                 .user_data(user_data),
+            Self::WriteFixed {
+                fd,
+                ptr,
+                len,
+                buf_index,
+            } => opcode::WriteFixed::new(types::Fd(fd), ptr, clamp(len), buf_index)
+                .build()
+                .user_data(user_data),
+            Self::SendZc { fd, ptr, len } => opcode::SendZc::new(types::Fd(fd), ptr, clamp(len))
+                .build()
+                .user_data(user_data),
             Self::Timeout { timespec } => opcode::Timeout::new(timespec)
                 .count(0)
                 .build()
@@ -139,6 +164,26 @@ impl Spec {
 
 fn clamp(len: usize) -> u32 {
     len.min(u32::MAX as usize) as u32
+}
+
+pub(crate) struct ZcState {
+    sent: Cell<Option<i32>>,
+}
+
+impl ZcState {
+    pub(crate) fn new() -> Rc<Self> {
+        Rc::new(Self {
+            sent: Cell::new(None),
+        })
+    }
+
+    pub(crate) fn set_sent(&self, result: i32) {
+        self.sent.set(Some(result));
+    }
+
+    pub(crate) fn sent(&self) -> Option<i32> {
+        self.sent.get()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,6 +198,7 @@ pub(crate) struct IoOp<'a> {
     runtime: u64,
     id: Option<usize>,
     completion: Option<Rc<Completion>>,
+    zc: Option<Rc<ZcState>>,
     _borrow: PhantomData<&'a [u8]>,
     _not_send: PhantomData<Rc<()>>,
 }
@@ -192,6 +238,45 @@ impl<'a> IoOp<'a> {
         Self::start(Spec::SendMsg { fd, msg }, Phase::Submit)
     }
 
+    pub(crate) fn write_fixed(
+        fd: RawFd,
+        ptr: *const u8,
+        len: usize,
+        buf_index: u16,
+    ) -> Result<Self> {
+        Self::start(
+            Spec::WriteFixed {
+                fd,
+                ptr,
+                len,
+                buf_index,
+            },
+            Phase::Submit,
+        )
+    }
+
+    pub(crate) fn send_zc(fd: RawFd, buffer: &'a [u8]) -> Result<Self> {
+        let runtime = with_current(|core| core.id()).ok_or(Error::NoRuntime)?;
+        let completion = Completion::new();
+        let state = ZcState::new();
+        let spec = Spec::SendZc {
+            fd,
+            ptr: buffer.as_ptr(),
+            len: buffer.len(),
+        };
+        let id = runtime::submit_zc(spec, &completion, &state, runtime)?;
+        Ok(Self {
+            spec,
+            phase: Phase::Submit,
+            runtime,
+            id: Some(id),
+            completion: Some(completion),
+            zc: Some(state),
+            _borrow: PhantomData,
+            _not_send: PhantomData,
+        })
+    }
+
     fn start(spec: Spec, phase: Phase) -> Result<Self> {
         let runtime = with_current(|core| core.id()).ok_or(Error::NoRuntime)?;
         let mut op = Self {
@@ -200,6 +285,7 @@ impl<'a> IoOp<'a> {
             runtime,
             id: None,
             completion: None,
+            zc: None,
             _borrow: PhantomData,
             _not_send: PhantomData,
         };
@@ -217,6 +303,8 @@ impl<'a> IoOp<'a> {
                 "операция не поддерживает ожидание готовности",
             ))?;
             runtime::submit_poll(fd, mask, &completion, self.runtime)?
+        } else if let Some(zc) = &self.zc {
+            runtime::submit_zc(self.spec, &completion, zc, self.runtime)?
         } else {
             runtime::submit_request(self.spec, &completion, self.runtime)?
         };

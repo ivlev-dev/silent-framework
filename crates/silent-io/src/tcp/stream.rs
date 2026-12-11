@@ -1,20 +1,36 @@
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::net::{Shutdown as StdShutdown, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::rc::Rc;
+
+use bytes::BufMut;
 
 use crate::error::{Error, Result};
 use crate::op::IoOp;
 use crate::tcp::addr;
+use crate::tcp::recv::RecvSlot;
+
+/// Минимальный размер буфера, для которого `write_all` пробует `send_zc`.
+pub const ZERO_COPY_THRESHOLD: usize = 16 * 1024;
+
+const LEGACY_READ_BUF_LIMIT: usize = 16 * 1024;
 
 pub struct TcpStream {
     fd: OwnedFd,
+    recv: RefCell<Option<Rc<RecvSlot>>>,
+    reading: Cell<bool>,
 }
 
 impl TcpStream {
     pub(crate) fn from_owned(fd: OwnedFd) -> Result<Self> {
         addr::set_nonblocking(fd.as_raw_fd())?;
         addr::set_nodelay(fd.as_raw_fd())?;
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            recv: RefCell::new(None),
+            reading: Cell::new(false),
+        })
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -29,11 +45,56 @@ impl TcpStream {
         Ok(addr::peer_addr(self.fd.as_raw_fd())?)
     }
 
+    fn recv_slot(&self) -> Result<Option<Rc<RecvSlot>>> {
+        if let Some(slot) = self.recv.borrow().as_ref() {
+            return Ok(Some(Rc::clone(slot)));
+        }
+        let Some(pool) = crate::runtime::recv_pool() else {
+            return Ok(None);
+        };
+        let slot = RecvSlot::new(self.fd.as_raw_fd(), pool);
+        *self.recv.borrow_mut() = Some(Rc::clone(&slot));
+        Ok(Some(slot))
+    }
+
+    /// Читает не больше `buffer.len()` байт.
+    ///
+    /// На Linux с поддержкой provided buffers чтение идёт через
+    /// multishot-`recv` и общий пул буферов worker'а; данные копируются в
+    /// `buffer`, после чего буфер возвращается в пул. Параллельные вызовы
+    /// `read`/`read_buf` на одном `TcpStream` не поддерживаются.
     pub async fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
-        IoOp::read(self.fd.as_raw_fd(), buffer)?.await
+        match self.recv_slot()? {
+            Some(slot) => {
+                let _guard = ReadGuard::enter(&self.reading, &slot)?;
+                std::future::poll_fn(|context| RecvSlot::poll_read(&slot, context, buffer)).await
+            }
+            None => IoOp::read(self.fd.as_raw_fd(), buffer)?.await,
+        }
+    }
+
+    /// Читает в `BufMut` без промежуточного пользовательского буфера.
+    pub async fn read_buf<B: BufMut>(&self, buffer: &mut B) -> Result<usize> {
+        match self.recv_slot()? {
+            Some(slot) => {
+                let _guard = ReadGuard::enter(&self.reading, &slot)?;
+                std::future::poll_fn(|context| RecvSlot::poll_read_buf(&slot, context, buffer))
+                    .await
+            }
+            None => {
+                let limit = buffer.remaining_mut().min(LEGACY_READ_BUF_LIMIT);
+                if limit == 0 {
+                    return Ok(0);
+                }
+                let mut scratch = [0u8; LEGACY_READ_BUF_LIMIT];
+                let read = IoOp::read(self.fd.as_raw_fd(), &mut scratch[..limit])?.await?;
+                buffer.put_slice(&scratch[..read]);
+                Ok(read)
+            }
+        }
     }
 
     pub async fn write(&self, buffer: &[u8]) -> Result<usize> {
@@ -43,7 +104,65 @@ impl TcpStream {
         IoOp::write(self.fd.as_raw_fd(), buffer)?.await
     }
 
-    pub async fn write_all(&self, mut buffer: &[u8]) -> Result<()> {
+    /// Записывает буфер целиком.
+    ///
+    /// Для буферов от [`ZERO_COPY_THRESHOLD`] сначала пробует `send_zc`;
+    /// если ядро не поддерживает zero-copy, автоматически переходит на
+    /// обычный `write`. Малые ответы всегда пишутся через `write`.
+    pub async fn write_all(&self, buffer: &[u8]) -> Result<()> {
+        if buffer.len() >= ZERO_COPY_THRESHOLD && self.write_zero_copy(buffer).await? {
+            return Ok(());
+        }
+        self.write_all_inner(buffer).await
+    }
+
+    /// Записывает буфер целиком через `send_zc`, если размер достигает
+    /// [`ZERO_COPY_THRESHOLD`], иначе обычным `write`.
+    ///
+    /// Буфер удерживается до получения notification-CQE, поэтому вызывающая
+    /// сторона может освободить его сразу после завершения future.
+    pub async fn write_all_zero_copy(&self, buffer: &[u8]) -> Result<()> {
+        if buffer.len() >= ZERO_COPY_THRESHOLD && self.write_zero_copy(buffer).await? {
+            return Ok(());
+        }
+        self.write_all_inner(buffer).await
+    }
+
+    /// Записывает буфер через зарегистрированные в io_uring fixed-буферы.
+    ///
+    /// Если свободного слота нет или регистрация недоступна, остаток буфера
+    /// пишется обычным `write_all_inner`.
+    pub async fn write_all_registered(&self, buffer: &[u8]) -> Result<()> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let Some(pool) = crate::runtime::fixed_pool() else {
+            return self.write_all_inner(buffer).await;
+        };
+        let mut offset = 0usize;
+        while offset < buffer.len() {
+            let Some(lease) = pool.try_lease() else {
+                return self.write_all_inner(&buffer[offset..]).await;
+            };
+            let take = lease.capacity().min(buffer.len() - offset);
+            if take == 0 {
+                drop(lease);
+                return self.write_all_inner(&buffer[offset..]).await;
+            }
+            lease.fill(&buffer[offset..offset + take])?;
+            let written =
+                IoOp::write_fixed(self.fd.as_raw_fd(), lease.pointer(), take, lease.index())?
+                    .await?;
+            drop(lease);
+            if written == 0 {
+                return Err(Error::Closed);
+            }
+            offset += written.min(take);
+        }
+        Ok(())
+    }
+
+    async fn write_all_inner(&self, mut buffer: &[u8]) -> Result<()> {
         while !buffer.is_empty() {
             let written = self.write(buffer).await?;
             if written == 0 {
@@ -54,6 +173,20 @@ impl TcpStream {
         Ok(())
     }
 
+    async fn write_zero_copy(&self, buffer: &[u8]) -> Result<bool> {
+        let mut offset = 0usize;
+        while offset < buffer.len() {
+            let remaining = &buffer[offset..];
+            match IoOp::send_zc(self.fd.as_raw_fd(), remaining)?.await {
+                Ok(0) => return Err(Error::Closed),
+                Ok(written) => offset += written.min(remaining.len()),
+                Err(error) if offset == 0 && is_unsupported(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
     pub async fn shutdown(&self, how: StdShutdown) -> Result<()> {
         let how = match how {
             StdShutdown::Read => libc::SHUT_RD,
@@ -61,6 +194,50 @@ impl TcpStream {
             StdShutdown::Both => libc::SHUT_RDWR,
         };
         IoOp::shutdown(self.fd.as_raw_fd(), how)?.await.map(|_| ())
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        if let Some(slot) = self.recv.get_mut().take() {
+            slot.cancel();
+        }
+    }
+}
+
+struct ReadGuard<'a> {
+    flag: &'a Cell<bool>,
+    slot: &'a RecvSlot,
+}
+
+impl<'a> ReadGuard<'a> {
+    fn enter(flag: &'a Cell<bool>, slot: &'a RecvSlot) -> Result<Self> {
+        if flag.replace(true) {
+            return Err(Error::InvalidInput(
+                "параллельное чтение из TcpStream не поддерживается",
+            ));
+        }
+        Ok(Self { flag, slot })
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.clear_waiter();
+        self.flag.set(false);
+    }
+}
+
+fn is_unsupported(error: &Error) -> bool {
+    match error {
+        Error::Io(inner) => matches!(
+            inner.raw_os_error(),
+            Some(code)
+                if code == libc::EOPNOTSUPP
+                    || code == libc::ENOSYS
+                    || code == libc::EINVAL
+        ),
+        _ => false,
     }
 }
 

@@ -5,15 +5,18 @@ use std::os::fd::RawFd;
 use std::pin::{pin, Pin};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use crate::error::{Error, Result};
-use crate::op::{Completion, Spec};
+use crate::fixed::FixedBuffers;
+use crate::op::{Completion, Spec, ZcState};
+use crate::provided::BufferPool;
 use crate::reactor::Reactor;
 use crate::slab::Slab;
 use crate::tcp::listener::AcceptSlot;
+use crate::tcp::recv::RecvSlot;
 use crate::waker::{self, WakeKey, WakeQueue};
 
 const DEFAULT_ENTRIES: u32 = 256;
@@ -80,6 +83,34 @@ pub(crate) fn submit_poll(
         }
     })
     .unwrap_or(Err(Error::NoRuntime))
+}
+
+pub(crate) fn submit_zc(
+    spec: Spec,
+    completion: &Rc<Completion>,
+    state: &Rc<ZcState>,
+    runtime: u64,
+) -> Result<usize> {
+    with_current(|core| {
+        if core.id() == runtime {
+            core.submit_zc(spec, completion, state)
+        } else {
+            Err(Error::NoRuntime)
+        }
+    })
+    .unwrap_or(Err(Error::NoRuntime))
+}
+
+pub(crate) fn arm_recv(slot: &Rc<RecvSlot>) -> Result<()> {
+    with_current(|core| core.arm_recv(slot)).unwrap_or(Err(Error::NoRuntime))
+}
+
+pub(crate) fn recv_pool() -> Option<Rc<BufferPool>> {
+    with_current(Core::provided_pool).flatten()
+}
+
+pub(crate) fn fixed_pool() -> Option<Rc<FixedBuffers>> {
+    with_current(Core::fixed_pool).flatten()
 }
 
 pub struct Runtime {
@@ -238,38 +269,55 @@ impl<T> Drop for TaskGuard<T> {
 struct TaskEntry {
     generation: u32,
     future: Option<Pin<Box<dyn Future<Output = ()>>>>,
+    waker: Option<Waker>,
+    queued: Arc<AtomicBool>,
 }
+
+type PollTask = (Pin<Box<dyn Future<Output = ()>>>, Waker, Arc<AtomicBool>);
 
 struct Scheduler {
     tasks: Slab<TaskEntry>,
     ready: VecDeque<u64>,
     generation: u32,
+    wake: Arc<WakeQueue>,
 }
 
 impl Scheduler {
-    fn new() -> Self {
+    fn new(wake: Arc<WakeQueue>) -> Self {
         Self {
             tasks: Slab::with_capacity(32),
             ready: VecDeque::new(),
             generation: 0,
+            wake,
         }
     }
 
     fn spawn(&mut self, future: Pin<Box<dyn Future<Output = ()>>>) -> u64 {
         self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let queued = Arc::new(AtomicBool::new(true));
         let index = self.tasks.insert(TaskEntry {
-            generation: self.generation,
+            generation,
             future: Some(future),
+            waker: None,
+            queued: Arc::clone(&queued),
         });
-        ((self.generation as u64) << 32) | (index as u64 & 0xffff_ffff)
+        let key = ((generation as u64) << 32) | (index as u64 & 0xffff_ffff);
+        let waker = waker::create_task(&self.wake, WakeKey::Task(key), queued);
+        if let Some(entry) = self.tasks.get_mut(index) {
+            entry.waker = Some(waker);
+        }
+        key
     }
 
-    fn take(&mut self, index: usize, generation: u32) -> Option<Pin<Box<dyn Future<Output = ()>>>> {
+    fn take_for_poll(&mut self, index: usize, generation: u32) -> Option<PollTask> {
         let entry = self.tasks.get_mut(index)?;
         if entry.generation != generation {
             return None;
         }
-        entry.future.take()
+        let future = entry.future.take()?;
+        let waker = entry.waker.clone()?;
+        Some((future, waker, Arc::clone(&entry.queued)))
     }
 
     fn put(&mut self, index: usize, future: Pin<Box<dyn Future<Output = ()>>>) {
@@ -298,8 +346,12 @@ pub(crate) struct Core {
     reactor: RefCell<Reactor>,
     sched: RefCell<Scheduler>,
     wake: Arc<WakeQueue>,
+    local_ready: RefCell<Vec<WakeKey>>,
     main_ready: Cell<bool>,
     main_waker: Waker,
+    provided: RefCell<Option<Rc<BufferPool>>>,
+    provided_failed: Cell<bool>,
+    fixed: RefCell<Option<Rc<FixedBuffers>>>,
 }
 
 impl Core {
@@ -311,15 +363,65 @@ impl Core {
         Ok(Self {
             id,
             reactor: RefCell::new(reactor),
-            sched: RefCell::new(Scheduler::new()),
+            sched: RefCell::new(Scheduler::new(Arc::clone(&wake))),
             wake,
+            local_ready: RefCell::new(Vec::with_capacity(64)),
             main_ready: Cell::new(true),
             main_waker,
+            provided: RefCell::new(None),
+            provided_failed: Cell::new(false),
+            fixed: RefCell::new(None),
         })
     }
 
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    fn provided_pool(&self) -> Option<Rc<BufferPool>> {
+        if let Some(pool) = self.provided.borrow().as_ref() {
+            return Some(Rc::clone(pool));
+        }
+        if self.provided_failed.get() {
+            return None;
+        }
+        match self.reactor.borrow().create_buffer_pool() {
+            Ok(pool) => {
+                *self.provided.borrow_mut() = Some(Rc::clone(&pool));
+                Some(pool)
+            }
+            Err(_) => {
+                self.provided_failed.set(true);
+                None
+            }
+        }
+    }
+
+    fn fixed_pool(&self) -> Option<Rc<FixedBuffers>> {
+        if let Some(pool) = self.fixed.borrow().as_ref() {
+            if pool.is_registered() {
+                return Some(Rc::clone(pool));
+            }
+            return None;
+        }
+        let pool = self.reactor.borrow().create_fixed_buffers();
+        let registered = pool.is_registered();
+        *self.fixed.borrow_mut() = Some(Rc::clone(&pool));
+        registered.then_some(pool)
+    }
+
+    fn arm_recv(&self, slot: &Rc<RecvSlot>) -> Result<()> {
+        self.reactor.borrow_mut().arm_recv(slot);
+        Ok(())
+    }
+
+    pub(crate) fn submit_zc(
+        &self,
+        spec: Spec,
+        completion: &Rc<Completion>,
+        state: &Rc<ZcState>,
+    ) -> Result<usize> {
+        self.reactor.borrow_mut().submit_zc(spec, completion, state)
     }
 
     fn register(&self) {
@@ -399,6 +501,7 @@ impl Core {
     }
 
     fn shutdown(&self) {
+        waker::discard_local(&self.wake);
         let tasks = self.sched.borrow_mut().drain();
         drop(tasks);
         self.wake.close();
@@ -406,7 +509,11 @@ impl Core {
     }
 
     fn pump(&self) {
-        for key in self.wake.drain() {
+        let mut local = self.local_ready.borrow_mut();
+        local.clear();
+        waker::drain_local(&self.wake, &mut local);
+        self.wake.drain_into(&mut local);
+        for &key in local.iter() {
             match key {
                 WakeKey::Main => self.main_ready.set(true),
                 WakeKey::Task(key) => self.sched.borrow_mut().ready.push_back(key),
@@ -420,6 +527,22 @@ impl Core {
 
     fn reap(&self) {
         self.reactor.borrow_mut().reap();
+        self.pump_buffer_waiters();
+    }
+
+    fn pump_buffer_waiters(&self) {
+        let pool = match self.provided.borrow().as_ref() {
+            Some(pool) => Rc::clone(pool),
+            None => return,
+        };
+        let waiters = pool.take_waiters();
+        if waiters.is_empty() {
+            return;
+        }
+        let mut reactor = self.reactor.borrow_mut();
+        for slot in waiters {
+            reactor.arm_recv(&slot);
+        }
     }
 
     fn wait(&self) -> Result<()> {
@@ -440,10 +563,12 @@ impl Core {
     fn poll_task(&self, key: u64) {
         let index = (key & 0xffff_ffff) as usize;
         let generation = (key >> 32) as u32;
-        let Some(mut future) = self.sched.borrow_mut().take(index, generation) else {
+        let Some((mut future, waker, queued)) =
+            self.sched.borrow_mut().take_for_poll(index, generation)
+        else {
             return;
         };
-        let waker = waker::create(&self.wake, WakeKey::Task(key));
+        queued.store(false, Ordering::Release);
         let mut context = Context::from_waker(&waker);
         let done = future.as_mut().poll(&mut context).is_ready();
         drop(waker);

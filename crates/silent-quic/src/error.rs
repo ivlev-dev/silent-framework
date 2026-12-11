@@ -49,6 +49,8 @@ pub enum Error {
     DecryptionFailed,
     InvalidPacketLength(&'static str),
     InvalidRetryTag,
+    InvalidToken,
+    KeyUpdate(&'static str),
     Tls(String),
     InvalidState(&'static str),
     InvalidStream(u64),
@@ -121,6 +123,8 @@ impl fmt::Display for Error {
                 write!(formatter, "некорректная длина пакета: {reason}")
             }
             Self::InvalidRetryTag => formatter.write_str("неверный Retry integrity tag"),
+            Self::InvalidToken => formatter.write_str("неверный Retry-токен"),
+            Self::KeyUpdate(reason) => write!(formatter, "ошибка Key Update: {reason}"),
             Self::Tls(reason) => write!(formatter, "ошибка TLS: {reason}"),
             Self::InvalidState(reason) => write!(formatter, "недопустимое состояние: {reason}"),
             Self::InvalidStream(id) => write!(formatter, "неизвестный поток: {id}"),
@@ -174,6 +178,8 @@ impl Error {
                 code::TRANSPORT_PARAMETER_ERROR
             }
             Self::ProtocolViolation(_) | Self::InvalidState(_) => code::PROTOCOL_VIOLATION,
+            Self::InvalidToken => code::INVALID_TOKEN,
+            Self::KeyUpdate(_) => code::KEY_UPDATE_ERROR,
             Self::CryptoBufferExceeded => code::CRYPTO_BUFFER_EXCEEDED,
             Self::Tls(_) | Self::TlsHandshakeFailed => code::HANDSHAKE_FAILURE_ALERT,
             _ => code::INTERNAL_ERROR,
@@ -245,6 +251,14 @@ mod tests {
         assert_eq!(
             Error::TlsHandshakeFailed.transport_code(),
             transport_error::HANDSHAKE_FAILURE_ALERT
+        );
+        assert_eq!(
+            Error::InvalidToken.transport_code(),
+            transport_error::INVALID_TOKEN
+        );
+        assert_eq!(
+            Error::KeyUpdate("x").transport_code(),
+            transport_error::KEY_UPDATE_ERROR
         );
         assert_eq!(
             Error::BufferLimit.transport_code(),
