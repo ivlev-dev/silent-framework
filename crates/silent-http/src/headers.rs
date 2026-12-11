@@ -108,6 +108,17 @@ impl Headers {
         Ok(())
     }
 
+    pub fn append_static(
+        &mut self,
+        name: &'static str,
+        value: &'static str,
+    ) -> Result<(), HttpError> {
+        let name = HeaderName::from_static(name)?;
+        let value = HeaderValue::from_static(value)?;
+        self.append(name, value);
+        Ok(())
+    }
+
     pub fn insert(&mut self, name: HeaderName, value: HeaderValue) {
         self.remove(&name);
         self.append(name, value);

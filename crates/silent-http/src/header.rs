@@ -20,7 +20,11 @@ impl HeaderName {
     }
 
     pub fn from_static(raw: &'static str) -> Result<Self, HttpError> {
-        Self::parse(raw.as_bytes())
+        let bytes = raw.as_bytes();
+        if !is_token(bytes) || bytes.iter().any(u8::is_ascii_uppercase) {
+            return Err(HttpError::InvalidHeaderName);
+        }
+        Ok(Self(Bytes::from_static(bytes)))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -84,7 +88,11 @@ impl HeaderValue {
     }
 
     pub fn from_static(raw: &'static str) -> Result<Self, HttpError> {
-        Self::parse(raw.as_bytes())
+        let bytes = raw.as_bytes();
+        if !is_valid_header_value(bytes) {
+            return Err(HttpError::InvalidHeaderValue);
+        }
+        Ok(Self(Bytes::from_static(bytes)))
     }
 
     pub fn as_bytes(&self) -> &[u8] {

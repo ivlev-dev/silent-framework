@@ -67,11 +67,13 @@ pub(crate) enum Spec {
         fd: RawFd,
         ptr: *mut u8,
         len: usize,
+        offset: u64,
     },
     Write {
         fd: RawFd,
         ptr: *const u8,
         len: usize,
+        offset: u64,
     },
     Shutdown {
         fd: RawFd,
@@ -99,6 +101,21 @@ pub(crate) enum Spec {
     Timeout {
         timespec: *const types::Timespec,
     },
+    OpenAt {
+        dirfd: RawFd,
+        pathname: *const libc::c_char,
+        flags: i32,
+        mode: libc::mode_t,
+    },
+    Statx {
+        fd: RawFd,
+        statxbuf: *mut libc::statx,
+        mask: u32,
+    },
+    Fsync {
+        fd: RawFd,
+        datasync: bool,
+    },
 }
 
 impl Spec {
@@ -111,7 +128,10 @@ impl Spec {
             | Self::SendMsg { fd, .. }
             | Self::WriteFixed { fd, .. }
             | Self::SendZc { fd, .. } => Some(fd),
-            Self::Timeout { .. } => None,
+            Self::Timeout { .. }
+            | Self::OpenAt { .. }
+            | Self::Statx { .. }
+            | Self::Fsync { .. } => None,
         }
     }
 
@@ -120,18 +140,31 @@ impl Spec {
             Self::Read { .. } | Self::Shutdown { .. } | Self::RecvMsg { .. } => Some(POLLIN),
             Self::Write { .. } | Self::SendMsg { .. } => Some(POLLOUT),
             Self::WriteFixed { .. } | Self::SendZc { .. } => Some(POLLOUT),
-            Self::Timeout { .. } => None,
+            Self::Timeout { .. }
+            | Self::OpenAt { .. }
+            | Self::Statx { .. }
+            | Self::Fsync { .. } => None,
         }
     }
 
     pub(crate) fn entry(self, user_data: u64) -> squeue::Entry {
         match self {
-            Self::Read { fd, ptr, len } => opcode::Read::new(types::Fd(fd), ptr, clamp(len))
-                .offset(0)
+            Self::Read {
+                fd,
+                ptr,
+                len,
+                offset,
+            } => opcode::Read::new(types::Fd(fd), ptr, clamp(len))
+                .offset(offset)
                 .build()
                 .user_data(user_data),
-            Self::Write { fd, ptr, len } => opcode::Write::new(types::Fd(fd), ptr, clamp(len))
-                .offset(0)
+            Self::Write {
+                fd,
+                ptr,
+                len,
+                offset,
+            } => opcode::Write::new(types::Fd(fd), ptr, clamp(len))
+                .offset(offset)
                 .build()
                 .user_data(user_data),
             Self::Shutdown { fd, how } => opcode::Shutdown::new(types::Fd(fd), how)
@@ -158,9 +191,41 @@ impl Spec {
                 .count(0)
                 .build()
                 .user_data(user_data),
+            Self::OpenAt {
+                dirfd,
+                pathname,
+                flags,
+                mode,
+            } => opcode::OpenAt::new(types::Fd(dirfd), pathname)
+                .flags(flags)
+                .mode(mode)
+                .build()
+                .user_data(user_data),
+            Self::Statx { fd, statxbuf, mask } => opcode::Statx::new(
+                types::Fd(fd),
+                EMPTY_PATH.as_ptr().cast::<libc::c_char>(),
+                statxbuf.cast(),
+            )
+            .flags(libc::AT_EMPTY_PATH)
+            .mask(mask)
+            .build()
+            .user_data(user_data),
+            Self::Fsync { fd, datasync } => {
+                let flags = if datasync {
+                    types::FsyncFlags::DATASYNC
+                } else {
+                    types::FsyncFlags::empty()
+                };
+                opcode::Fsync::new(types::Fd(fd))
+                    .flags(flags)
+                    .build()
+                    .user_data(user_data)
+            }
         }
     }
 }
+
+const EMPTY_PATH: &[u8] = b"\0";
 
 fn clamp(len: usize) -> u32 {
     len.min(u32::MAX as usize) as u32
@@ -205,25 +270,60 @@ pub(crate) struct IoOp<'a> {
 
 impl<'a> IoOp<'a> {
     pub(crate) fn read(fd: RawFd, buffer: &'a mut [u8]) -> Result<Self> {
+        Self::read_at(fd, buffer, 0)
+    }
+
+    pub(crate) fn read_at(fd: RawFd, buffer: &'a mut [u8], offset: u64) -> Result<Self> {
         Self::start(
             Spec::Read {
                 fd,
                 ptr: buffer.as_mut_ptr(),
                 len: buffer.len(),
+                offset,
             },
             Phase::Submit,
         )
     }
 
     pub(crate) fn write(fd: RawFd, buffer: &'a [u8]) -> Result<Self> {
+        Self::write_at(fd, buffer, 0)
+    }
+
+    pub(crate) fn write_at(fd: RawFd, buffer: &'a [u8], offset: u64) -> Result<Self> {
         Self::start(
             Spec::Write {
                 fd,
                 ptr: buffer.as_ptr(),
                 len: buffer.len(),
+                offset,
             },
             Phase::Submit,
         )
+    }
+
+    pub(crate) fn open_at(
+        dirfd: RawFd,
+        pathname: *const libc::c_char,
+        flags: i32,
+        mode: libc::mode_t,
+    ) -> Result<Self> {
+        Self::start(
+            Spec::OpenAt {
+                dirfd,
+                pathname,
+                flags,
+                mode,
+            },
+            Phase::Submit,
+        )
+    }
+
+    pub(crate) fn statx(fd: RawFd, statxbuf: *mut libc::statx, mask: u32) -> Result<Self> {
+        Self::start(Spec::Statx { fd, statxbuf, mask }, Phase::Submit)
+    }
+
+    pub(crate) fn fsync(fd: RawFd, datasync: bool) -> Result<Self> {
+        Self::start(Spec::Fsync { fd, datasync }, Phase::Submit)
     }
 
     pub(crate) fn shutdown(fd: RawFd, how: i32) -> Result<Self> {
@@ -364,6 +464,17 @@ impl Drop for IoOp<'_> {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
         runtime::cancel_op(self.runtime, id);
+        if matches!(self.spec, Spec::OpenAt { .. }) {
+            let opened = self
+                .completion
+                .as_ref()
+                .and_then(|completion| completion.take());
+            if let Some(fd) = opened.filter(|result| *result >= 0) {
+                // SAFETY: `OpenAt` создал новый дескриптор, но future отменён,
+                // поэтому владельца у него нет и его нужно закрыть здесь.
+                let _ = unsafe { libc::close(fd) };
+            }
+        }
     }
 }
 

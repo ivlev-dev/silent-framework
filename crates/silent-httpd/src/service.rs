@@ -97,7 +97,7 @@ impl Response {
         let mut response = Self::new(StatusCode::OK, body.into());
         let _ = response
             .headers
-            .append_str("content-type", "text/plain; charset=utf-8");
+            .append_static("content-type", "text/plain; charset=utf-8");
         response
     }
 
@@ -105,7 +105,7 @@ impl Response {
         let mut response = Self::new(StatusCode::OK, body.into());
         let _ = response
             .headers
-            .append_str("content-type", "text/html; charset=utf-8");
+            .append_static("content-type", "text/html; charset=utf-8");
         response
     }
 

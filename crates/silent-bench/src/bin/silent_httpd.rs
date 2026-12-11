@@ -12,7 +12,7 @@ struct Hello;
 impl Service for Hello {
     async fn call(&self, _request: Request) -> Response {
         let mut response = Response::new(StatusCode::OK, Bytes::from_static(b"hello"));
-        let _ = response.headers.append_str("content-type", "text/plain");
+        let _ = response.headers.append_static("content-type", "text/plain");
         response
     }
 }
