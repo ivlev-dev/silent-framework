@@ -37,7 +37,9 @@
 
 - native Rust HTML/component engine: `View`, `Element`, `Document`, `For`/`If`/`Match`, экранирование, лимиты байт/глубины/узлов, XSS-тесты;
 - feature `js-engine`: `JsRenderer`, `JsBundle` (script и in-memory ESM с allowlist), `precompile`, `StatePolicy`, `JsBundlePool` с очередью и poisoned-изолятами, `hydration_script` с безопасным JSON;
-- feature `tsx`: `TsxRenderer`/`TsxBundle` — end-to-end `TSX → silent-transform → JS → QuickJS → HTML` без Node.js; встроенный runtime-шим `@ivlev-dev/silent-core/jsx-runtime`, экранирование, списки, условия, вложенные компоненты, `spread`/`style`/динамические атрибуты.
+- feature `tsx`: `TsxRenderer`/`TsxBundle` — end-to-end `TSX → silent-transform → JS → QuickJS → HTML` без Node.js; встроенный runtime-шим `@ivlev-dev/silent-core/jsx-runtime`, экранирование, списки, условия, вложенные компоненты, `spread`/`style`/динамические атрибуты;
+- `TsxProject` — multi-module проект с относительными импортами, `For`/`Index`/`Show`/`Switch`, гидratационные маркеры и `RenderedPage { html, hydration_script }`;
+- пример `examples/tsx_server.rs` отдаёт TSX-страницу через `silent-httpd` на io_uring (без Node.js).
 
 Ограничения текущего этапа: один TSX-файл без относительных импортов, синхронные компоненты, нет реального стриминга из движка, гидрация пока не связывает `hydration_script` с бандлом, нет шимов Node API. Следующие шаги — S2/S3: сборка реального entry, гидрационные маркеры, пул на worker, стриминг.
 

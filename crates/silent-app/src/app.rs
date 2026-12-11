@@ -8,6 +8,7 @@ use silent_httpd::{Request, Response, Service};
 use crate::context::RequestContext;
 use crate::di::{AppContext, DiError, Injectable};
 use crate::handler::{BoxFuture, Handler, StaticHandler};
+use crate::metrics::{Metrics, MetricsMiddleware};
 use crate::middleware::{run_chain, Middleware};
 use crate::router::RoutePattern;
 use crate::state::StateMap;
@@ -185,6 +186,19 @@ impl App {
     {
         self.middleware.push(Arc::new(middleware));
         self
+    }
+
+    pub fn with_metrics(self) -> Self {
+        self.with_metrics_instance(Metrics::new())
+    }
+
+    pub fn with_metrics_instance(self, metrics: Metrics) -> Self {
+        let middleware = MetricsMiddleware::new(metrics.clone());
+        self.with_state(metrics).with_middleware(middleware)
+    }
+
+    pub fn metrics(&self) -> Option<Metrics> {
+        self.state::<Metrics>().map(|metrics| (*metrics).clone())
     }
 
     pub fn scope<F>(mut self, prefix: &str, build: F) -> Self

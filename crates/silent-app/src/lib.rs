@@ -11,8 +11,12 @@ mod error;
 mod extract;
 mod form;
 mod handler;
+mod health;
+mod logging;
+mod metrics;
 mod middleware;
 mod query;
+mod ratelimit;
 mod request_id;
 mod response;
 mod router;
@@ -32,8 +36,17 @@ pub use error::AppError;
 pub use extract::{FromRequest, Header, Path};
 pub use form::{BodyLimit, Form, DEFAULT_FORM_BODY_LIMIT};
 pub use handler::{BoxFuture, Handler};
+pub use health::Health;
+pub use logging::{AccessLog, CapturingSink, LogEntry, LogRecord, LogSink, NoopSink};
+pub use metrics::{
+    LatencyBucket, Metrics, MetricsMiddleware, MetricsSnapshot, StatusClassCounts,
+    LATENCY_BUCKETS_US,
+};
 pub use middleware::{Middleware, Next};
 pub use query::Query;
+pub use ratelimit::{
+    Clock, MissingKey, RateLimitConfig, RateLimitDecision, RateLimitMiddleware, SystemClock,
+};
 pub use request_id::{generate_request_id, RequestId, REQUEST_ID_HEADER};
 pub use response::{Html, IntoResponse, Json};
 pub use router::{RoutePattern, Segment};

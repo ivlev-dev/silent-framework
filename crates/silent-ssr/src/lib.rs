@@ -24,7 +24,10 @@ pub use js::{
 };
 pub use render::{render_with_limits, render_with_limits_to_writer, RenderContext, RenderLimits};
 #[cfg(feature = "tsx")]
-pub use tsx::{TsxBundle, TsxError, TsxOptions, TsxRenderer, SILENT_SSR_RUNTIME};
+pub use tsx::{
+    RenderedPage, TsxBundle, TsxError, TsxOptions, TsxProject, TsxProjectBuilder, TsxRenderer,
+    SILENT_SSR_RUNTIME,
+};
 pub use view::{Fragment, Raw, Text, TrustedHtml, View, ViewExt};
 
 pub type Html = Element;

@@ -2,12 +2,42 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::js::{JsBundle, JsError, JsLimits};
+use crate::js::{JsBundle, JsError, JsLimits, RenderChunk};
+
+mod project;
+
+pub use project::{TsxProject, TsxProjectBuilder};
 
 const ENTRY_MODULE: &str = "entry.tsx";
 const HARNESS_MODULE: &str = "harness.tsx";
 const RUNTIME_MODULE: &str = "@ivlev-dev/silent-core/jsx-runtime";
+const CORE_MODULE: &str = "@ivlev-dev/silent-core";
 const HARNESS_RENDER: &str = "__silentCall";
+const HARNESS_HYDRATE: &str = "__silentHydrate";
+const CORE_MODULE_SOURCE: &str = r#"export {
+    For,
+    Fragment,
+    Index,
+    Match,
+    Show,
+    Switch,
+    __silentRender,
+    __silentRenderMarked,
+    attr,
+    component,
+    innerHtml,
+    insert,
+    on,
+    prop,
+    ref,
+    setMarkers,
+    spread,
+    ssrRaw,
+    ssrValue,
+    style,
+    templateHoles,
+} from "@ivlev-dev/silent-core/jsx-runtime";
+"#;
 
 pub const SILENT_SSR_RUNTIME: &str = r##"
 const INSERT_START = "<!--silent-insert-->";
@@ -32,6 +62,9 @@ const URL_ATTRIBUTES = [
     "srcset",
     "xlink:href",
 ];
+const FRAGMENT = Symbol.for("silent.fragment");
+const MATCH_KEY = "__silentMatch";
+let renderMarkers = false;
 
 function escapeText(value) {
     return String(value).replace(/[&<>"']/g, (character) => ESCAPES[character]);
@@ -211,6 +244,7 @@ function sanitizeUrl(name, value) {
 function parseTemplate(html) {
     const parts = [];
     const owners = new Map();
+    const markers = renderMarkers;
     let holes = 0;
     let attrs = 0;
     let contents = 0;
@@ -218,35 +252,49 @@ function parseTemplate(html) {
     TEMPLATE_PATTERN.lastIndex = 0;
     let match = TEMPLATE_PATTERN.exec(html);
     while (match !== null) {
-        const attributeMarker = match[1] === undefined;
-        let text = html.slice(last, match.index);
-        if (attributeMarker && text.length > 0 && /\s$/.test(text)) {
-            text = text.slice(0, text.length - 1);
-        }
-        if (text !== "") {
-            parts.push({ text });
-        }
-        last = TEMPLATE_PATTERN.lastIndex;
         if (match[1] !== undefined) {
+            const text = html.slice(last, match.index);
+            if (text !== "") {
+                parts.push({ text });
+            }
             const index = Number(match[1]);
             holes = Math.max(holes, index + 1);
             parts.push({ hole: index });
+            last = TEMPLATE_PATTERN.lastIndex;
         } else if (match[2] !== undefined) {
+            const stop = markers ? TEMPLATE_PATTERN.lastIndex : match.index;
+            let text = html.slice(last, stop);
+            if (!markers && text.length > 0 && /\s$/.test(text)) {
+                text = text.slice(0, text.length - 1);
+            }
+            if (text !== "") {
+                parts.push({ text });
+            }
             const index = Number(match[2]);
             attrs = Math.max(attrs, index + 1);
             parts.push({ attr: index });
+            last = TEMPLATE_PATTERN.lastIndex;
         } else {
             const tagStart = html.lastIndexOf("<", match.index);
-            const tagEnd = html.indexOf(">", last);
+            const tagEnd = html.indexOf(">", TEMPLATE_PATTERN.lastIndex);
             if (tagEnd === -1) {
-                parts.push({ text: html.slice(match.index, last) });
+                const text = html.slice(match.index, TEMPLATE_PATTERN.lastIndex);
+                if (text !== "") {
+                    parts.push({ text });
+                }
+                last = TEMPLATE_PATTERN.lastIndex;
             } else {
-                parts.push({ text: html.slice(last, tagEnd + 1) });
+                const tag = markers
+                    ? html.slice(last, tagEnd + 1)
+                    : html.slice(last, match.index) + html.slice(TEMPLATE_PATTERN.lastIndex, tagEnd + 1);
+                if (tag !== "") {
+                    parts.push({ text: tag });
+                }
                 const index = contents;
                 contents += 1;
                 parts.push({ content: index });
-                const tag = tagStart === -1 ? "" : html.slice(tagStart, tagEnd + 1);
-                const owner = /data-silent-a-(\d+)/.exec(tag);
+                const ownerTag = tagStart === -1 ? "" : html.slice(tagStart, tagEnd + 1);
+                const owner = /data-silent-a-(\d+)/.exec(ownerTag);
                 if (owner !== null) {
                     owners.set(Number(owner[1]), index);
                 }
@@ -259,7 +307,7 @@ function parseTemplate(html) {
     if (last < html.length) {
         parts.push({ text: html.slice(last) });
     }
-    return { parts, owners, holes, attrs };
+    return { parts, owners, holes, attrs, markers };
 }
 
 function renderTemplate(parsed, state) {
@@ -272,6 +320,9 @@ function renderTemplate(parsed, state) {
             const value = state.holes.get(part.hole);
             if (value !== undefined) {
                 out += value;
+            }
+            if (parsed.markers) {
+                out += "<!--silent-hole-" + part.hole + "-->";
             }
         } else if (part.attr !== undefined) {
             const value = state.attrs.get(part.attr);
@@ -476,9 +527,102 @@ function on() {}
 
 function ref() {}
 
+function resolveValue(value) {
+    let current = value;
+    while (typeof current === "function") {
+        current = current();
+    }
+    return current;
+}
+
+function truthy(value) {
+    return value !== null && value !== undefined && value !== false && value !== 0 && value !== "";
+}
+
+function listItems(value) {
+    const resolved = resolveValue(value);
+    if (resolved === null || resolved === undefined) {
+        return [];
+    }
+    if (Array.isArray(resolved)) {
+        return resolved;
+    }
+    if (typeof resolved === "object" && typeof resolved[Symbol.iterator] === "function") {
+        return Array.from(resolved);
+    }
+    return [];
+}
+
+function For(props) {
+    const items = listItems(props.each);
+    if (items.length === 0) {
+        if ("fallback" in props) {
+            return ssrRaw(serializeValue(resolveValue(props.fallback)));
+        }
+        return ssrRaw("");
+    }
+    let out = "";
+    for (let position = 0; position < items.length; position += 1) {
+        const index = () => position;
+        out += serializeValue(props.children(items[position], index));
+    }
+    return ssrRaw(out);
+}
+
+function Index(props) {
+    const items = listItems(props.each);
+    if (items.length === 0) {
+        if ("fallback" in props) {
+            return ssrRaw(serializeValue(resolveValue(props.fallback)));
+        }
+        return ssrRaw("");
+    }
+    let out = "";
+    for (let position = 0; position < items.length; position += 1) {
+        const item = items[position];
+        const index = () => position;
+        out += serializeValue(props.children(() => item, index));
+    }
+    return ssrRaw(out);
+}
+
+function Show(props) {
+    const active = truthy(resolveValue(props.when));
+    const value = active ? props.children : props.fallback;
+    return ssrRaw(serializeValue(resolveValue(value)));
+}
+
+function Match(props) {
+    return { [MATCH_KEY]: true, when: props.when, children: props.children };
+}
+
+function Switch(props) {
+    const children = resolveValue(props.children);
+    const branches = Array.isArray(children) ? children : [children];
+    for (let position = 0; position < branches.length; position += 1) {
+        const branch = branches[position];
+        if (branch !== null && typeof branch === "object" && branch[MATCH_KEY] === true) {
+            if (truthy(resolveValue(branch.when))) {
+                return ssrRaw(serializeValue(resolveValue(branch.children)));
+            }
+        }
+    }
+    if ("fallback" in props) {
+        return ssrRaw(serializeValue(resolveValue(props.fallback)));
+    }
+    return ssrRaw("");
+}
+
 function component(target, props) {
+    if (target === FRAGMENT) {
+        return ssrRaw(serializeValue(props.children));
+    }
     if (typeof target === "function") {
-        return ssrRaw(serializeValue(target(props)));
+        const value = target(props);
+        if (value !== null && typeof value === "object" && value[MATCH_KEY] === true) {
+            return value;
+        }
+        return ssrRaw(serializeValue(value));
     }
     if (target !== null && typeof target === "object" && typeof target.render === "function") {
         return ssrRaw(serializeValue(target.render(props)));
@@ -492,12 +636,27 @@ function stripMarkers(html) {
         .replace(SILENT_ATTR_PATTERN, "");
 }
 
+function setMarkers(enabled) {
+    renderMarkers = enabled === true;
+}
+
 function __silentRender(value) {
     return stripMarkers(serializeValue(value));
 }
 
+function __silentRenderMarked(value) {
+    return serializeValue(value);
+}
+
 export {
+    For,
+    FRAGMENT as Fragment,
+    Index,
+    Match,
+    Show,
+    Switch,
     __silentRender,
+    __silentRenderMarked,
     attr,
     component,
     innerHtml,
@@ -505,6 +664,7 @@ export {
     on,
     prop,
     ref,
+    setMarkers,
     spread,
     ssrRaw,
     ssrValue,
@@ -518,6 +678,7 @@ pub struct TsxOptions {
     filename: String,
     ssr: bool,
     hydrate: bool,
+    markers: bool,
     component_export: String,
 }
 
@@ -527,6 +688,7 @@ impl TsxOptions {
             filename: "component.tsx".to_owned(),
             ssr: true,
             hydrate: false,
+            markers: false,
             component_export: "render".to_owned(),
         }
     }
@@ -538,6 +700,16 @@ impl TsxOptions {
 
     pub fn with_hydrate(mut self, hydrate: bool) -> Self {
         self.hydrate = hydrate;
+        self
+    }
+
+    pub fn with_ssr(mut self, ssr: bool) -> Self {
+        self.ssr = ssr;
+        self
+    }
+
+    pub fn with_markers(mut self, markers: bool) -> Self {
+        self.markers = markers;
         self
     }
 
@@ -558,6 +730,10 @@ impl TsxOptions {
         self.hydrate
     }
 
+    pub fn markers(&self) -> bool {
+        self.markers
+    }
+
     pub fn component_export(&self) -> &str {
         &self.component_export
     }
@@ -574,6 +750,9 @@ pub enum TsxError {
     Transform(String),
     Code(String),
     Js(JsError),
+    MissingModule(String),
+    Cycle(Vec<String>),
+    State(String),
     NoCode,
 }
 
@@ -585,6 +764,14 @@ impl fmt::Display for TsxError {
                 write!(formatter, "tsx compiler produced invalid code: {message}")
             }
             Self::Js(error) => write!(formatter, "tsx render failed: {error}"),
+            Self::MissingModule(path) => write!(formatter, "tsx module not found: {path}"),
+            Self::Cycle(paths) => write!(formatter, "tsx import cycle: {}", paths.join(" -> ")),
+            Self::State(message) => {
+                write!(
+                    formatter,
+                    "tsx hydration state is not valid json: {message}"
+                )
+            }
             Self::NoCode => formatter.write_str("tsx compiler produced no code"),
         }
     }
@@ -594,7 +781,12 @@ impl std::error::Error for TsxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Js(error) => Some(error),
-            Self::Transform(_) | Self::Code(_) | Self::NoCode => None,
+            Self::Transform(_)
+            | Self::Code(_)
+            | Self::MissingModule(_)
+            | Self::Cycle(_)
+            | Self::State(_)
+            | Self::NoCode => None,
         }
     }
 }
@@ -602,6 +794,26 @@ impl std::error::Error for TsxError {
 impl From<JsError> for TsxError {
     fn from(error: JsError) -> Self {
         Self::Js(error)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPage {
+    html: String,
+    hydration_script: String,
+}
+
+impl RenderedPage {
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+
+    pub fn hydration_script(&self) -> &str {
+        &self.hydration_script
+    }
+
+    pub fn into_parts(self) -> (String, String) {
+        (self.html, self.hydration_script)
     }
 }
 
@@ -625,23 +837,36 @@ impl TsxBundle {
     }
 
     pub fn render(&mut self, function: &str, props_json: &str) -> Result<String, TsxError> {
-        if function.trim().is_empty() {
-            return Err(TsxError::Code("render function name is empty".to_owned()));
+        if self.options.markers() {
+            self.render_hydratable(function, props_json)
+        } else {
+            self.render_payload(function, props_json, HARNESS_RENDER)
         }
-        let props: serde_json::Value = serde_json::from_str(props_json).map_err(|error| {
-            TsxError::Js(JsError::InvalidProps {
-                message: error.to_string(),
-            })
-        })?;
-        let payload = serde_json::json!({ "name": function, "props": props });
-        let payload = serde_json::to_string(&payload).map_err(|error| {
-            TsxError::Js(JsError::InvalidProps {
-                message: error.to_string(),
-            })
-        })?;
-        self.bundle
-            .render(HARNESS_RENDER, &payload)
-            .map_err(TsxError::Js)
+    }
+
+    pub fn render_hydratable(
+        &mut self,
+        function: &str,
+        props_json: &str,
+    ) -> Result<String, TsxError> {
+        self.render_payload(function, props_json, HARNESS_HYDRATE)
+    }
+
+    pub fn render_page(
+        &mut self,
+        function: &str,
+        props_json: &str,
+        state_json: &str,
+    ) -> Result<RenderedPage, TsxError> {
+        let html = self.render_hydratable(function, props_json)?;
+        let state: serde_json::Value =
+            serde_json::from_str(state_json).map_err(|error| TsxError::State(error.to_string()))?;
+        let state =
+            serde_json::to_string(&state).map_err(|error| TsxError::State(error.to_string()))?;
+        Ok(RenderedPage {
+            html,
+            hydration_script: crate::js::hydration_script(&state),
+        })
     }
 
     pub fn render_typed<T: Serialize + ?Sized>(
@@ -668,6 +893,74 @@ impl TsxBundle {
     ) -> Result<String, TsxError> {
         let export = self.options.component_export.clone();
         self.render_typed(&export, props)
+    }
+
+    pub fn render_to_writer<W: fmt::Write + ?Sized>(
+        &mut self,
+        function: &str,
+        props_json: &str,
+        writer: &mut W,
+    ) -> Result<(), TsxError> {
+        let harness = self.harness();
+        let payload = Self::payload(function, props_json)?;
+        self.bundle
+            .render_to_writer(harness, &payload, writer)
+            .map_err(TsxError::Js)
+    }
+
+    pub fn render_to_chunks<F>(
+        &mut self,
+        function: &str,
+        props_json: &str,
+        on_chunk: F,
+    ) -> Result<(), TsxError>
+    where
+        F: FnMut(RenderChunk<'_>) -> Result<(), JsError>,
+    {
+        let harness = self.harness();
+        let payload = Self::payload(function, props_json)?;
+        self.bundle
+            .render_to_chunks(harness, &payload, on_chunk)
+            .map_err(TsxError::Js)
+    }
+
+    pub(super) fn from_parts(bundle: JsBundle, options: TsxOptions) -> Self {
+        Self { bundle, options }
+    }
+
+    fn harness(&self) -> &'static str {
+        if self.options.markers() {
+            HARNESS_HYDRATE
+        } else {
+            HARNESS_RENDER
+        }
+    }
+
+    fn render_payload(
+        &mut self,
+        function: &str,
+        props_json: &str,
+        harness: &str,
+    ) -> Result<String, TsxError> {
+        let payload = Self::payload(function, props_json)?;
+        self.bundle.render(harness, &payload).map_err(TsxError::Js)
+    }
+
+    fn payload(function: &str, props_json: &str) -> Result<String, TsxError> {
+        if function.trim().is_empty() {
+            return Err(TsxError::Code("render function name is empty".to_owned()));
+        }
+        let props: serde_json::Value = serde_json::from_str(props_json).map_err(|error| {
+            TsxError::Js(JsError::InvalidProps {
+                message: error.to_string(),
+            })
+        })?;
+        let payload = serde_json::json!({ "name": function, "props": props });
+        serde_json::to_string(&payload).map_err(|error| {
+            TsxError::Js(JsError::InvalidProps {
+                message: error.to_string(),
+            })
+        })
     }
 }
 
@@ -713,43 +1006,16 @@ impl TsxRenderer {
     }
 
     pub fn compile_with(&self, source: &str, options: &TsxOptions) -> Result<TsxBundle, TsxError> {
-        let export = options.component_export.trim();
-        if export.is_empty() {
-            return Err(TsxError::Code("component export name is empty".to_owned()));
-        }
-        if !is_valid_export(export) {
-            return Err(TsxError::Code(format!(
-                "component export must be an identifier: {export}"
-            )));
-        }
-
-        let options_json = ssr_options_json(options.ssr, options.hydrate);
-        let index_json = serde_json::to_string(&silent_transform::Index::default())
-            .map_err(|error| TsxError::Code(error.to_string()))?;
-        let transformed =
-            silent_transform::transform(source, options.filename(), &options_json, &index_json)
-                .map_err(TsxError::Transform)?;
-
-        let parsed: serde_json::Value = serde_json::from_str(&transformed)
-            .map_err(|error| TsxError::Code(error.to_string()))?;
-        let code = parsed
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(TsxError::NoCode)?;
-        if code.trim().is_empty() {
-            return Err(TsxError::NoCode);
-        }
-
-        let harness = harness_source();
+        validate_component_export(options)?;
+        let code = transform_source(source, options.filename(), options.ssr(), options.hydrate())?;
+        let harness = harness_source(ENTRY_MODULE)?;
         let mut bundle = JsBundle::from_module_with_limits(HARNESS_MODULE, harness, self.limits)
             .and_then(|bundle| bundle.with_module(ENTRY_MODULE, code))
-            .and_then(|bundle| bundle.with_module(RUNTIME_MODULE, SILENT_SSR_RUNTIME))?;
+            .and_then(|bundle| bundle.with_module(RUNTIME_MODULE, SILENT_SSR_RUNTIME))
+            .and_then(|bundle| bundle.with_module(CORE_MODULE, CORE_MODULE_SOURCE))?;
         bundle.precompile()?;
 
-        Ok(TsxBundle {
-            bundle,
-            options: options.clone(),
-        })
+        Ok(TsxBundle::from_parts(bundle, options.clone()))
     }
 }
 
@@ -771,6 +1037,44 @@ fn is_valid_export(name: &str) -> bool {
         .all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '$')
 }
 
+fn validate_component_export(options: &TsxOptions) -> Result<(), TsxError> {
+    let export = options.component_export.trim();
+    if export.is_empty() {
+        return Err(TsxError::Code("component export name is empty".to_owned()));
+    }
+    if !is_valid_export(export) {
+        return Err(TsxError::Code(format!(
+            "component export must be an identifier: {export}"
+        )));
+    }
+    Ok(())
+}
+
+fn transform_source(
+    source: &str,
+    filename: &str,
+    ssr: bool,
+    hydrate: bool,
+) -> Result<String, TsxError> {
+    let options_json = ssr_options_json(ssr, hydrate);
+    let index_json = serde_json::to_string(&silent_transform::Index::default())
+        .map_err(|error| TsxError::Code(error.to_string()))?;
+    let transformed = silent_transform::transform(source, filename, &options_json, &index_json)
+        .map_err(|message| TsxError::Transform(format!("{filename}: {message}")))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&transformed).map_err(|error| TsxError::Code(error.to_string()))?;
+    let code = parsed
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(TsxError::NoCode)?;
+    if code.trim().is_empty() {
+        return Err(TsxError::Transform(format!(
+            "{filename}: compiler produced no code"
+        )));
+    }
+    Ok(code.to_owned())
+}
+
 fn ssr_options_json(ssr: bool, hydrate: bool) -> String {
     serde_json::json!({
         "ssr": ssr,
@@ -781,23 +1085,39 @@ fn ssr_options_json(ssr: bool, hydrate: bool) -> String {
     .to_string()
 }
 
-fn harness_source() -> String {
-    format!(
+fn harness_source(entry: &str) -> Result<String, TsxError> {
+    let entry = serde_json::to_string(entry)
+        .map_err(|error| TsxError::Code(format!("invalid entry module: {error}")))?;
+    Ok(format!(
         r#"
-import * as __silentEntry from "./{ENTRY_MODULE}";
-import {{ __silentRender }} from "{RUNTIME_MODULE}";
+import * as __silentEntry from {entry};
+import {{ __silentRender, __silentRenderMarked, setMarkers }} from "{RUNTIME_MODULE}";
 
 function __silentInvoke(target, props) {{
     if (typeof target !== "function") {{
         throw new TypeError("TSX module does not export a render function");
     }}
-    return __silentRender(target(props));
+    return target(props);
+}}
+
+function __silentRequest(payload) {{
+    return payload === null || payload === undefined ? {{}} : payload;
 }}
 
 export function {HARNESS_RENDER}(payload) {{
-    const request = payload === null || payload === undefined ? {{}} : payload;
-    return __silentInvoke(__silentEntry[request.name], request.props);
+    const request = __silentRequest(payload);
+    return __silentRender(__silentInvoke(__silentEntry[request.name], request.props));
+}}
+
+export function {HARNESS_HYDRATE}(payload) {{
+    const request = __silentRequest(payload);
+    setMarkers(true);
+    try {{
+        return __silentRenderMarked(__silentInvoke(__silentEntry[request.name], request.props));
+    }} finally {{
+        setMarkers(false);
+    }}
 }}
 "#
-    )
+    ))
 }

@@ -346,3 +346,61 @@ fn rejects_empty_component_export() {
         Err(TsxError::Code(_))
     ));
 }
+
+#[test]
+fn renders_for_and_show_from_core_package() {
+    let mut bundle = renderer()
+        .compile(
+            r#"
+import { For, Show } from "@ivlev-dev/silent-core";
+
+export function render(props: { items: string[]; on: boolean }) {
+    return (
+        <div>
+            <For each={props.items}>{(item: string) => <b>{item}</b>}</For>
+            <Show when={props.on} fallback={<i>off</i>}><i>on</i></Show>
+        </div>
+    );
+}
+"#,
+        )
+        .expect("compile");
+    assert_eq!(
+        bundle
+            .render("render", r#"{"items":["a","b"],"on":true}"#)
+            .expect("render"),
+        "<div><b>a</b><b>b</b><i>on</i></div>"
+    );
+    assert_eq!(
+        bundle
+            .render("render", r#"{"items":[],"on":false}"#)
+            .expect("render"),
+        "<div><i>off</i></div>"
+    );
+}
+
+#[test]
+fn render_page_returns_hydration_script() {
+    let renderer = TsxRenderer::with_options(TsxOptions::new().with_markers(true));
+    let mut bundle = renderer
+        .compile(
+            r#"
+export function render(props: { url: string; text: string }) {
+    return <a href={props.url}>{props.text}</a>;
+}
+"#,
+        )
+        .expect("compile");
+    let page = bundle
+        .render_page(
+            "render",
+            r#"{"url":"/next?a=1&b=2","text":"Go"}"#,
+            r#"{"token":"</script>"}"#,
+        )
+        .expect("page");
+    assert!(page.html().contains("silent-hole-"), "{}", page.html());
+    assert!(page.html().contains("data-silent-"), "{}", page.html());
+    assert!(page.html().contains("href=\"/next?a=1&amp;b=2\""));
+    assert!(!page.hydration_script().contains("</script>\"}"));
+    assert!(page.hydration_script().contains("\\u003c/script\\u003e"));
+}

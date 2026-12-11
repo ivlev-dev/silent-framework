@@ -17,7 +17,14 @@ silent-transform = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde = { workspace = true }
+silent-http.workspace = true
+silent-httpd.workspace = true
+silent-io.workspace = true
 
 [[example]]
 name = "tsx"
+required-features = ["tsx"]
+
+[[example]]
+name = "tsx_server"
 required-features = ["tsx"]
