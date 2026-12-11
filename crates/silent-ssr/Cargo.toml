@@ -4,4 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+js-engine = ["dep:rquickjs", "dep:serde_json"]
+
 [dependencies]
+serde_json = { workspace = true, optional = true }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"], optional = true }

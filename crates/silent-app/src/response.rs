@@ -84,6 +84,13 @@ impl IntoResponse for AppError {
         match self {
             AppError::Custom(response) => *response,
             AppError::Status(status) => Response::empty(status),
+            AppError::Validation(errors) => match serde_json::to_vec(&errors) {
+                Ok(body) => Response::new(StatusCode::UNPROCESSABLE_CONTENT, Bytes::from(body))
+                    .header("content-type", "application/json"),
+                Err(_) => {
+                    Response::text("validation failed").status(StatusCode::UNPROCESSABLE_CONTENT)
+                }
+            },
             other => {
                 let status = other.status_code();
                 let message = other.message().unwrap_or_default().to_owned();

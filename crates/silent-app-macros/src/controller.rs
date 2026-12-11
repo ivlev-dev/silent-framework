@@ -240,7 +240,7 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
     let head = type_head(ty).ok_or_else(|| {
         syn::Error::new(
             argument.span,
-            "тип аргумента должен быть Path<T>, Json<T>, Query<T>, State<T>, Header<T> или HeaderValue",
+            "тип аргумента должен быть Path<T>, Json<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T> или HeaderValue",
         )
     })?;
 
@@ -261,6 +261,25 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
                 .ok_or_else(|| syn::Error::new(argument.span, "Json должен иметь тип Json<T>"))?;
             quote!(
                 <::silent_app::Json<#inner> as ::silent_app::FromRequest>::from_request(&__ctx)?
+            )
+        }
+        "Validated" => {
+            let inner = single_generic_type(ty).ok_or_else(|| {
+                syn::Error::new(argument.span, "Validated должен иметь тип Validated<T>")
+            })?;
+            quote!(
+                <::silent_app::Validated<#inner> as ::silent_app::FromRequest>::from_request(&__ctx)?
+            )
+        }
+        "ValidatedQuery" => {
+            let inner = single_generic_type(ty).ok_or_else(|| {
+                syn::Error::new(
+                    argument.span,
+                    "ValidatedQuery должен иметь тип ValidatedQuery<T>",
+                )
+            })?;
+            quote!(
+                <::silent_app::ValidatedQuery<#inner> as ::silent_app::FromRequest>::from_request(&__ctx)?
             )
         }
         "Query" => {
@@ -309,7 +328,7 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
             return Err(syn::Error::new(
                 argument.span,
                 format!(
-                    "неизвестный экстрактор `{other}`: поддержаны Path<T>, Json<T>, Query<T>, State<T>, Header<T>, HeaderValue, RequestContext"
+                    "неизвестный экстрактор `{other}`: поддержаны Path<T>, Json<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, RequestContext"
                 ),
             ));
         }

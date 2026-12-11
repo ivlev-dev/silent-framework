@@ -14,6 +14,7 @@ mod response;
 mod router;
 mod state;
 mod url;
+pub mod validation;
 
 pub use app::{App, Controller};
 pub use context::RequestContext;
@@ -25,11 +26,12 @@ pub use middleware::{Middleware, Next};
 pub use query::Query;
 pub use response::{Html, IntoResponse, Json};
 pub use router::{RoutePattern, Segment};
-pub use silent_app_macros::{controller, delete, get, injectable, patch, post, put};
+pub use silent_app_macros::{controller, delete, get, injectable, patch, post, put, Validate};
 pub use silent_http::{
     BodyKind, HeaderName, HeaderValue, Headers, Method, RequestHead, StatusCode, Version,
 };
 pub use silent_httpd::{Request, Response, Service};
 pub use state::{State, StateMap};
+pub use validation::{Validate, Validated, ValidatedQuery, ValidationError, ValidationErrors};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

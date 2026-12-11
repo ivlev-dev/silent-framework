@@ -4,6 +4,8 @@ use silent_http::{HttpError, StatusCode};
 
 use silent_httpd::Response;
 
+use crate::validation::ValidationErrors;
+
 #[derive(Debug)]
 pub enum AppError {
     Status(StatusCode),
@@ -14,6 +16,7 @@ pub enum AppError {
     MethodNotAllowed(String),
     Conflict(String),
     UnprocessableEntity(String),
+    Validation(ValidationErrors),
     Internal(String),
     Custom(Box<Response>),
 }
@@ -69,6 +72,7 @@ impl AppError {
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_CONTENT,
+            Self::Validation(_) => StatusCode::UNPROCESSABLE_CONTENT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Custom(response) => response.status,
         }
@@ -76,7 +80,7 @@ impl AppError {
 
     pub fn message(&self) -> Option<&str> {
         match self {
-            Self::Status(_) | Self::Custom(_) => None,
+            Self::Status(_) | Self::Validation(_) | Self::Custom(_) => None,
             Self::BadRequest(message)
             | Self::Unauthorized(message)
             | Self::Forbidden(message)

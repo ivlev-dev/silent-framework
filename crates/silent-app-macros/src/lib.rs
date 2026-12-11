@@ -5,10 +5,19 @@ use quote::quote;
 mod controller;
 mod di;
 mod injectable;
+mod validation;
 
 #[proc_macro_attribute]
 pub fn controller(args: TokenStream, item: TokenStream) -> TokenStream {
     match controller::expand(args.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_derive(Validate, attributes(validate))]
+pub fn derive_validate(item: TokenStream) -> TokenStream {
+    match syn::parse::<syn::DeriveInput>(item).and_then(validation::expand) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
