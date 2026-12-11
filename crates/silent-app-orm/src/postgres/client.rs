@@ -1,18 +1,30 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use silent_io::{Shutdown, TcpStream};
 
 use crate::postgres::auth::{md5_password, ScramClient};
 use crate::postgres::codec;
 use crate::postgres::config::{PgConfig, SslMode};
-use crate::postgres::error::{PgError, SqlState};
+use crate::postgres::copy::{CopyIn, CopyOut};
+use crate::postgres::error::{PgError, PgServerError, SqlState};
 use crate::postgres::message::{
-    self, AuthenticationRequest, BackendMessage, PgValue, QueryResult, TxStatus,
+    self, AuthenticationRequest, BackendMessage, CopyDirection, Notification, PgValue, QueryResult,
+    TxStatus, MAX_CHANNEL_NAME, MAX_NOTIFICATION_PAYLOAD,
 };
 use crate::postgres::transport::PgTransport;
 
 const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+const MAX_COPY_CHUNK_SIZE: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CopyState {
+    #[default]
+    None,
+    In,
+    Out,
+}
 
 pub struct PgClient {
     transport: PgTransport,
@@ -23,6 +35,8 @@ pub struct PgClient {
     parameters: HashMap<String, String>,
     backend_key: Option<(i32, i32)>,
     transaction: TxStatus,
+    copy_state: CopyState,
+    pending_notifications: VecDeque<Notification>,
 }
 
 impl PgClient {
@@ -43,6 +57,8 @@ impl PgClient {
             parameters: HashMap::new(),
             backend_key: None,
             transaction: TxStatus::Idle,
+            copy_state: CopyState::None,
+            pending_notifications: VecDeque::new(),
         };
         client.startup().await?;
         Ok(client)
@@ -133,6 +149,7 @@ impl PgClient {
     }
 
     pub async fn simple_query(&mut self, sql: &str) -> Result<QueryResult, PgError> {
+        self.ensure_ready()?;
         self.send(&message::simple_query(sql)?).await?;
         self.collect_results().await
     }
@@ -142,10 +159,51 @@ impl PgClient {
         sql: &str,
         parameters: &[PgValue],
     ) -> Result<QueryResult, PgError> {
+        self.ensure_ready()?;
         let mut buffer = Vec::new();
         let oids = vec![0u32; parameters.len()];
         buffer.extend_from_slice(&message::parse_statement("", sql, &oids)?);
         buffer.extend_from_slice(&message::bind("", "", parameters)?);
+        buffer.extend_from_slice(&message::describe_portal("")?);
+        buffer.extend_from_slice(&message::execute("", 0)?);
+        buffer.extend_from_slice(&message::sync_message());
+        self.send(&buffer).await?;
+        self.collect_results().await
+    }
+
+    /// Запрашивает все колонки в бинарном формате. Декодирование выполняется
+    /// методами `PgRow::get_binary_*` и `PgRow::get_binary`. Параметры
+    /// по-прежнему кодируются в text: binary-параметры не поддерживаются.
+    pub async fn query_binary(
+        &mut self,
+        sql: &str,
+        parameters: &[PgValue],
+    ) -> Result<QueryResult, PgError> {
+        self.query_with_result_formats(sql, parameters, &[1]).await
+    }
+
+    /// `result_formats`: 0 — text, 1 — binary. Пустой срез означает text для
+    /// всех колонок, один код применяется ко всем колонкам.
+    pub async fn query_with_result_formats(
+        &mut self,
+        sql: &str,
+        parameters: &[PgValue],
+        result_formats: &[i16],
+    ) -> Result<QueryResult, PgError> {
+        self.ensure_ready()?;
+        if result_formats.iter().any(|format| !matches!(format, 0 | 1)) {
+            return Err(PgError::Config("формат результата должен быть 0 или 1"));
+        }
+        let mut buffer = Vec::new();
+        let oids = vec![0u32; parameters.len()];
+        buffer.extend_from_slice(&message::parse_statement("", sql, &oids)?);
+        buffer.extend_from_slice(&message::bind_with_formats(
+            "",
+            "",
+            parameters,
+            &[],
+            result_formats,
+        )?);
         buffer.extend_from_slice(&message::describe_portal("")?);
         buffer.extend_from_slice(&message::execute("", 0)?);
         buffer.extend_from_slice(&message::sync_message());
@@ -163,6 +221,7 @@ impl PgClient {
         sql: &str,
         parameter_oids: &[u32],
     ) -> Result<(), PgError> {
+        self.ensure_ready()?;
         let mut buffer = Vec::new();
         buffer.extend_from_slice(&message::parse_statement(name, sql, parameter_oids)?);
         buffer.extend_from_slice(&message::sync_message());
@@ -175,6 +234,7 @@ impl PgClient {
         name: &str,
         parameters: &[PgValue],
     ) -> Result<QueryResult, PgError> {
+        self.ensure_ready()?;
         let mut buffer = Vec::new();
         buffer.extend_from_slice(&message::bind("", name, parameters)?);
         buffer.extend_from_slice(&message::describe_portal("")?);
@@ -182,6 +242,82 @@ impl PgClient {
         buffer.extend_from_slice(&message::sync_message());
         self.send(&buffer).await?;
         self.collect_results().await
+    }
+
+    pub async fn copy_in(&mut self, sql: &str) -> Result<CopyIn<'_>, PgError> {
+        self.begin_copy_in(sql).await?;
+        Ok(CopyIn::new(self))
+    }
+
+    pub async fn copy_out(&mut self, sql: &str) -> Result<CopyOut<'_>, PgError> {
+        self.begin_copy_out(sql).await?;
+        Ok(CopyOut::new(self))
+    }
+
+    /// Возвращает соединение в рабочее состояние после незавершённой COPY.
+    pub async fn recover_copy(&mut self) -> Result<(), PgError> {
+        match self.copy_state {
+            CopyState::None => Ok(()),
+            CopyState::In => {
+                self.send(&message::copy_fail("сеанс COPY прерван клиентом")?)
+                    .await?;
+                let _ = self.drain_until_ready().await?;
+                self.copy_state = CopyState::None;
+                Ok(())
+            }
+            CopyState::Out => {
+                let _ = self.drain_until_ready().await?;
+                self.copy_state = CopyState::None;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn listen(&mut self, channel: &str) -> Result<(), PgError> {
+        validate_channel(channel)?;
+        let sql = format!("LISTEN \"{channel}\"");
+        self.simple_query(&sql).await.map(|_| ())
+    }
+
+    pub async fn unlisten(&mut self, channel: &str) -> Result<(), PgError> {
+        validate_channel(channel)?;
+        let sql = format!("UNLISTEN \"{channel}\"");
+        self.simple_query(&sql).await.map(|_| ())
+    }
+
+    pub async fn unlisten_all(&mut self) -> Result<(), PgError> {
+        self.simple_query("UNLISTEN *").await.map(|_| ())
+    }
+
+    pub async fn notify(&mut self, channel: &str, payload: &str) -> Result<(), PgError> {
+        validate_channel(channel)?;
+        validate_payload(payload)?;
+        self.query_params(
+            "SELECT pg_notify($1, $2)",
+            &[
+                PgValue::Text(channel.to_owned()),
+                PgValue::Text(payload.to_owned()),
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Polling-модель: фоновых задач нет, уведомления читаются только при
+    /// вызове этого метода. `Ok(None)` означает истечение таймаута.
+    pub async fn next_notification(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Notification>, PgError> {
+        self.ensure_ready()?;
+        match timeout {
+            Some(duration) => match silent_io::timeout(duration, self.read_notification()).await {
+                Ok(result) => result.map(Some),
+                Err(silent_io::Error::TimedOut) => Ok(None),
+                Err(error) => Err(PgError::Io(error)),
+            },
+            None => self.read_notification().await.map(Some),
+        }
     }
 
     /// Отправляет CancelRequest по отдельному незашифрованному соединению.
@@ -237,6 +373,314 @@ impl PgClient {
         error.sql_state()
     }
 
+    fn ensure_ready(&self) -> Result<(), PgError> {
+        if self.copy_state == CopyState::None {
+            Ok(())
+        } else {
+            Err(PgError::protocol(
+                "соединение занято незавершённой операцией COPY",
+            ))
+        }
+    }
+
+    async fn begin_copy_in(&mut self, sql: &str) -> Result<(), PgError> {
+        self.ensure_ready()?;
+        self.send(&message::simple_query(sql)?).await?;
+        loop {
+            match self.read_message().await? {
+                BackendMessage::CopyResponse {
+                    direction: CopyDirection::In,
+                    format,
+                    ..
+                } => {
+                    self.copy_state = CopyState::In;
+                    if format != 0 {
+                        let _ = self
+                            .send(&message::copy_fail("binary COPY не поддерживается")?)
+                            .await;
+                        let _ = self.drain_until_ready().await;
+                        self.copy_state = CopyState::None;
+                        return Err(PgError::Unsupported("binary COPY FROM STDIN"));
+                    }
+                    return Ok(());
+                }
+                BackendMessage::CopyResponse { direction, .. } => {
+                    self.copy_state = CopyState::In;
+                    let _ = self
+                        .send(&message::copy_fail("неподдерживаемое направление COPY")?)
+                        .await;
+                    let _ = self.drain_until_ready().await;
+                    self.copy_state = CopyState::None;
+                    return Err(copy_direction_error(&direction));
+                }
+                BackendMessage::ErrorResponse(server) => {
+                    let _ = self.drain_until_ready().await;
+                    return Err(PgError::Server(server));
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                } => self.pending_notifications.push_back(Notification {
+                    process_id,
+                    channel,
+                    payload,
+                }),
+                _ => {
+                    return Err(PgError::protocol(
+                        "неожиданное сообщение перед COPY FROM STDIN",
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn copy_in_write(&mut self, data: &[u8]) -> Result<(), PgError> {
+        if self.copy_state != CopyState::In {
+            return Err(PgError::protocol("нет активной COPY FROM STDIN"));
+        }
+        self.send(&message::copy_data(data)).await
+    }
+
+    pub(crate) async fn copy_in_finish(&mut self) -> Result<u64, PgError> {
+        if self.copy_state != CopyState::In {
+            return Err(PgError::protocol("нет активной COPY FROM STDIN"));
+        }
+        self.send(&message::copy_done()).await?;
+        let mut affected = 0u64;
+        let mut error = None;
+        loop {
+            match self.read_message().await? {
+                BackendMessage::CommandComplete(tag) => {
+                    affected = message::command_affected(&tag);
+                }
+                BackendMessage::ErrorResponse(server) => error = Some(PgError::Server(server)),
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                } => self.pending_notifications.push_back(Notification {
+                    process_id,
+                    channel,
+                    payload,
+                }),
+                BackendMessage::CopyData(_) | BackendMessage::CopyDone => {}
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction = status;
+                    self.copy_state = CopyState::None;
+                    break;
+                }
+                _ => {
+                    return Err(PgError::protocol(
+                        "неожиданное сообщение при завершении COPY FROM STDIN",
+                    ));
+                }
+            }
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(affected),
+        }
+    }
+
+    pub(crate) async fn copy_in_abort(&mut self) -> Result<(), PgError> {
+        if self.copy_state == CopyState::None {
+            return Ok(());
+        }
+        if self.copy_state != CopyState::In {
+            return Err(PgError::protocol("нет активной COPY FROM STDIN"));
+        }
+        self.send(&message::copy_fail("COPY отменена клиентом")?)
+            .await?;
+        let _ = self.drain_until_ready().await?;
+        self.copy_state = CopyState::None;
+        Ok(())
+    }
+
+    async fn begin_copy_out(&mut self, sql: &str) -> Result<(), PgError> {
+        self.ensure_ready()?;
+        self.send(&message::simple_query(sql)?).await?;
+        loop {
+            match self.read_message().await? {
+                BackendMessage::CopyResponse {
+                    direction: CopyDirection::Out,
+                    format,
+                    ..
+                } => {
+                    self.copy_state = CopyState::Out;
+                    if format != 0 {
+                        let _ = self.drain_until_ready().await;
+                        self.copy_state = CopyState::None;
+                        return Err(PgError::Unsupported("binary COPY TO STDOUT"));
+                    }
+                    return Ok(());
+                }
+                BackendMessage::CopyResponse { direction, .. } => {
+                    if direction == CopyDirection::In {
+                        let _ = self
+                            .send(&message::copy_fail("ожидался COPY TO STDOUT")?)
+                            .await;
+                    }
+                    let _ = self.drain_until_ready().await;
+                    return Err(copy_direction_error(&direction));
+                }
+                BackendMessage::ErrorResponse(server) => {
+                    let _ = self.drain_until_ready().await;
+                    return Err(PgError::Server(server));
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                } => self.pending_notifications.push_back(Notification {
+                    process_id,
+                    channel,
+                    payload,
+                }),
+                _ => {
+                    return Err(PgError::protocol(
+                        "неожиданное сообщение перед COPY TO STDOUT",
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn copy_out_read_chunk(
+        &mut self,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Option<usize>, PgError> {
+        if self.copy_state != CopyState::Out {
+            return Err(PgError::protocol("нет активной COPY TO STDOUT"));
+        }
+        loop {
+            match self.read_message().await? {
+                BackendMessage::CopyData(data) => {
+                    if data.len() > MAX_COPY_CHUNK_SIZE {
+                        let _ = self.drain_until_ready().await;
+                        self.copy_state = CopyState::None;
+                        return Err(PgError::Conversion("чанк COPY превышает лимит буфера"));
+                    }
+                    buffer.clear();
+                    buffer.extend_from_slice(&data);
+                    return Ok(Some(data.len()));
+                }
+                BackendMessage::CopyDone => {
+                    let error = self.drain_until_ready().await?;
+                    self.copy_state = CopyState::None;
+                    return match error {
+                        Some(server) => Err(PgError::Server(server)),
+                        None => Ok(None),
+                    };
+                }
+                BackendMessage::ErrorResponse(server) => {
+                    let _ = self.drain_until_ready().await;
+                    self.copy_state = CopyState::None;
+                    return Err(PgError::Server(server));
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                } => self.pending_notifications.push_back(Notification {
+                    process_id,
+                    channel,
+                    payload,
+                }),
+                BackendMessage::CommandComplete(_) => {}
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction = status;
+                    self.copy_state = CopyState::None;
+                    return Ok(None);
+                }
+                _ => {
+                    return Err(PgError::protocol(
+                        "неожиданное сообщение при чтении COPY TO STDOUT",
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn read_notification(&mut self) -> Result<Notification, PgError> {
+        if let Some(notification) = self.pending_notifications.pop_front() {
+            return Ok(notification);
+        }
+        loop {
+            match self.read_message_retained().await? {
+                BackendMessage::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                } => {
+                    return Ok(Notification {
+                        process_id,
+                        channel,
+                        payload,
+                    });
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::BackendKeyData {
+                    process_id,
+                    secret_key,
+                } => self.backend_key = Some((process_id, secret_key)),
+                BackendMessage::ReadyForQuery(status) => self.transaction = status,
+                BackendMessage::ErrorResponse(server) => return Err(PgError::Server(server)),
+                BackendMessage::Unknown(_) => {}
+                _ => {
+                    return Err(PgError::protocol(
+                        "неожиданное сообщение при ожидании NOTIFY",
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn drain_until_ready(&mut self) -> Result<Option<PgServerError>, PgError> {
+        let mut error = None;
+        loop {
+            match self.read_message().await? {
+                BackendMessage::ErrorResponse(server) => error = Some(server),
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                } => self.pending_notifications.push_back(Notification {
+                    process_id,
+                    channel,
+                    payload,
+                }),
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction = status;
+                    return Ok(error);
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn collect_results(&mut self) -> Result<QueryResult, PgError> {
         let mut result = QueryResult::default();
         let mut error = None;
@@ -261,7 +705,15 @@ impl PgClient {
                 BackendMessage::ParameterStatus { name, value } => {
                     self.parameters.insert(name, value);
                 }
-                BackendMessage::Notification { .. } => {}
+                BackendMessage::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                } => self.pending_notifications.push_back(Notification {
+                    process_id,
+                    channel,
+                    payload,
+                }),
                 BackendMessage::ReadyForQuery(status) => {
                     self.transaction = status;
                     break;
@@ -272,6 +724,12 @@ impl PgClient {
                         message::CopyDirection::Out => "COPY TO STDOUT",
                         message::CopyDirection::Both => "COPY BOTH",
                     };
+                    if direction == message::CopyDirection::In {
+                        self.send(&message::copy_fail(
+                            "COPY FROM STDIN требует CopyIn-сессию",
+                        )?)
+                        .await?;
+                    }
                     error = Some(PgError::Unsupported(feature));
                 }
                 BackendMessage::CopyData(_) | BackendMessage::CopyDone => {}
@@ -311,6 +769,54 @@ impl PgClient {
         let mut body = vec![0u8; body_length];
         self.read_exact(&mut body).await?;
         BackendMessage::parse(tag, &body)
+    }
+
+    async fn read_message_retained(&mut self) -> Result<BackendMessage, PgError> {
+        loop {
+            if self.read_position >= self.read_buffer.len() {
+                self.read_buffer.clear();
+                self.read_position = 0;
+            }
+            let total = {
+                let available = &self.read_buffer[self.read_position..];
+                if available.len() < 5 {
+                    None
+                } else {
+                    let length = i32::from_be_bytes([
+                        available[1],
+                        available[2],
+                        available[3],
+                        available[4],
+                    ]);
+                    if length < 4 {
+                        return Err(PgError::protocol("длина сообщения меньше 4"));
+                    }
+                    let body_length = (length - 4) as usize;
+                    if body_length > MAX_MESSAGE_SIZE {
+                        return Err(PgError::protocol("сообщение сервера слишком велико"));
+                    }
+                    let total = 5 + body_length;
+                    (available.len() >= total).then_some(total)
+                }
+            };
+            if let Some(total) = total {
+                let start = self.read_position;
+                let tag = self.read_buffer[start];
+                let body = self.read_buffer[start + 5..start + total].to_vec();
+                self.read_position += total;
+                return BackendMessage::parse(tag, &body);
+            }
+            if self.read_position > 0 {
+                self.read_buffer.drain(..self.read_position);
+                self.read_position = 0;
+            }
+            let mut chunk = [0u8; 8192];
+            let read = self.transport.read(&mut chunk).await?;
+            if read == 0 {
+                return Err(PgError::Closed);
+            }
+            self.read_buffer.extend_from_slice(&chunk[..read]);
+        }
     }
 
     async fn read_exact(&mut self, output: &mut [u8]) -> Result<(), PgError> {
@@ -384,8 +890,42 @@ impl std::fmt::Debug for PgClient {
             .field("database", &self.config.database)
             .field("user", &self.config.user)
             .field("transaction", &self.transaction)
+            .field("copy_state", &self.copy_state)
             .finish()
     }
+}
+
+fn copy_direction_error(direction: &CopyDirection) -> PgError {
+    match direction {
+        CopyDirection::In => PgError::Unsupported("COPY FROM STDIN"),
+        CopyDirection::Out => PgError::Unsupported("COPY TO STDOUT"),
+        CopyDirection::Both => PgError::Unsupported("COPY BOTH"),
+    }
+}
+
+fn validate_channel(channel: &str) -> Result<(), PgError> {
+    if channel.is_empty() || channel.len() > MAX_CHANNEL_NAME {
+        return Err(PgError::Config("некорректная длина имени канала"));
+    }
+    let mut chars = channel.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return Err(PgError::Config("некорректное имя канала")),
+    }
+    if !chars.all(|value| value.is_ascii_alphanumeric() || value == '_' || value == '$') {
+        return Err(PgError::Config("некорректное имя канала"));
+    }
+    Ok(())
+}
+
+fn validate_payload(payload: &str) -> Result<(), PgError> {
+    if payload.len() > MAX_NOTIFICATION_PAYLOAD {
+        return Err(PgError::Config("payload NOTIFY превышает 8000 байт"));
+    }
+    if payload.as_bytes().contains(&0) {
+        return Err(PgError::Config("payload NOTIFY содержит нулевой байт"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -185,6 +185,16 @@ pub enum CopyDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    pub process_id: i32,
+    pub channel: String,
+    pub payload: String,
+}
+
+pub const MAX_CHANNEL_NAME: usize = 63;
+pub const MAX_NOTIFICATION_PAYLOAD: usize = 8000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BackendMessage {
     Authentication(AuthenticationRequest),
     BackendKeyData {
@@ -215,6 +225,7 @@ pub(crate) enum BackendMessage {
     },
     CopyResponse {
         direction: CopyDirection,
+        format: i16,
         columns: i16,
     },
     CopyData(Vec<u8>),
@@ -393,9 +404,13 @@ fn parse_notification(body: &[u8]) -> Result<BackendMessage, PgError> {
 
 fn parse_copy(body: &[u8], direction: CopyDirection) -> Result<BackendMessage, PgError> {
     let mut reader = Reader::new(body);
-    let _format = reader.u8()?;
+    let format = reader.u8()?;
     let columns = reader.i16()?;
-    Ok(BackendMessage::CopyResponse { direction, columns })
+    Ok(BackendMessage::CopyResponse {
+        direction,
+        format: i16::from(format),
+        columns,
+    })
 }
 
 pub(crate) fn simple_query(sql: &str) -> Result<Vec<u8>, PgError> {
@@ -442,10 +457,23 @@ pub(crate) fn bind(
     statement: &str,
     parameters: &[PgValue],
 ) -> Result<Vec<u8>, PgError> {
+    bind_with_formats(portal, statement, parameters, &[], &[])
+}
+
+pub(crate) fn bind_with_formats(
+    portal: &str,
+    statement: &str,
+    parameters: &[PgValue],
+    parameter_formats: &[i16],
+    result_formats: &[i16],
+) -> Result<Vec<u8>, PgError> {
     let mut writer = Writer::new();
     writer.cstr(portal)?;
     writer.cstr(statement)?;
-    writer.i16(0);
+    writer.i16(parameter_formats.len() as i16);
+    for format in parameter_formats {
+        writer.i16(*format);
+    }
     writer.i16(parameters.len() as i16);
     for parameter in parameters {
         match parameter.encode_text() {
@@ -456,8 +484,25 @@ pub(crate) fn bind(
             None => writer.i32(-1),
         }
     }
-    writer.i16(0);
+    writer.i16(result_formats.len() as i16);
+    for format in result_formats {
+        writer.i16(*format);
+    }
     Ok(codec::tagged(b'B', &writer.into_inner()))
+}
+
+pub(crate) fn copy_data(data: &[u8]) -> Vec<u8> {
+    codec::tagged(b'd', data)
+}
+
+pub(crate) fn copy_done() -> Vec<u8> {
+    codec::tagged(b'c', &[])
+}
+
+pub(crate) fn copy_fail(reason: &str) -> Result<Vec<u8>, PgError> {
+    let mut writer = Writer::new();
+    writer.cstr(reason)?;
+    Ok(codec::tagged(b'f', &writer.into_inner()))
 }
 
 pub(crate) fn describe_portal(portal: &str) -> Result<Vec<u8>, PgError> {
@@ -599,5 +644,32 @@ mod tests {
         assert_eq!(command_affected("INSERT 0 3"), 3);
         assert_eq!(command_affected("SELECT 10"), 10);
         assert_eq!(command_affected("CREATE TABLE"), 0);
+    }
+
+    #[test]
+    fn bind_writes_result_format_codes() {
+        let message = bind_with_formats("", "", &[], &[], &[1]).unwrap();
+        assert_eq!(message[0], b'B');
+        let body = &message[5..];
+        let tail = &body[body.len() - 4..];
+        assert_eq!(i16::from_be_bytes([tail[0], tail[1]]), 1);
+        assert_eq!(i16::from_be_bytes([tail[2], tail[3]]), 1);
+    }
+
+    #[test]
+    fn parses_copy_response_format_and_columns() {
+        let message = BackendMessage::parse(b'G', &[1, 0, 3]).unwrap();
+        match message {
+            BackendMessage::CopyResponse {
+                direction,
+                format,
+                columns,
+            } => {
+                assert_eq!(direction, CopyDirection::In);
+                assert_eq!(format, 1);
+                assert_eq!(columns, 3);
+            }
+            other => panic!("неожиданное сообщение: {other:?}"),
+        }
     }
 }

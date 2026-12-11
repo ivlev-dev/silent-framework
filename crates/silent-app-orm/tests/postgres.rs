@@ -8,7 +8,8 @@ use base64::Engine;
 use ring::digest;
 use ring::hmac;
 use silent_app_orm::postgres::{
-    PgClient, PgConfig, PgEntity, PgError, PgPool, PgRepository, PgRow, PgValue, SqlState, SslMode,
+    Migration, MigrationRunner, PgClient, PgConfig, PgEntity, PgError, PgPool, PgRepository, PgRow,
+    PgType, PgValue, SqlState, SslMode, MAX_NOTIFICATION_PAYLOAD,
 };
 use silent_app_orm::{Entity, Query};
 use silent_io::Runtime;
@@ -136,6 +137,11 @@ impl<'a> BodyReader<'a> {
     fn i32(&mut self) -> i32 {
         let value = self.take(4);
         i32::from_be_bytes([value[0], value[1], value[2], value[3]])
+    }
+
+    fn i16(&mut self) -> i16 {
+        let value = self.take(2);
+        i16::from_be_bytes([value[0], value[1]])
     }
 
     fn cstr(&mut self) -> String {
@@ -698,6 +704,959 @@ fn integration_with_real_postgres() {
             let result = client.simple_query("SELECT 40 + 2").await?;
             assert_eq!(result.rows[0].get_i32(0)?, Some(42));
             client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn copy_response_body(format: u8, columns: i16) -> Vec<u8> {
+    let mut body = vec![format];
+    put_i16(&mut body, columns);
+    body
+}
+
+fn send_copy(stream: &mut StdStream, tag: u8, format: u8, columns: i16) {
+    send(stream, tag, &copy_response_body(format, columns));
+}
+
+fn send_command(stream: &mut StdStream, tag: &str, status: u8) {
+    let mut command = Vec::new();
+    put_cstr(&mut command, tag);
+    send(stream, b'C', &command);
+    send_ready(stream, status);
+}
+
+fn expect_simple(stream: &mut StdStream) -> String {
+    let (tag, body) = read_frontend(stream);
+    assert_eq!(tag, b'Q');
+    let mut reader = BodyReader::new(&body);
+    reader.cstr()
+}
+
+fn server_error(code: &str, message: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(b'S');
+    put_cstr(&mut body, "ERROR");
+    body.push(b'C');
+    put_cstr(&mut body, code);
+    body.push(b'M');
+    put_cstr(&mut body, message);
+    body.push(0);
+    body
+}
+
+fn notice_response(message: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(b'S');
+    put_cstr(&mut body, "NOTICE");
+    body.push(b'C');
+    put_cstr(&mut body, "00000");
+    body.push(b'M');
+    put_cstr(&mut body, message);
+    body.push(0);
+    body
+}
+
+fn notification_body(process_id: i32, channel: &str, payload: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_i32(&mut body, process_id);
+    put_cstr(&mut body, channel);
+    put_cstr(&mut body, payload);
+    body
+}
+
+fn row_description_format(columns: &[(&str, i32)], format: i16) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_i16(&mut body, columns.len() as i16);
+    for (name, oid) in columns {
+        put_cstr(&mut body, name);
+        put_i32(&mut body, 0);
+        put_i16(&mut body, 0);
+        put_i32(&mut body, *oid);
+        put_i16(&mut body, -1);
+        put_i32(&mut body, -1);
+        put_i16(&mut body, format);
+    }
+    body
+}
+
+fn data_row_binary(values: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_i16(&mut body, values.len() as i16);
+    for value in values {
+        match value {
+            Some(value) => {
+                put_i32(&mut body, value.len() as i32);
+                body.extend_from_slice(value);
+            }
+            None => put_i32(&mut body, -1),
+        }
+    }
+    body
+}
+
+fn read_extended_params(stream: &mut StdStream) -> (String, Vec<Option<Vec<u8>>>) {
+    let (tag, body) = read_frontend(stream);
+    assert_eq!(tag, b'P');
+    let mut reader = BodyReader::new(&body);
+    let _name = reader.cstr();
+    let sql = reader.cstr();
+    let mut params = Vec::new();
+    loop {
+        let (tag, body) = read_frontend(stream);
+        if tag == b'S' {
+            break;
+        }
+        if tag == b'B' {
+            let mut reader = BodyReader::new(&body);
+            let _portal = reader.cstr();
+            let _statement = reader.cstr();
+            let format_count = reader.i16();
+            for _ in 0..format_count {
+                let _ = reader.i16();
+            }
+            let count = reader.i16();
+            for _ in 0..count {
+                let length = reader.i32();
+                if length < 0 {
+                    params.push(None);
+                } else {
+                    params.push(Some(reader.take(length as usize).to_vec()));
+                }
+            }
+        }
+    }
+    (sql, params)
+}
+
+fn read_extended_binary(stream: &mut StdStream) -> (String, Vec<i16>) {
+    let (tag, body) = read_frontend(stream);
+    assert_eq!(tag, b'P');
+    let mut reader = BodyReader::new(&body);
+    let _name = reader.cstr();
+    let sql = reader.cstr();
+    let mut formats = Vec::new();
+    loop {
+        let (tag, body) = read_frontend(stream);
+        if tag == b'S' {
+            break;
+        }
+        if tag == b'B' {
+            let mut reader = BodyReader::new(&body);
+            let _portal = reader.cstr();
+            let _statement = reader.cstr();
+            let parameter_format_count = reader.i16();
+            for _ in 0..parameter_format_count {
+                let _ = reader.i16();
+            }
+            let count = reader.i16();
+            for _ in 0..count {
+                let length = reader.i32();
+                if length >= 0 {
+                    let _ = reader.take(length as usize);
+                }
+            }
+            let result_format_count = reader.i16();
+            for _ in 0..result_format_count {
+                formats.push(reader.i16());
+            }
+        }
+    }
+    (sql, formats)
+}
+
+#[test]
+fn copy_in_streams_rows_and_reports_affected() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users FROM STDIN");
+        send_copy(stream, b'G', 0, 2);
+
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        assert_eq!(body, b"1\talice\n");
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        assert_eq!(body, b"2\tbob\n");
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'c');
+        assert!(body.is_empty());
+
+        send_command(stream, "COPY 2", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client.copy_in("COPY users FROM STDIN").await?;
+            copy.write(b"1\talice\n").await?;
+            copy.write(b"2\tbob\n").await?;
+            assert_eq!(copy.finish().await?, 2);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_reports_server_error_and_keeps_connection_usable() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users FROM STDIN");
+        send_copy(stream, b'G', 0, 2);
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'c');
+        send(stream, b'E', &server_error("22P02", "invalid input syntax"));
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client.copy_in("COPY users FROM STDIN").await?;
+            copy.write(b"bad\n").await?;
+            match copy.finish().await {
+                Err(PgError::Server(error)) => {
+                    assert_eq!(error.code, SqlState::parse(b"22P02").unwrap_or_default());
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            let result = client.simple_query("SELECT 1").await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(1));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_abort_sends_copy_fail() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users FROM STDIN");
+        send_copy(stream, b'G', 0, 1);
+
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'f');
+        let mut reader = BodyReader::new(&body);
+        assert!(!reader.cstr().is_empty());
+
+        send(
+            stream,
+            b'E',
+            &server_error("57014", "COPY from stdin failed"),
+        );
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client.copy_in("COPY users FROM STDIN").await?;
+            copy.write(b"1\talice\n").await?;
+            copy.abort().await?;
+            assert_eq!(client.transaction_status(), Default::default());
+            let result = client.simple_query("SELECT 1").await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(1));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_rejects_binary_format() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users FROM STDIN");
+        send_copy(stream, b'G', 1, 1);
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'f');
+        send(
+            stream,
+            b'E',
+            &server_error("57014", "COPY from stdin failed"),
+        );
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client.copy_in("COPY users FROM STDIN").await;
+            assert!(matches!(error, Err(PgError::Unsupported(_))));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn unfinished_copy_blocks_queries_until_recovery() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users FROM STDIN");
+        send_copy(stream, b'G', 0, 1);
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'f');
+        send(
+            stream,
+            b'E',
+            &server_error("57014", "COPY from stdin failed"),
+        );
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            {
+                let _copy = client.copy_in("COPY users FROM STDIN").await?;
+            }
+            assert!(matches!(
+                client.simple_query("SELECT 1").await,
+                Err(PgError::Protocol(_))
+            ));
+            client.recover_copy().await?;
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_reads_chunks_until_done() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users TO STDOUT");
+        send_copy(stream, b'H', 0, 1);
+        send(stream, b'd', b"1\talice\n");
+        send(stream, b'd', b"2\tbob\n");
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 2", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client.copy_out("COPY users TO STDOUT").await?;
+            let mut output = Vec::new();
+            while let Some(chunk) = copy.read_chunk().await? {
+                output.extend_from_slice(chunk);
+            }
+            assert_eq!(output, b"1\talice\n2\tbob\n");
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_reports_server_error() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users TO STDOUT");
+        send_copy(stream, b'H', 0, 1);
+        send(stream, b'E', &server_error("42501", "permission denied"));
+        send_ready(stream, b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client.copy_out("COPY users TO STDOUT").await?;
+            match copy.read_chunk().await {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::parse(b"42501").unwrap_or_default());
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_rejects_binary_format() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "COPY users TO STDOUT");
+        send_copy(stream, b'H', 1, 1);
+        send(stream, b'd', &[0x00, 0x01]);
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 1", b'I');
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client.copy_out("COPY users TO STDOUT").await;
+            assert!(matches!(error, Err(PgError::Unsupported(_))));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn listen_receives_notification() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "LISTEN \"events\"");
+        send_command(stream, "LISTEN", b'I');
+        send(stream, b'A', &notification_body(42, "events", "hello"));
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            client.listen("events").await?;
+            let notification = client
+                .next_notification(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("уведомление не получено"))?;
+            assert_eq!(notification.process_id, 42);
+            assert_eq!(notification.channel, "events");
+            assert_eq!(notification.payload, "hello");
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn next_notification_times_out_without_data() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .next_notification(Some(Duration::from_millis(50)))
+                .await?;
+            assert!(result.is_none());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn notification_arriving_during_query_is_buffered() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "LISTEN \"events\"");
+        let mut status = Vec::new();
+        put_cstr(&mut status, "application_name");
+        put_cstr(&mut status, "silent");
+        send(stream, b'S', &status);
+        send(stream, b'N', &notice_response("notice"));
+        send(stream, b'A', &notification_body(7, "events", "during"));
+        send_command(stream, "LISTEN", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            client.listen("events").await?;
+            assert_eq!(client.parameter("application_name"), Some("silent"));
+            let notification = client
+                .next_notification(Some(Duration::from_secs(1)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("уведомление потеряно"))?;
+            assert_eq!(notification.payload, "during");
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn repeated_listen_receives_multiple_notifications() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "LISTEN \"one\"");
+        send_command(stream, "LISTEN", b'I');
+        assert_eq!(expect_simple(stream), "LISTEN \"two\"");
+        send_command(stream, "LISTEN", b'I');
+        send(stream, b'A', &notification_body(1, "one", "first"));
+        send(stream, b'A', &notification_body(2, "two", "second"));
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            client.listen("one").await?;
+            client.listen("two").await?;
+            let first = client
+                .next_notification(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первого уведомления"))?;
+            let second = client
+                .next_notification(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет второго уведомления"))?;
+            assert_eq!(
+                (first.channel.as_str(), first.payload.as_str()),
+                ("one", "first")
+            );
+            assert_eq!(
+                (second.channel.as_str(), second.payload.as_str()),
+                ("two", "second")
+            );
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn notify_and_listen_validate_arguments() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            assert!(matches!(
+                client.listen("bad-name").await,
+                Err(PgError::Config(_))
+            ));
+            assert!(matches!(client.listen("").await, Err(PgError::Config(_))));
+            assert!(matches!(
+                client.notify("events", "x\0y").await,
+                Err(PgError::Config(_))
+            ));
+            let payload = "x".repeat(MAX_NOTIFICATION_PAYLOAD + 1);
+            assert!(matches!(
+                client.notify("events", &payload).await,
+                Err(PgError::Config(_))
+            ));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn notify_uses_parameterized_pg_notify() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let (sql, params) = read_extended_params(stream);
+        assert_eq!(sql, "SELECT pg_notify($1, $2)");
+        assert_eq!(
+            params,
+            vec![Some(b"events".to_vec()), Some(b"hello".to_vec())]
+        );
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'n', &[]);
+        send_command(stream, "SELECT 1", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            client.notify("events", "hello").await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_results_decode_known_types() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let (sql, formats) = read_extended_binary(stream);
+        assert_eq!(sql, "SELECT id, name FROM users");
+        assert_eq!(formats, vec![1]);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(
+            stream,
+            b'T',
+            &row_description_format(&[("id", 23), ("name", 25)], 1),
+        );
+        send(
+            stream,
+            b'D',
+            &data_row_binary(&[Some(&7i32.to_be_bytes()), Some(b"alice")]),
+        );
+        send_command(stream, "SELECT 1", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .query_binary("SELECT id, name FROM users", &[])
+                .await?;
+            let row = result
+                .first()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(row.get_binary_i32(0)?, Some(7));
+            assert_eq!(row.get_binary_text(1)?, Some("alice"));
+            assert_eq!(row.get_binary(0, PgType::Int4)?, Some(PgValue::Int(7)));
+            assert_eq!(
+                row.get_binary(1, PgType::Text)?,
+                Some(PgValue::Text("alice".to_owned()))
+            );
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn query_with_result_formats_rejects_unknown_code() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client
+                .query_with_result_formats("SELECT 1", &[], &[2])
+                .await;
+            assert!(matches!(error, Err(PgError::Config(_))));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn expected_migration_select() -> &'static str {
+    "SELECT version, name FROM \"_silent_migrations\" ORDER BY version"
+}
+
+fn migration_insert_sql() -> &'static str {
+    "INSERT INTO \"_silent_migrations\" (version, name) VALUES ($1, $2)"
+}
+
+#[test]
+fn migrations_apply_in_version_order() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert!(
+            expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
+        );
+        send_command(stream, "CREATE TABLE", b'I');
+
+        let (sql, params) = read_extended_params(stream);
+        assert_eq!(sql, expected_migration_select());
+        assert!(params.is_empty());
+        send_rows(stream, &[("version", 20), ("name", 25)], &[], "SELECT 0");
+
+        for (version, sql_text) in [
+            (1, "CREATE TABLE one (id int)"),
+            (2, "CREATE TABLE two (id int)"),
+        ] {
+            assert_eq!(expect_simple(stream), "BEGIN");
+            send_command(stream, "BEGIN", b'T');
+            assert_eq!(expect_simple(stream), sql_text);
+            send_command(stream, "CREATE TABLE", b'T');
+            let (sql, params) = read_extended_params(stream);
+            assert_eq!(sql, migration_insert_sql());
+            let version_text = version.to_string();
+            assert_eq!(params[0].as_deref(), Some(version_text.as_bytes()));
+            send(stream, b'1', &[]);
+            send(stream, b'2', &[]);
+            send(stream, b'n', &[]);
+            send_command(stream, "INSERT 0 1", b'T');
+            assert_eq!(expect_simple(stream), "COMMIT");
+            send_command(stream, "COMMIT", b'I');
+        }
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let migrations = vec![
+                Migration::new(2, "two", "CREATE TABLE two (id int)"),
+                Migration::new(1, "one", "CREATE TABLE one (id int)"),
+            ];
+            let mut runner = MigrationRunner::new(&mut client);
+            let report = runner.apply(&migrations).await?;
+            assert_eq!(report.applied, vec![1, 2]);
+            assert!(report.skipped.is_empty());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn migrations_second_run_is_idempotent() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert!(
+            expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
+        );
+        send_command(stream, "CREATE TABLE", b'I');
+        let (sql, _) = read_extended_params(stream);
+        assert_eq!(sql, expected_migration_select());
+        send_rows(
+            stream,
+            &[("version", 20), ("name", 25)],
+            &[vec![Some("1"), Some("one")], vec![Some("2"), Some("two")]],
+            "SELECT 2",
+        );
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let migrations = vec![
+                Migration::new(1, "one", "SELECT 1"),
+                Migration::new(2, "two", "SELECT 2"),
+            ];
+            let mut runner = MigrationRunner::new(&mut client);
+            let report = runner.apply(&migrations).await?;
+            assert!(report.applied.is_empty());
+            assert_eq!(report.skipped, vec![1, 2]);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn migrations_roll_back_on_sql_error() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert!(
+            expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
+        );
+        send_command(stream, "CREATE TABLE", b'I');
+        let (_, _) = read_extended_params(stream);
+        send_rows(stream, &[("version", 20), ("name", 25)], &[], "SELECT 0");
+
+        assert_eq!(expect_simple(stream), "BEGIN");
+        send_command(stream, "BEGIN", b'T');
+        assert_eq!(expect_simple(stream), "SELECT * FROM missing");
+        send(
+            stream,
+            b'E',
+            &server_error("42P01", "relation does not exist"),
+        );
+        send_ready(stream, b'E');
+        assert_eq!(expect_simple(stream), "ROLLBACK");
+        send_command(stream, "ROLLBACK", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let migrations = vec![Migration::new(1, "broken", "SELECT * FROM missing")];
+            let mut runner = MigrationRunner::new(&mut client);
+            let error = runner.apply(&migrations).await;
+            match error {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::UNDEFINED_TABLE);
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn migration_status_lists_applied_and_pending() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert!(
+            expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
+        );
+        send_command(stream, "CREATE TABLE", b'I');
+        let (_, _) = read_extended_params(stream);
+        send_rows(
+            stream,
+            &[("version", 20), ("name", 25)],
+            &[vec![Some("1"), Some("one")]],
+            "SELECT 1",
+        );
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let migrations = vec![
+                Migration::new(1, "one", "SELECT 1"),
+                Migration::new(2, "two", "SELECT 2"),
+            ];
+            let mut runner = MigrationRunner::new(&mut client);
+            let status = runner.status(&migrations).await?;
+            assert_eq!(status.applied.len(), 1);
+            assert_eq!(status.applied[0].version, 1);
+            assert_eq!(status.pending.len(), 1);
+            assert_eq!(status.pending[0].version, 2);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_copy_notify_migrations() {
+    let host = std::env::var("SILENT_PG_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let port = std::env::var("SILENT_PG_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(5432);
+    let user = std::env::var("SILENT_PG_USER").unwrap_or_else(|_| "postgres".to_owned());
+    let password = std::env::var("SILENT_PG_PASSWORD").unwrap_or_default();
+    let database = std::env::var("SILENT_PG_DATABASE").unwrap_or_else(|_| "postgres".to_owned());
+    let config = PgConfig::new(user, database)
+        .host(host)
+        .port(port)
+        .password(password);
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config).await?;
+
+            client
+                .simple_query("DROP TABLE IF EXISTS silent_copy_demo")
+                .await?;
+            client
+                .simple_query("CREATE TABLE silent_copy_demo (id int, name text)")
+                .await?;
+            let mut copy = client.copy_in("COPY silent_copy_demo FROM STDIN").await?;
+            copy.write(b"1\tone\n2\ttwo\n").await?;
+            assert_eq!(copy.finish().await?, 2);
+
+            let mut output = Vec::new();
+            {
+                let mut copy = client.copy_out("COPY silent_copy_demo TO STDOUT").await?;
+                while let Some(chunk) = copy.read_chunk().await? {
+                    output.extend_from_slice(chunk);
+                }
+            }
+            assert_eq!(output, b"1\tone\n2\ttwo\n");
+
+            client.listen("silent_events").await?;
+            client.notify("silent_events", "hello").await?;
+            let notification = client
+                .next_notification(Some(Duration::from_secs(5)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("уведомление не получено"))?;
+            assert_eq!(notification.channel, "silent_events");
+            assert_eq!(notification.payload, "hello");
+            client.unlisten("silent_events").await?;
+
+            let version = 9_000_000_001i64;
+            let migrations = vec![Migration::new(
+                version,
+                "silent_copy_demo",
+                "CREATE TABLE IF NOT EXISTS silent_copy_demo (id int, name text)",
+            )];
+            {
+                let mut runner = MigrationRunner::new(&mut client);
+                runner.ensure_table().await?;
+                let report = runner.apply(&migrations).await?;
+                assert_eq!(report.applied, vec![version]);
+                let status = runner.status(&migrations).await?;
+                assert!(status.pending.is_empty());
+            }
+            client
+                .simple_query(&format!(
+                    "DELETE FROM \"_silent_migrations\" WHERE version = {version}"
+                ))
+                .await?;
+            client
+                .simple_query("DROP TABLE IF EXISTS silent_copy_demo")
+                .await?;
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn unlisten_and_unlisten_all_build_expected_sql() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "UNLISTEN \"events\"");
+        send_command(stream, "UNLISTEN", b'I');
+        assert_eq!(expect_simple(stream), "UNLISTEN *");
+        send_command(stream, "UNLISTEN", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            client.unlisten("events").await?;
+            client.unlisten_all().await?;
             Ok::<_, PgError>(())
         })
         .unwrap();
