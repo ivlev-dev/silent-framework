@@ -110,7 +110,6 @@ export function UserView(
   this: { vm: UserVM },
   props: RouteViewProps<"/users/{id}", { tab?: UserTab }>,
 ) {
-  const tab = (): UserTab => props.query.tab ?? "info";
   return (
     <section class="card user">
       <h2>Пользователь {props.params.id}</h2>
@@ -138,7 +137,7 @@ export function UserView(
           Посты
         </Link>
       </nav>
-      <p class="badge">Вкладка: {tab()}</p>
+      <p class="badge">Вкладка: {props.query.tab ?? "info"}</p>
       <div class="demo-form">
         <input placeholder="Введите заметку — она переживёт смену пользователя" />
         <button onClick={() => this.vm.next()}>Следующий: {this.vm.nextId}</button>

@@ -1,22 +1,6 @@
 import { Show } from "@ivlev-dev/silent-core";
 import type { AppVM } from "./app.vm";
 
-/** Список id подсказки и ошибки для `aria-describedby`. */
-function describedBy(
-  id: string,
-  hint: string | undefined,
-  error: string | undefined,
-): string | undefined {
-  const ids: string[] = [];
-  if (hint !== undefined) {
-    ids.push(`${id}-hint`);
-  }
-  if (error !== undefined) {
-    ids.push(`${id}-error`);
-  }
-  return ids.length === 0 ? undefined : ids.join(" ");
-}
-
 export function App(this: { vm: AppVM }) {
   const form = this.vm.form;
   const name = form.getFieldProps("name");
@@ -56,7 +40,7 @@ export function App(this: { vm: AppVM }) {
             onInput={(event: InputEvent) => name.onInput(event)}
             onBlur={(event: FocusEvent) => name.onBlur(event)}
             aria-invalid={!name.isValid}
-            aria-describedby={describedBy(name.id, name.hint, name.error)}
+            aria-describedby={this.vm.describedBy(name.id, name.hint, name.error)}
             disabled={name.isValidating}
           />
           <Show when={name.hint !== undefined}>
@@ -90,7 +74,7 @@ export function App(this: { vm: AppVM }) {
             onInput={(event: InputEvent) => email.onInput(event)}
             onBlur={(event: FocusEvent) => email.onBlur(event)}
             aria-invalid={!email.isValid}
-            aria-describedby={describedBy(email.id, email.hint, email.error)}
+            aria-describedby={this.vm.describedBy(email.id, email.hint, email.error)}
             disabled={email.isValidating}
           />
           <Show when={email.hint !== undefined}>
@@ -117,7 +101,7 @@ export function App(this: { vm: AppVM }) {
             onInput={(event: InputEvent) => age.onInput(event)}
             onBlur={(event: FocusEvent) => age.onBlur(event)}
             aria-invalid={!age.isValid}
-            aria-describedby={describedBy(age.id, age.hint, age.error)}
+            aria-describedby={this.vm.describedBy(age.id, age.hint, age.error)}
             disabled={age.isValidating}
           />
           <Show when={age.error !== undefined}>
@@ -134,17 +118,8 @@ export function App(this: { vm: AppVM }) {
             name={avatar.name}
             type="file"
             accept="image/*"
-            onChange={(event: Event) => {
-              const input = event.currentTarget;
-              if (!(input instanceof HTMLInputElement)) {
-                return;
-              }
-              const file = input.files?.[0];
-              if (file !== undefined) {
-                form.upload(file);
-              }
-            }}
-            aria-describedby={describedBy(avatar.id, avatar.hint, avatar.error)}
+            onChange={(event: Event) => this.vm.upload(event)}
+            aria-describedby={this.vm.describedBy(avatar.id, avatar.hint, avatar.error)}
             disabled={avatar.isValidating}
           />
           <Show when={avatar.hint !== undefined}>
@@ -188,7 +163,7 @@ export function App(this: { vm: AppVM }) {
               onInput={(event: InputEvent) => city.onInput(event)}
               onBlur={(event: FocusEvent) => city.onBlur(event)}
               aria-invalid={!city.isValid}
-              aria-describedby={describedBy(city.id, city.hint, city.error)}
+              aria-describedby={this.vm.describedBy(city.id, city.hint, city.error)}
               disabled={city.isValidating}
             />
             <Show when={city.hint !== undefined}>
@@ -220,7 +195,7 @@ export function App(this: { vm: AppVM }) {
               onChange={(event: Event) => state.onChange(event)}
               onBlur={(event: FocusEvent) => state.onBlur(event)}
               aria-invalid={!state.isValid}
-              aria-describedby={describedBy(state.id, state.hint, state.error)}
+              aria-describedby={this.vm.describedBy(state.id, state.hint, state.error)}
               disabled={state.isValidating}
             >
               <option value="">{state.placeholder ?? "Выберите регион"}</option>
@@ -252,7 +227,7 @@ export function App(this: { vm: AppVM }) {
             onInput={(event: InputEvent) => interests.onInput(event)}
             onBlur={(event: FocusEvent) => interests.onBlur(event)}
             aria-invalid={!interests.isValid}
-            aria-describedby={describedBy(
+            aria-describedby={this.vm.describedBy(
               interests.id,
               interests.hint,
               interests.error,

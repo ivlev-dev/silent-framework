@@ -2,7 +2,13 @@ use silent_transform::{transform, Index};
 
 fn run(source: &str) -> String {
     let index_json = serde_json::to_string(&Index::default()).unwrap();
-    let result = transform(source, "/proj/src/view.tsx", "{}", &index_json).unwrap();
+    let result = transform(
+        source,
+        "/proj/src/view.tsx",
+        r#"{"mvvm":"allow"}"#,
+        &index_json,
+    )
+    .unwrap();
     let value: serde_json::Value = serde_json::from_str(&result).unwrap();
     value["code"].as_str().unwrap().to_string()
 }

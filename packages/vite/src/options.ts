@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { TRANSFORM_CACHE_LIMIT } from "./cache.js";
 
 export type DiMode = "allow" | "warn" | "error";
+export type MvvmMode = "allow" | "warn" | "error";
 export type ScanMode = "incremental" | "full";
 
 export interface SilentOptions {
@@ -17,6 +18,7 @@ export interface SilentOptions {
   view?: boolean;
   hydrate?: boolean;
   di?: DiMode;
+  mvvm?: MvvmMode;
   cacheLimit?: number;
 }
 
@@ -33,6 +35,7 @@ export interface ResolvedOptions {
   view: boolean;
   hydrate: boolean;
   di: DiMode;
+  mvvm: MvvmMode;
   cacheLimit: number;
 }
 
@@ -51,6 +54,7 @@ export const DEFAULT_INCLUDE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 export const DEFAULT_EXCLUDE = /node_modules/;
 export const DEFAULT_RUNTIME = "@ivlev-dev/silent-core";
 export const DEFAULT_DI: DiMode = "warn";
+export const DEFAULT_MVVM: MvvmMode = "error";
 export const DEFAULT_SCAN: ScanMode = "incremental";
 
 function normalizeCacheLimit(value: number | undefined): number {
@@ -93,6 +97,7 @@ export function resolveOptions(options: SilentOptions = {}): ResolvedOptions {
     view: options.view ?? true,
     hydrate: options.hydrate ?? true,
     di: options.di ?? DEFAULT_DI,
+    mvvm: options.mvvm ?? DEFAULT_MVVM,
     cacheLimit: normalizeCacheLimit(options.cacheLimit),
   };
 }

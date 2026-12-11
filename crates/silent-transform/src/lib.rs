@@ -11,7 +11,7 @@ pub mod transform;
 
 pub use index::Index;
 pub use scan::{scan, scan_paths, scan_with_aliases};
-pub use transform::{transform, SilentOptions};
+pub use transform::{transform, MvvmMode, SilentOptions};
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

@@ -5,7 +5,7 @@ use swc_core::ecma::parser::{lexer::Lexer, EsSyntax, Parser, StringInput, Syntax
 
 fn compile(source: &str, filename: &str) -> Result<String, String> {
     let index_json = serde_json::to_string(&Index::default()).unwrap();
-    let result = transform(source, filename, "{}", &index_json)?;
+    let result = transform(source, filename, r#"{"mvvm":"allow"}"#, &index_json)?;
     let value: serde_json::Value = serde_json::from_str(&result).unwrap();
     Ok(value["code"].as_str().unwrap().to_string())
 }

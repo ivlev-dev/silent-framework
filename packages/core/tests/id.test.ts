@@ -6,7 +6,6 @@ import {
   createIdGenerator,
   currentIdCount,
   resetIds,
-  useId,
   withIdScope,
 } from "../src/id.js";
 
@@ -19,7 +18,7 @@ describe("createId", () => {
     resetIds();
     const first = createId("field");
     const second = createId("field");
-    const other = useId("aria");
+    const other = createId("aria");
 
     expect(first).toBe("field-1");
     expect(second).toBe("field-2");

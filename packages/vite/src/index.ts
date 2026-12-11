@@ -26,7 +26,7 @@ import {
   resolveOptions,
   SOURCE_EXTENSIONS,
 } from "./options.js";
-import type { DiMode, SilentOptions } from "./options.js";
+import type { DiMode, MvvmMode, SilentOptions } from "./options.js";
 import {
   filterIndexModules,
   mergeIndexDelta,
@@ -48,6 +48,8 @@ import { collectTypeOnlyImportSources, isBareSpecifier } from "./type-imports.js
 
 const EMPTY_INDEX_JSON = JSON.stringify({ interfaces: {}, values: {} });
 const DI_MESSAGE_PREFIX = "[silent-vite] DI: ";
+const WARNING_PREFIX = "[silent-vite] ";
+const MVVM_DIAGNOSTIC_PREFIX = "MVVM:";
 const SOURCE_MAP_WARNING =
   "[silent-vite] silent должен быть единственным pre-плагином: " +
   "входящая sourcemap (inMap) не учитывается, карта остаётся относительной входного файла.";
@@ -56,22 +58,38 @@ interface DiagnosticContext {
   warn: (message: string) => void;
 }
 
-export { type DiMode, type SilentOptions };
+export { type DiMode, type MvvmMode, type SilentOptions };
 
 export default silent;
 
+function isMvvmDiagnostic(diagnostic: string): boolean {
+  return diagnostic.startsWith(MVVM_DIAGNOSTIC_PREFIX);
+}
+
 function reportDiagnostics(
-  mode: DiMode,
+  diMode: DiMode,
+  mvvmMode: MvvmMode,
   diagnostics: readonly string[],
   context: DiagnosticContext | undefined,
 ): void {
-  if (diagnostics.length === 0 || mode === "allow") return;
-  const messages = diagnostics.map((diagnostic) => `${DI_MESSAGE_PREFIX}${diagnostic}`);
-  if (mode === "error") {
-    throw new Error(messages.join("\n"));
+  if (diagnostics.length === 0) return;
+  const errors: string[] = [];
+  for (const diagnostic of diagnostics) {
+    if (isMvvmDiagnostic(diagnostic)) {
+      if (mvvmMode !== "allow") {
+        context?.warn(`${WARNING_PREFIX}${diagnostic}`);
+      }
+      continue;
+    }
+    if (diMode === "allow") continue;
+    if (diMode === "error") {
+      errors.push(`${DI_MESSAGE_PREFIX}${diagnostic}`);
+      continue;
+    }
+    context?.warn(`${DI_MESSAGE_PREFIX}${diagnostic}`);
   }
-  for (const message of messages) {
-    context?.warn(message);
+  if (errors.length > 0) {
+    throw new Error(errors.join("\n"));
   }
 }
 
@@ -131,6 +149,7 @@ export function silent(options: SilentOptions = {}): Plugin {
         ? aliasRules
         : [...aliasRules, ...extraAliases],
       di: opts.di,
+      mvvm: opts.mvvm,
     });
   };
 
@@ -491,7 +510,7 @@ export function silent(options: SilentOptions = {}): Plugin {
         map: string | null;
         warnings: string[];
       } => {
-        reportDiagnostics(opts.di, result.diagnostics, pluginContext);
+        reportDiagnostics(opts.di, opts.mvvm, result.diagnostics, pluginContext);
         return { code: result.code, map: result.map, warnings: [] };
       };
 

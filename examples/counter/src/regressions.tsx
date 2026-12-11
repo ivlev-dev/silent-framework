@@ -1,24 +1,12 @@
-import { For, Show, createSignal, mount } from "@ivlev-dev/silent-core";
+import { For, Show } from "@ivlev-dev/silent-core";
+import type { RegressionsVM } from "./regressions.vm";
 
 function Greeting(props: { name: string }) {
   const { name } = props;
   return <span class="greeting">{name}</span>;
 }
 
-function Regressions() {
-  const [open] = createSignal(true);
-  const [text, setText] = createSignal("hello");
-  const [other, setOther] = createSignal(0);
-  const [selected, setSelected] = createSignal("b");
-  const [name, setName] = createSignal("Ann");
-
-  const tick = (): void => {
-    setOther(other() + 1);
-  };
-
-  const state = globalThis as typeof globalThis & { __silentTick?: () => void };
-  state.__silentTick = tick;
-
+export function Regressions(this: { vm: RegressionsVM }) {
   return (
     <main class="regressions">
       <svg class="dynamic-svg">
@@ -36,24 +24,26 @@ function Regressions() {
       <style>{`.probe-style { color: rgb(1, 2, 3); }`}</style>
       <p class="probe-style">style</p>
 
-      <Show when={open}>
+      <Show when={this.vm.open}>
         <input
           class="show-input"
-          value={text()}
-          onInput={(event) => setText((event.currentTarget as HTMLInputElement).value)}
+          value={this.vm.text}
+          onInput={(event) =>
+            this.vm.setText((event.currentTarget as HTMLInputElement).value)
+          }
         />
       </Show>
 
-      <button class="tick" onClick={tick}>
+      <button class="tick" onClick={() => this.vm.tick()}>
         tick
       </button>
-      <span class="other">{other()}</span>
+      <span class="other">{this.vm.other}</span>
 
       <select
         class="native-select"
-        value={selected()}
+        value={this.vm.selected}
         onChange={(event) =>
-          setSelected((event.currentTarget as HTMLSelectElement).value)
+          this.vm.setSelected((event.currentTarget as HTMLSelectElement).value)
         }
       >
         <option value="a">A</option>
@@ -61,12 +51,10 @@ function Regressions() {
         <option value="c">C</option>
       </select>
 
-      <Greeting name={name()} />
-      <button class="rename" onClick={() => setName("Bob")}>
+      <Greeting name={this.vm.name} />
+      <button class="rename" onClick={() => this.vm.setName("Bob")}>
         rename
       </button>
     </main>
   );
 }
-
-void mount("#app", Regressions);

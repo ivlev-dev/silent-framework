@@ -1,7 +1,7 @@
-import { Head, lazy, Suspense } from "@ivlev-dev/silent-core";
+import { Head, Suspense } from "@ivlev-dev/silent-core";
 import type { AppVM, RenderArgs } from "./app.vm";
 import { Counter } from "./counter";
-import { PanelFallback, SlowPanel } from "./slow-panel";
+import { PanelFallback } from "./slow-panel";
 
 /**
  * Синхронная оболочка: Head срабатывает до асинхронного резолва AppVM,
@@ -21,38 +21,13 @@ export function Page(props: RenderArgs) {
 }
 
 export function App(this: { vm: AppVM }, props: RenderArgs) {
-  const title = props.title;
-  const req = props.req ?? "main";
-  const delayMs = Math.max(0, props.delayMs ?? 0);
-  const late = props.late === true;
-  const fail = props.fail === true;
-
-  // Head вызывается напрямую: shell-head сериализуется до того, как
-  // insert-холы успевают выполнить JSX-регистрацию метаданных.
-  Head({ title });
-
-  // lazy создаётся на рендер: задержка и ошибка приходят из аргументов
-  // запроса, поэтому общий модульный loader здесь не подходит.
-  const Panel = lazy<{ req: string; title: string; late: boolean }>(
-    async () => {
-      if (delayMs > 0) {
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, delayMs);
-        });
-      }
-      if (fail) {
-        throw new Error(`ssr-pool: панель упала (req=${req})`);
-      }
-      return { default: SlowPanel };
-    },
-  );
-
+  const Panel = this.vm.Panel;
   return (
     <main class="app">
       <header class="topbar">
-        <h1>{title}</h1>
-        <p class="shell-req" data-req={req}>
-          req="{req}"
+        <h1>{this.vm.title}</h1>
+        <p class="shell-req" data-req={this.vm.req}>
+          req="{this.vm.req}"
         </p>
       </header>
       <p class="caption">
@@ -62,8 +37,8 @@ export function App(this: { vm: AppVM }, props: RenderArgs) {
       <button type="button" class="clicks" onClick={() => this.vm.increment()}>
         Клики: {this.vm.clicks}
       </button>
-      <Suspense fallback={<PanelFallback req={req} />}>
-        <Panel req={req} title={title} late={late} />
+      <Suspense fallback={<PanelFallback req={this.vm.req} />}>
+        <Panel req={this.vm.req} title={this.vm.title} late={this.vm.late} />
       </Suspense>
     </main>
   );

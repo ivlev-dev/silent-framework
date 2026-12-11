@@ -12,11 +12,12 @@ use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::errors::Handler;
 use swc_core::common::{FileName, SourceMap, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::{
-    AssignExpr, AssignOp, AssignTarget, BindingIdent, CallExpr, Callee, ClassDecl, ClassExpr,
-    ClassMember, ClassMethod, Constructor, Decl, EsVersion, Expr, ExprOrSpread, Function, Ident,
-    ImportDecl, ImportNamedSpecifier, ImportSpecifier, KeyValueProp, Lit, MemberExpr, MemberProp,
-    MethodKind, Module, ModuleDecl, ModuleExportName, ModuleItem, NewExpr, ObjectLit, Param,
-    ParamOrTsParamProp, Pass, Pat, Program, Prop, PropName, PropOrSpread, ReturnStmt,
+    ArrowExpr, ArrowFunctionBody, AssignExpr, AssignOp, AssignTarget, BindingIdent, BlockStmt,
+    CallExpr, Callee, ClassDecl, ClassExpr, ClassMember, ClassMethod, Constructor, Decl, EsVersion,
+    Expr, ExprOrSpread, Function, Ident, ImportDecl, ImportNamedSpecifier, ImportSpecifier,
+    JSXElement, JSXFragment, KeyValueProp, Lit, MemberExpr, MemberProp, MethodKind, Module,
+    ModuleDecl, ModuleExportName, ModuleItem, NewExpr, ObjectLit, OptChainBase, OptChainExpr,
+    Param, ParamOrTsParamProp, Pass, Pat, Program, Prop, PropName, PropOrSpread, ReturnStmt,
     SimpleAssignTarget, StaticBlock, Stmt, Str, TsEntityName, TsImportType, TsParamPropParam,
     TsPropertySignature, TsType, TsTypeElement, TsTypeParamInstantiation, TsTypeQueryExpr,
     TsUnionOrIntersectionType, VarDecl, VarDeclKind, VarDeclarator,
@@ -40,6 +41,15 @@ pub enum DiMode {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MvvmMode {
+    Allow,
+    Warn,
+    #[default]
+    Error,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SilentOptions {
@@ -59,6 +69,8 @@ pub struct SilentOptions {
     pub aliases: Vec<crate::alias::AliasRule>,
     #[serde(default)]
     pub di: DiMode,
+    #[serde(default)]
+    pub mvvm: MvvmMode,
 }
 
 impl Default for SilentOptions {
@@ -72,6 +84,7 @@ impl Default for SilentOptions {
             hydrate: true,
             aliases: Vec::new(),
             di: DiMode::Error,
+            mvvm: MvvmMode::Error,
         }
     }
 }
@@ -121,6 +134,7 @@ pub(crate) struct SilentPass {
     pub(crate) template_counter: usize,
     pub(crate) svg_context: bool,
     pub(crate) di: DiMode,
+    pub(crate) mvvm: MvvmMode,
     pub(crate) used_names: HashSet<String>,
 }
 
@@ -162,6 +176,7 @@ impl SilentPass {
             template_counter: 0,
             svg_context: false,
             di: options.di,
+            mvvm: options.mvvm,
             used_names: HashSet::new(),
         }
     }
@@ -191,6 +206,34 @@ impl SilentPass {
             self.filename.to_string_lossy(),
             message.into()
         ));
+    }
+
+    /// MVVM-диагностика подчиняется политике `mvvm`: `allow` её подавляет,
+    /// `warn` отдаёт в diagnostics, `error` делает ошибкой компиляции.
+    pub(crate) fn mvvm_error(&mut self, message: impl Into<String>) {
+        let message = format!(
+            "MVVM: {}: {}",
+            self.filename.to_string_lossy(),
+            message.into()
+        );
+        match self.mvvm {
+            MvvmMode::Allow => {}
+            MvvmMode::Warn => self.warnings.push(message),
+            MvvmMode::Error => self.errors.borrow_mut().push(message),
+        }
+    }
+
+    pub(crate) fn is_reactivity_primitive(&self, name: &str) -> bool {
+        if self.locals.contains_key(name) {
+            return false;
+        }
+        match self.imports.get(name) {
+            Some(record) => {
+                is_silent_reactive_source(&record.source)
+                    && is_reactivity_primitive_name(&record.imported)
+            }
+            None => false,
+        }
     }
 
     /// Верхний уровень модуля исполняется в async-контексте (top-level await),
@@ -1138,6 +1181,7 @@ impl swc_core::ecma::ast::Pass for SilentPass {
             return;
         };
         self.collect_locals(module);
+        self.enforce_mvvm(module);
         self.collect_component_metadata(module);
         self.collect_used_names(module);
         module.visit_mut_with(self);
@@ -1146,6 +1190,165 @@ impl swc_core::ecma::ast::Pass for SilentPass {
 }
 
 impl SilentPass {
+    fn check_import_hooks(&mut self) {
+        let mut hooks = Vec::new();
+        for (local, record) in &self.imports.records {
+            if is_hook_name(local) || is_hook_name(&record.imported) {
+                hooks.push(local.clone());
+            }
+        }
+        for hook in hooks {
+            self.mvvm_error(format!(
+                "хук {hook} запрещён: вся логика должна быть в классах"
+            ));
+        }
+    }
+
+    fn enforce_mvvm(&mut self, module: &Module) {
+        if self.mvvm == MvvmMode::Allow {
+            return;
+        }
+        self.check_import_hooks();
+        let view_module = module_has_view(module);
+        for item in &module.body {
+            match item {
+                ModuleItem::Stmt(Stmt::Decl(decl)) => {
+                    self.enforce_top_level_decl(decl, view_module);
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
+                    self.enforce_top_level_decl(&export.decl, view_module);
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(default)) => {
+                    if let swc_core::ecma::ast::DefaultDecl::Fn(function) = &default.decl {
+                        let name = function
+                            .ident
+                            .as_ref()
+                            .map(|ident| ident.sym.to_string())
+                            .unwrap_or_else(|| "<default>".to_string());
+                        self.enforce_top_level_function(&name, &function.function, view_module);
+                    }
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => {
+                    match &*export.expr {
+                        Expr::Fn(function) => {
+                            let name = function
+                                .ident
+                                .as_ref()
+                                .map(|ident| ident.sym.to_string())
+                                .unwrap_or_else(|| "<default>".to_string());
+                            self.enforce_top_level_function(&name, &function.function, view_module);
+                        }
+                        Expr::Arrow(arrow) => {
+                            self.enforce_top_level_arrow("<default>", arrow, view_module);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut validator = ModuleScopeValidator {
+            pass: self,
+            class_depth: 0,
+        };
+        module.visit_with(&mut validator);
+    }
+
+    fn enforce_top_level_decl(&mut self, decl: &Decl, view_module: bool) {
+        match decl {
+            Decl::Fn(function) => {
+                let name = function.ident.sym.to_string();
+                if is_hook_name(&name) {
+                    self.mvvm_error(format!(
+                        "хук {name} запрещён: вся логика должна быть в классах"
+                    ));
+                }
+                self.enforce_top_level_function(&name, &function.function, view_module);
+            }
+            Decl::Var(var) => {
+                for declarator in &var.decls {
+                    let Pat::Ident(binding) = &declarator.name else {
+                        continue;
+                    };
+                    let name = binding.id.sym.to_string();
+                    if is_hook_name(&name) {
+                        self.mvvm_error(format!(
+                            "хук {name} запрещён: вся логика должна быть в классах"
+                        ));
+                    }
+                    let Some(init) = &declarator.init else {
+                        continue;
+                    };
+                    match &**init {
+                        Expr::Fn(function) => {
+                            self.enforce_top_level_function(&name, &function.function, view_module)
+                        }
+                        Expr::Arrow(arrow) => {
+                            self.enforce_top_level_arrow(&name, arrow, view_module)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn enforce_top_level_function(&mut self, name: &str, function: &Function, view_module: bool) {
+        if !function_contains_jsx(function) {
+            if view_module {
+                self.mvvm_error(format!(
+                    "свободная функция {name} запрещена: логика должна быть в классе"
+                ));
+            }
+            return;
+        }
+        if function.is_async || function.is_generator {
+            self.mvvm_error(format!(
+                "view {name} должен быть синхронной функцией: асинхронность и генераторы относятся к ViewModel"
+            ));
+            return;
+        }
+        self.validate_view(name, ViewBody::Function(function));
+    }
+
+    fn enforce_top_level_arrow(&mut self, name: &str, arrow: &ArrowExpr, view_module: bool) {
+        if !arrow_contains_jsx(arrow) {
+            if view_module {
+                self.mvvm_error(format!(
+                    "свободная функция {name} запрещена: логика должна быть в классе"
+                ));
+            }
+            return;
+        }
+        if arrow.is_async || arrow.is_generator {
+            self.mvvm_error(format!(
+                "view {name} должен быть синхронной функцией: асинхронность и генераторы относятся к ViewModel"
+            ));
+            return;
+        }
+        self.validate_view(name, ViewBody::Arrow(arrow));
+    }
+
+    fn validate_view(&mut self, name: &str, body: ViewBody<'_>) {
+        let mut validator = ViewBodyValidator {
+            pass: self,
+            view: name.to_string(),
+            roots: HashSet::new(),
+        };
+        match body {
+            ViewBody::Function(function) => {
+                if let Some(body) = &function.body {
+                    validator.validate_stmts(&body.stmts);
+                }
+            }
+            ViewBody::Arrow(arrow) => match &*arrow.body {
+                ArrowFunctionBody::FunctionBody(body) => validator.validate_stmts(&body.stmts),
+                ArrowFunctionBody::Expr(expr) => validator.check_expr(expr),
+            },
+        }
+    }
+
     /// Собирает все идентификаторы модуля, чтобы служебные имена (`_r$`,
     /// `_tmpl$N`, `_h$N`, …) не затеняли пользовательские переменные.
     fn collect_used_names(&mut self, module: &Module) {
@@ -1162,6 +1365,663 @@ impl SilentPass {
         module.visit_with(&mut Collector {
             names: &mut self.used_names,
         });
+    }
+}
+
+enum ViewBody<'a> {
+    Function(&'a Function),
+    Arrow(&'a ArrowExpr),
+}
+
+struct JsxProbe {
+    found: bool,
+}
+
+impl Visit for JsxProbe {
+    fn visit_jsx_element(&mut self, _: &JSXElement) {
+        self.found = true;
+    }
+
+    fn visit_jsx_fragment(&mut self, _: &JSXFragment) {
+        self.found = true;
+    }
+}
+
+fn function_contains_jsx(function: &Function) -> bool {
+    let mut probe = JsxProbe { found: false };
+    if let Some(body) = &function.body {
+        body.visit_with(&mut probe);
+    }
+    probe.found
+}
+
+fn arrow_contains_jsx(arrow: &ArrowExpr) -> bool {
+    let mut probe = JsxProbe { found: false };
+    match &*arrow.body {
+        ArrowFunctionBody::FunctionBody(body) => body.visit_with(&mut probe),
+        ArrowFunctionBody::Expr(expr) => expr.visit_with(&mut probe),
+    }
+    probe.found
+}
+
+fn decl_has_view(decl: &Decl) -> bool {
+    match decl {
+        Decl::Fn(function) => function_contains_jsx(&function.function),
+        Decl::Var(var) => var.decls.iter().any(|declarator| {
+            declarator.init.as_ref().is_some_and(|init| match &**init {
+                Expr::Fn(function) => function_contains_jsx(&function.function),
+                Expr::Arrow(arrow) => arrow_contains_jsx(arrow),
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn module_has_view(module: &Module) -> bool {
+    module.body.iter().any(|item| match item {
+        ModuleItem::Stmt(Stmt::Decl(decl)) => decl_has_view(decl),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => decl_has_view(&export.decl),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(default)) => match &default.decl {
+            swc_core::ecma::ast::DefaultDecl::Fn(function) => {
+                function_contains_jsx(&function.function)
+            }
+            _ => false,
+        },
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => match &*export.expr {
+            Expr::Fn(function) => function_contains_jsx(&function.function),
+            Expr::Arrow(arrow) => arrow_contains_jsx(arrow),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+fn is_hook_name(name: &str) -> bool {
+    name.strip_prefix("use")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|first| first.is_ascii_uppercase())
+}
+
+const REACTIVITY_PRIMITIVES: &[&str] = &[
+    "createSignal",
+    "createMemo",
+    "createEffect",
+    "createRenderEffect",
+    "createRoot",
+    "onCleanup",
+    "on",
+    "batch",
+    "untrack",
+    "deepReactive",
+    "createResource",
+];
+
+fn is_reactivity_primitive_name(name: &str) -> bool {
+    REACTIVITY_PRIMITIVES.contains(&name)
+}
+
+fn is_silent_reactive_source(source: &str) -> bool {
+    source == "@ivlev-dev/silent"
+        || source.contains("silent-core")
+        || source.contains("silent-reactivity")
+}
+
+const BANNED_GLOBALS: &[&str] = &[
+    "document",
+    "window",
+    "globalThis",
+    "localStorage",
+    "sessionStorage",
+    "fetch",
+    "XMLHttpRequest",
+    "console",
+    "setTimeout",
+    "setInterval",
+    "clearTimeout",
+    "clearInterval",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "queueMicrotask",
+    "alert",
+    "confirm",
+    "prompt",
+    "navigator",
+    "location",
+    "history",
+    "performance",
+    "process",
+];
+
+const LIST_METHODS: &[&str] = &["map", "filter", "flatMap"];
+
+fn is_allowed_ident_call(name: &str) -> bool {
+    matches!(
+        name,
+        "Head"
+            | "String"
+            | "Number"
+            | "Boolean"
+            | "BigInt"
+            | "parseInt"
+            | "parseFloat"
+            | "isNaN"
+            | "isFinite"
+    )
+}
+
+fn collect_pat_bindings(pat: &Pat, names: &mut Vec<String>) {
+    match pat {
+        Pat::Ident(binding) => names.push(binding.id.sym.to_string()),
+        Pat::Array(array) => {
+            for element in array.elems.iter().flatten() {
+                collect_pat_bindings(element, names);
+            }
+        }
+        Pat::Object(object) => {
+            for property in &object.props {
+                match property {
+                    swc_core::ecma::ast::ObjectPatProp::KeyValue(entry) => {
+                        collect_pat_bindings(&entry.value, names);
+                    }
+                    swc_core::ecma::ast::ObjectPatProp::Assign(entry) => {
+                        names.push(entry.key.sym.to_string());
+                    }
+                    swc_core::ecma::ast::ObjectPatProp::Rest(rest) => {
+                        collect_pat_bindings(&rest.arg, names);
+                    }
+                }
+            }
+        }
+        Pat::Rest(rest) => collect_pat_bindings(&rest.arg, names),
+        Pat::Assign(assign) => collect_pat_bindings(&assign.left, names),
+        _ => {}
+    }
+}
+
+fn push_pat_calls(
+    pat: &Pat,
+    allowed: &mut HashSet<String>,
+    roots: &mut HashSet<String>,
+    added: &mut Vec<String>,
+) {
+    let mut bindings = Vec::new();
+    collect_pat_bindings(pat, &mut bindings);
+    for name in bindings {
+        roots.insert(name.clone());
+        if allowed.insert(name.clone()) {
+            added.push(name);
+        }
+    }
+}
+
+fn push_param_calls(
+    params: &[Pat],
+    allowed: &mut HashSet<String>,
+    roots: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut added = Vec::new();
+    for param in params {
+        push_pat_calls(param, allowed, roots, &mut added);
+    }
+    added
+}
+
+fn push_fn_param_calls(
+    params: &[Param],
+    allowed: &mut HashSet<String>,
+    roots: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut added = Vec::new();
+    for param in params {
+        push_pat_calls(&param.pat, allowed, roots, &mut added);
+    }
+    added
+}
+
+fn member_root(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Member(member) => member_root(&member.obj),
+        Expr::Paren(paren) => member_root(&paren.expr),
+        Expr::TsAs(expr) => member_root(&expr.expr),
+        Expr::TsSatisfies(expr) => member_root(&expr.expr),
+        Expr::TsTypeAssertion(expr) => member_root(&expr.expr),
+        Expr::TsNonNull(expr) => member_root(&expr.expr),
+        _ => expr,
+    }
+}
+
+fn opt_chain_root(expr: &OptChainExpr) -> Option<&Expr> {
+    match &*expr.base {
+        OptChainBase::Member(member) => Some(member_root(&member.obj)),
+        OptChainBase::Call(call) => Some(member_root(&call.callee)),
+    }
+}
+
+fn root_is_allowed(root: &Expr, roots: &HashSet<String>) -> bool {
+    match root {
+        Expr::This(_) => true,
+        Expr::Ident(ident) => ident.sym == "props" || roots.contains(ident.sym.as_ref()),
+        Expr::Array(_) | Expr::Object(_) | Expr::Lit(_) | Expr::Tpl(_) => true,
+        _ => false,
+    }
+}
+
+fn expr_has_allowed_root(expr: &Expr, roots: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::Tpl(_) | Expr::Object(_) | Expr::Array(_) => true,
+        Expr::This(_) => true,
+        Expr::Ident(ident) => ident.sym == "props" || roots.contains(ident.sym.as_ref()),
+        Expr::Paren(paren) => expr_has_allowed_root(&paren.expr, roots),
+        Expr::TsAs(expr) => expr_has_allowed_root(&expr.expr, roots),
+        Expr::TsSatisfies(expr) => expr_has_allowed_root(&expr.expr, roots),
+        Expr::TsTypeAssertion(expr) => expr_has_allowed_root(&expr.expr, roots),
+        Expr::TsNonNull(expr) => expr_has_allowed_root(&expr.expr, roots),
+        Expr::Member(_) => root_is_allowed(member_root(expr), roots),
+        Expr::Cond(cond) => {
+            expr_has_allowed_root(&cond.test, roots)
+                && expr_has_allowed_root(&cond.cons, roots)
+                && expr_has_allowed_root(&cond.alt, roots)
+        }
+        Expr::Bin(binary) => {
+            expr_has_allowed_root(&binary.left, roots)
+                && expr_has_allowed_root(&binary.right, roots)
+        }
+        Expr::Unary(unary) => expr_has_allowed_root(&unary.arg, roots),
+        Expr::Call(call) => match &call.callee {
+            Callee::Expr(callee) => match &**callee {
+                Expr::Ident(ident) => is_allowed_ident_call(ident.sym.as_ref()),
+                Expr::Member(_) => root_is_allowed(member_root(callee), roots),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn remove_param_calls(added: &[String], allowed: &mut HashSet<String>) {
+    for name in added {
+        allowed.remove(name);
+    }
+}
+
+fn is_function_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Fn(_) | Expr::Arrow(_) => true,
+        Expr::Paren(paren) => is_function_expr(&paren.expr),
+        Expr::TsAs(expr) => is_function_expr(&expr.expr),
+        Expr::TsSatisfies(expr) => is_function_expr(&expr.expr),
+        Expr::TsTypeAssertion(expr) => is_function_expr(&expr.expr),
+        Expr::TsNonNull(expr) => is_function_expr(&expr.expr),
+        _ => false,
+    }
+}
+
+struct ModuleScopeValidator<'a> {
+    pass: &'a mut SilentPass,
+    class_depth: usize,
+}
+
+impl Visit for ModuleScopeValidator<'_> {
+    fn visit_class(&mut self, node: &swc_core::ecma::ast::Class) {
+        self.class_depth += 1;
+        node.visit_children_with(self);
+        self.class_depth -= 1;
+    }
+
+    fn visit_call_expr(&mut self, node: &CallExpr) {
+        if let Callee::Expr(callee) = &node.callee {
+            if let Expr::Ident(ident) = &**callee {
+                let name = ident.sym.to_string();
+                if is_hook_name(&name) {
+                    self.pass.mvvm_error(format!(
+                        "хук {name} запрещён: вся логика должна быть в классах"
+                    ));
+                } else if self.class_depth == 0 && self.pass.is_reactivity_primitive(&name) {
+                    self.pass.mvvm_error(format!(
+                        "реактивный примитив {name} разрешён только внутри класса"
+                    ));
+                }
+            }
+        }
+        node.visit_children_with(self);
+    }
+}
+
+struct ViewBodyValidator<'a> {
+    pass: &'a mut SilentPass,
+    view: String,
+    roots: HashSet<String>,
+}
+
+impl ViewBodyValidator<'_> {
+    fn error(&mut self, message: impl Into<String>) {
+        let view = self.view.clone();
+        self.pass
+            .mvvm_error(format!("view {view}: {}", message.into()));
+    }
+
+    fn validate_block(&mut self, block: &BlockStmt) {
+        self.validate_stmts(&block.stmts);
+    }
+
+    fn validate_stmts(&mut self, statements: &[Stmt]) {
+        for statement in statements {
+            self.validate_stmt(statement);
+        }
+    }
+
+    fn validate_stmt(&mut self, statement: &Stmt) {
+        match statement {
+            Stmt::Return(ret) => {
+                if let Some(argument) = ret.arg.as_deref() {
+                    self.check_expr(argument);
+                }
+            }
+            Stmt::Decl(Decl::Var(var)) => {
+                if !matches!(var.kind, VarDeclKind::Const) {
+                    self.error("во view разрешены только const-объявления");
+                    return;
+                }
+                for declarator in &var.decls {
+                    self.validate_const(declarator);
+                }
+            }
+            Stmt::If(if_stmt) => {
+                self.check_expr(&if_stmt.test);
+                self.validate_stmt(&if_stmt.cons);
+                if let Some(alternate) = &if_stmt.alt {
+                    self.validate_stmt(alternate);
+                }
+            }
+            Stmt::Block(block) => self.validate_block(block),
+            Stmt::Expr(expr_stmt) => {
+                if is_head_call(&expr_stmt.expr) {
+                    self.check_expr(&expr_stmt.expr);
+                } else {
+                    self.error("во view запрещены выражения, кроме Head(...)");
+                }
+            }
+            Stmt::Empty(_) => {}
+            _ => self.error("во view разрешены только return, const, if/else и Head(...)"),
+        }
+    }
+
+    fn validate_const(&mut self, declarator: &VarDeclarator) {
+        match &declarator.name {
+            Pat::Ident(_) | Pat::Object(_) | Pat::Array(_) => {}
+            _ => {
+                self.error("во view разрешена только простая const-деструктуризация");
+                return;
+            }
+        }
+        let Some(init) = &declarator.init else {
+            self.error("const во view должен иметь инициализатор");
+            return;
+        };
+        if is_function_expr(init) {
+            self.error("локальные функции во view запрещены: перенесите логику в ViewModel");
+            return;
+        }
+        self.check_expr(init);
+        if expr_has_allowed_root(init, &self.roots) {
+            let mut names = Vec::new();
+            collect_pat_bindings(&declarator.name, &mut names);
+            self.roots.extend(names);
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr) {
+        let view = self.view.clone();
+        let mut validator = ExprValidator {
+            pass: self.pass,
+            view,
+            jsx_depth: 0,
+            list_call_depth: 0,
+            callback: false,
+            allowed_calls: HashSet::new(),
+            roots: self.roots.clone(),
+        };
+
+        expr.visit_with(&mut validator);
+    }
+}
+
+struct ExprValidator<'a> {
+    pass: &'a mut SilentPass,
+    view: String,
+    jsx_depth: usize,
+    list_call_depth: usize,
+    callback: bool,
+    allowed_calls: HashSet<String>,
+    roots: HashSet<String>,
+}
+
+impl ExprValidator<'_> {
+    fn error(&mut self, message: impl Into<String>) {
+        let view = self.view.clone();
+        self.pass
+            .mvvm_error(format!("view {view}: {}", message.into()));
+    }
+
+    fn validate_callback_expr(&mut self, expr: &Expr) {
+        let saved = self.callback;
+        self.callback = true;
+        expr.visit_with(self);
+        self.callback = saved;
+    }
+
+    fn validate_callback_block(&mut self, block: &BlockStmt) {
+        self.validate_callback_stmts(&block.stmts);
+    }
+
+    fn validate_callback_stmts(&mut self, statements: &[Stmt]) {
+        for statement in statements {
+            self.validate_callback_stmt(statement);
+        }
+    }
+
+    fn validate_callback_stmt(&mut self, statement: &Stmt) {
+        match statement {
+            Stmt::Expr(expr_stmt) => self.validate_callback_expr(&expr_stmt.expr),
+            Stmt::Return(ret) => {
+                if let Some(argument) = ret.arg.as_deref() {
+                    self.validate_callback_expr(argument);
+                }
+            }
+            Stmt::If(if_stmt) => {
+                self.validate_callback_expr(&if_stmt.test);
+                self.validate_callback_stmt(&if_stmt.cons);
+                if let Some(alternate) = &if_stmt.alt {
+                    self.validate_callback_stmt(alternate);
+                }
+            }
+            Stmt::Block(block) => self.validate_callback_block(block),
+            Stmt::Empty(_) => {}
+            _ => self.error("в обработчике view разрешены только вызовы ViewModel и if"),
+        }
+    }
+}
+
+fn is_head_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(call) => match &call.callee {
+            Callee::Expr(callee) => match &**callee {
+                Expr::Ident(ident) => ident.sym == "Head",
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+impl Visit for ExprValidator<'_> {
+    fn visit_jsx_element(&mut self, node: &JSXElement) {
+        self.jsx_depth += 1;
+        node.visit_children_with(self);
+        self.jsx_depth -= 1;
+    }
+
+    fn visit_jsx_fragment(&mut self, node: &JSXFragment) {
+        self.jsx_depth += 1;
+        node.visit_children_with(self);
+        self.jsx_depth -= 1;
+    }
+
+    fn visit_ident(&mut self, node: &Ident) {
+        let name = node.sym.as_ref();
+        if is_hook_name(name) {
+            self.error(format!(
+                "хук {name} запрещён: вся логика должна быть в классах"
+            ));
+            return;
+        }
+        if BANNED_GLOBALS.contains(&name) {
+            self.error(format!(
+                "глобальный объект {name} запрещён во view: перенесите работу в ViewModel"
+            ));
+        }
+    }
+
+    fn visit_call_expr(&mut self, node: &CallExpr) {
+        let mut list_call = false;
+        if let Callee::Expr(callee) = &node.callee {
+            match &**callee {
+                Expr::Ident(ident) => {
+                    let name = ident.sym.to_string();
+                    if !self.allowed_calls.contains(&name)
+                        && !is_hook_name(&name)
+                        && !self.pass.is_reactivity_primitive(&name)
+                        && !is_allowed_ident_call(&name)
+                    {
+                        self.error(format!(
+                            "вызов {name}() во view запрещён: логика должна быть в ViewModel"
+                        ));
+                    }
+                }
+                Expr::Member(member) => {
+                    if let MemberProp::Ident(prop) = &member.prop {
+                        list_call = LIST_METHODS.contains(&prop.sym.as_ref());
+                    }
+                    if !root_is_allowed(member_root(callee), &self.roots) {
+                        self.error(
+                            "вызов метода во view разрешён только на props, this.vm и локальных значениях отображения",
+                        );
+                    }
+                }
+                Expr::OptChain(opt) => {
+                    if let Some(root) = opt_chain_root(opt) {
+                        if !root_is_allowed(root, &self.roots) {
+                            self.error(
+                                "вызов метода во view разрешён только на props, this.vm и локальных значениях отображения",
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if list_call {
+            self.list_call_depth += 1;
+            node.visit_children_with(self);
+            self.list_call_depth -= 1;
+        } else {
+            node.visit_children_with(self);
+        }
+    }
+
+    fn visit_opt_chain_expr(&mut self, node: &OptChainExpr) {
+        if let OptChainBase::Call(call) = &*node.base {
+            match &*call.callee {
+                Expr::Ident(ident) => {
+                    let name = ident.sym.to_string();
+                    if !self.allowed_calls.contains(&name)
+                        && !is_hook_name(&name)
+                        && !self.pass.is_reactivity_primitive(&name)
+                        && !is_allowed_ident_call(&name)
+                    {
+                        self.error(format!(
+                            "вызов {name}() во view запрещён: логика должна быть в ViewModel"
+                        ));
+                    }
+                }
+                Expr::Member(_) | Expr::OptChain(_) => {
+                    let root = match &*call.callee {
+                        Expr::OptChain(inner) => opt_chain_root(inner),
+                        _ => Some(member_root(&call.callee)),
+                    };
+                    if root.map_or(true, |root| !root_is_allowed(root, &self.roots)) {
+                        self.error(
+                            "вызов метода во view разрешён только на props, this.vm и локальных значениях отображения",
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        node.visit_children_with(self);
+    }
+
+    fn visit_assign_expr(&mut self, node: &AssignExpr) {
+        self.error("присваивания во view запрещены: изменяйте состояние в ViewModel");
+        node.visit_children_with(self);
+    }
+
+    fn visit_update_expr(&mut self, node: &swc_core::ecma::ast::UpdateExpr) {
+        self.error("инкремент/декремент во view запрещён: изменяйте состояние в ViewModel");
+        node.visit_children_with(self);
+    }
+
+    fn visit_await_expr(&mut self, node: &swc_core::ecma::ast::AwaitExpr) {
+        self.error("await во view запрещён: асинхронность относится к ViewModel");
+        node.visit_children_with(self);
+    }
+
+    fn visit_yield_expr(&mut self, node: &swc_core::ecma::ast::YieldExpr) {
+        self.error("yield во view запрещён: генераторы относятся к ViewModel");
+        node.visit_children_with(self);
+    }
+
+    fn visit_new_expr(&mut self, node: &NewExpr) {
+        self.error("new во view запрещён: создавайте зависимости в ViewModel");
+        node.visit_children_with(self);
+    }
+
+    fn visit_arrow_expr(&mut self, node: &ArrowExpr) {
+        if !self.callback && self.jsx_depth == 0 && self.list_call_depth == 0 {
+            self.error("локальные функции во view запрещены: перенесите логику в ViewModel");
+            return;
+        }
+        let saved_callback = self.callback;
+        self.callback = true;
+        let added = push_param_calls(&node.params, &mut self.allowed_calls, &mut self.roots);
+        match &*node.body {
+            ArrowFunctionBody::FunctionBody(body) => self.validate_callback_stmts(&body.stmts),
+            ArrowFunctionBody::Expr(expr) => self.validate_callback_expr(expr),
+        }
+        remove_param_calls(&added, &mut self.allowed_calls);
+        self.callback = saved_callback;
+    }
+
+    fn visit_fn_expr(&mut self, node: &swc_core::ecma::ast::FnExpr) {
+        if !self.callback && self.jsx_depth == 0 && self.list_call_depth == 0 {
+            self.error("локальные функции во view запрещены: перенесите логику в ViewModel");
+            return;
+        }
+        let saved_callback = self.callback;
+        self.callback = true;
+        let added = push_fn_param_calls(
+            &node.function.params,
+            &mut self.allowed_calls,
+            &mut self.roots,
+        );
+        if let Some(body) = &node.function.body {
+            self.validate_callback_stmts(&body.stmts);
+        }
+        remove_param_calls(&added, &mut self.allowed_calls);
+        self.callback = saved_callback;
     }
 }
 

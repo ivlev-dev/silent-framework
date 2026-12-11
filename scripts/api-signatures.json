@@ -855,11 +855,6 @@
         "type": "(node: Node, props: Record<string, unknown>) => boolean",
         "signature": "export declare function updateProps(node: Node, props: Record<string, unknown>): boolean;"
       },
-      "useId": {
-        "kind": "function",
-        "type": "(prefix?: string) => string",
-        "signature": "export declare function useId(prefix?: string): string;"
-      },
       "VIEW_META": {
         "kind": "variable",
         "type": "typeof VIEW_META",
@@ -2544,6 +2539,10 @@
         "kind": "type",
         "signature": "export type DiMode = \"allow\" | \"warn\" | \"error\";"
       },
+      "MvvmMode": {
+        "kind": "type",
+        "signature": "export type MvvmMode = \"allow\" | \"warn\" | \"error\";"
+      },
       "silent": {
         "kind": "function",
         "type": "(options?: SilentOptions) => Plugin",
@@ -2551,7 +2550,7 @@
       },
       "SilentOptions": {
         "kind": "interface",
-        "signature": "export interface SilentOptions { include?: RegExp; exclude?: RegExp; root?: string; swc?: Record<string, unknown>; requirePreloader?: boolean; runtime?: string; hmr?: boolean; index?: boolean; scan?: ScanMode; view?: boolean; hydrate?: boolean; di?: DiMode; cacheLimit?: number; }"
+        "signature": "export interface SilentOptions { include?: RegExp; exclude?: RegExp; root?: string; swc?: Record<string, unknown>; requirePreloader?: boolean; runtime?: string; hmr?: boolean; index?: boolean; scan?: ScanMode; view?: boolean; hydrate?: boolean; di?: DiMode; mvvm?: MvvmMode; cacheLimit?: number; }"
       }
     }
   }

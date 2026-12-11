@@ -10,6 +10,16 @@
 
 ## Unreleased
 
+### Строгий MVVM (breaking)
+
+- Компилятор получил строгий MVVM-режим: во view разрешена только логика отображения, а состояние и логика живут в ViewModel. ViewModel стал необязательным — view без `this.vm` разрешён.
+- Во view запрещены реактивные примитивы (`createSignal`, `createMemo`, `createEffect`, `createRenderEffect`, `createRoot`, `onCleanup`, `on`, `batch`, `untrack`, `deepReactive`, `createResource`), декораторы `@reactive`/`@computed`/`@watch`, `let`/`var`, присваивания, циклы, `try`/`catch`, `throw`, `async`/`await`, генераторы, `new`, локальные функции, side effects (`document`, `window`, `globalThis`, `fetch`, `setTimeout`, `console`, storage) и свободные функции в модуле с view.
+- Во view разрешены `return <JSX>`, тернарники, `&&`/`||`, `if`/`else` с `return`, `const` от `props`/`this.vm`/литералов, `.map`/`.filter`/`.flatMap`, инлайн-обработчики с делегированием в `this.vm.*` и `Head({...})`.
+- Реактивные примитивы допускаются только внутри классов (поля, методы, конструктор, `static`-блоки), не на верхнем уровне и не в свободных функциях.
+- Новая опция Vite-плагина `mvvm: "allow" | "warn" | "error"` (по умолчанию `"error"`). `error` валит сборку, `warn` выводит предупреждения, `allow` возвращает прежнее поведение (бенчмарки). Проверка выполняется только в компиляторе — runtime-защиты нет.
+- Любые хуки `use*` запрещены компилятором; `useId` удалён из core — используйте `createId`.
+- Ломающее изменение для 0.15.0: view с локальным состоянием и логикой нужно переписать на ViewModel.
+
 ## 0.12.0
 
 ### Гидрация и сборка

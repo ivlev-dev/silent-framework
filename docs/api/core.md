@@ -1526,7 +1526,7 @@ interface LazyOptions {
 
 ## Прикладные примитивы
 
-Экспортируемые примитивы: `Context`, `createContext`, `captureContextValues`, `adoptContextValues`, `ContextMissingError`, `ContextOptions`, `BoundContext`, `Provider`, `ProviderProps`, `ProviderChildren`, `createId`, `useId`, `resetIds`, `currentIdCount`, `withIdScope`, `IdGenerator`, `IdSequence`, `createIdGenerator`, `Portal`, `Teleport`, `PORTAL_MARKER`, `PortalProps`, `PortalTarget`, `Transition`, `Presence`, `TRANSITION_MARKER`, `TransitionProps`, `Resource`, `createResource`, `ResourceCache`, `createResourceCache`, `clearResourceCache`, `sharedResourceCache`, `ResourceStatus`, `ResourceFetchContext`, `ResourceFetcher`, `ResourceOptions`, `Head`, `HeadProps`, `HeadMetaProps`, `HeadLinkProps`, `HeadStyleProps`, `HeadValue`, `ForProps`, `Keyed`, `mapKeyed`, `KeyedProps`, `KeyedRender`, `KeySelector`, `bindValue`, `bindChecked`, `bindSource`, `BindAccessor`, `BindSetter`.
+Экспортируемые примитивы: `Context`, `createContext`, `captureContextValues`, `adoptContextValues`, `ContextMissingError`, `ContextOptions`, `BoundContext`, `Provider`, `ProviderProps`, `ProviderChildren`, `createId`, `resetIds`, `currentIdCount`, `withIdScope`, `IdGenerator`, `IdSequence`, `createIdGenerator`, `Portal`, `Teleport`, `PORTAL_MARKER`, `PortalProps`, `PortalTarget`, `Transition`, `Presence`, `TRANSITION_MARKER`, `TransitionProps`, `Resource`, `createResource`, `ResourceCache`, `createResourceCache`, `clearResourceCache`, `sharedResourceCache`, `ResourceStatus`, `ResourceFetchContext`, `ResourceFetcher`, `ResourceOptions`, `Head`, `HeadProps`, `HeadMetaProps`, `HeadLinkProps`, `HeadStyleProps`, `HeadValue`, `ForProps`, `Keyed`, `mapKeyed`, `KeyedProps`, `KeyedRender`, `KeySelector`, `bindValue`, `bindChecked`, `bindSource`, `BindAccessor`, `BindSetter`.
 
 ### Context и Provider
 
@@ -1553,7 +1553,6 @@ function adoptContextValues(owner: Owner | null, values: Map<object, unknown> | 
 
 ```ts
 function createId(prefix?: string): string;
-function useId(prefix?: string): string;
 function resetIds(): void;
 function currentIdCount(): number;
 function withIdScope<T>(fn: () => T): T;
@@ -1565,7 +1564,7 @@ class IdSequence implements IdGenerator {
 function createIdGenerator(prefix?: string): IdSequence;
 ```
 
-`useId` — плоская функция, не React-hook. `resetIds` вызывается серверным рендером и гидрацией; для детерминированных SSR/CSR id храните id в VM, если view перерисовывается.
+`createId` — плоская функция, не React-hook. `resetIds` вызывается серверным рендером и гидрацией; для детерминированных SSR/CSR id храните id в VM, если view перерисовывается.
 
 ### Portal и Teleport
 

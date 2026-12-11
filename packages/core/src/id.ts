@@ -41,10 +41,6 @@ export function createId(prefix = "silent"): string {
   return format(prefix, state.count);
 }
 
-export function useId(prefix = "silent"): string {
-  return createId(prefix);
-}
-
 export function resetIds(): void {
   const store = getRuntimeContextStore();
   if (store !== null) {

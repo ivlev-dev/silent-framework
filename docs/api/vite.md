@@ -62,6 +62,7 @@ export default defineConfig({
 | `scan` | `"incremental" \| "full"` | `"incremental"` | Как обновлять индекс при изменениях: `incremental` — только затронутый файл через `scanFiles`; `full` — полный `scan` на каждое изменение. Env `SILENT_SCAN=full` или `SILENT_SCAN_FULL=1` имеет приоритет и включает аварийный полный режим. |
 | `view` | `boolean` | `true` | Включить view/VM-рантайм. При `false` вырезает `component-view` и генерирует lazy-чанк только при наличии VM. |
 | `hydrate` | `boolean` | `true` | Включить клиентскую гидрацию. При `false` отключаются adoption-план и `staticRows` в компиляторе, из стартового чанка вырезаются hydration-ветки и прокси, а `config` ставит `define.__SILENT_HYDRATE__ = "false"`; вызов `hydrate()` в такой сборке бросает `Error`. Используйте только для mount-only приложений. |
+| `mvvm` | `"allow" \| "warn" \| "error"` | `"error"` | Политика строгой проверки view компилятором: во view разрешена только логика отображения, ViewModel не обязателен. `error` — нарушение валит сборку, `warn` — предупреждения через `this.warn`, `allow` — проверка отключена (прежнее поведение, бенчмарки). Runtime-защиты нет. |
 | `di` | `"allow" \| "warn" \| "error"` | `"warn"` | Политика DI-диагностик компилятора: `allow` — игнорировать, `warn` — выводить через `this.warn`, `error` — бросать ошибку в `transform`. |
 | `cacheLimit` | `number` | `4096` | Сколько записей персистентного кеша трансформаций хранить в `config.cacheDir/silent-transform`. Prune выполняется после `buildStart` отложенно (`setTimeout(0)`), чтобы не задерживать старт сборки; самые старые записи удаляются по `mtime`. |
 
@@ -75,7 +76,7 @@ export default defineConfig({
 function resolveOptions(options?: SilentOptions): ResolvedOptions;
 ```
 
-Нормализует пользовательские опции: подставляет значения по умолчанию, разрешает `root` относительно `process.cwd()`. Возвращает объект с обязательными полями `include`, `exclude`, `root`, `swc`, `requirePreloader`, `runtime`, `hmr`, `index`, `view`, `hydrate`, `di`, `cacheLimit`.
+Нормализует пользовательские опции: подставляет значения по умолчанию, разрешает `root` относительно `process.cwd()`. Возвращает объект с обязательными полями `include`, `exclude`, `root`, `swc`, `requirePreloader`, `runtime`, `hmr`, `index`, `view`, `hydrate`, `mvvm`, `di`, `cacheLimit`.
 
 #### `DiMode`
 
@@ -87,12 +88,23 @@ type DiMode = "allow" | "warn" | "error";
 
 Описание: политика обработки диагностик DI-компилятора. `allow` игнорирует их, `warn` передаёт в `this.warn`, `error` прерывает transform с текстом диагностики, включающим имя зависимости. Значение по умолчанию — `warn`.
 
+#### `MvvmMode`
+
+Сигнатура:
+
+```ts
+type MvvmMode = "allow" | "warn" | "error";
+```
+
+Описание: политика строгой проверки view. `error` (по умолчанию) прерывает transform при нарушении правил строгого MVVM, `warn` передаёт предупреждения в `this.warn`, `allow` отключает проверку и сохраняет прежнее поведение (например, для бенчмарков). Проверка выполняется только компилятором, runtime-защиты нет. ViewModel не обязателен: view без `this.vm` разрешён.
+
 Нормализованные опции (`ResolvedOptions`)
 
 Сигнатура:
 
 ```ts
 type DiMode = "allow" | "warn" | "error";
+type MvvmMode = "allow" | "warn" | "error";
 
 interface ResolvedOptions {
   include: RegExp;
@@ -105,6 +117,7 @@ interface ResolvedOptions {
   index: boolean;
   view: boolean;
   hydrate: boolean;
+  mvvm: MvvmMode;
   di: DiMode;
   cacheLimit: number;
 }
@@ -126,7 +139,7 @@ interface ResolvedOptions {
    - загружает addon через `loadSwc()`;
    - получает индекс через `ensureIndex()`;
    - вызывает `nativeTransform(swc, code, moduleId, optionsJson, indexJson)`, добавляя в `optionsJson` флаг `ssr` из `options?.ssr`;
-   - применяет политику `di` к `diagnostics` и возвращает `{ code, map, warnings }` (`warnings` всегда пуст: `warn`-режим выводит сообщения через `this.warn`, `error`-режим бросает ошибку).
+   - применяет политики `di` и `mvvm` к `diagnostics` и возвращает `{ code, map, warnings }` (`warnings` всегда пуст: `warn`-режим выводит сообщения через `this.warn`, `error`-режим бросает ошибку).
 5. `watchChange(id, change)` — при `scan: "incremental"` (по умолчанию) инкрементально обновляет индекс для изменённого исходного модуля (но не виртуального): удаляет записи, которые модуль внёс сам (`values[module]` и его реализации во всех токенах интерфейсов), вызывает `scanFiles([id])` и сливает дельту. Токены `module#…`, объявленные изменённым файлом, не удаляются целиком: реализации в них принадлежат другим файлам, которые не сканировались; токен исчезает, когда обновляется последняя реализация. Пустые токены объявленных интерфейсов удаляются. Для `event: "delete"` записи только удаляются, без вызова `scanFiles`. При `event: "create"` выполняется то же добавление, что и для `update`. Изменение любого `tsconfig*.json` в `root` (`tsconfig.json`, `tsconfig.app.json`, `tsconfig.node.json`, …) перечитывает `paths`, пересобирает правила алиасов и инвалидирует индекс — следующий `ensureIndex` делает полный `scan`. Полный `scan` также выполняется при старте и после `configResolved`. При `scan: "full"` каждое изменение сразу запускает полный `scan` (без `scanFiles`).
 6. `handleHotUpdate({ file })` — при `scan: "incremental"` то же инкрементальное обновление для HMR-обновлений исходных модулей; при `scan: "full"` индекс инвалидируется (полный scan выполнит следующий `ensureIndex`).
 
@@ -211,6 +224,20 @@ const container = new Container("root", undefined, { implicitBindings: "error" }
 
 `implicitBindings: "error"` запрещает неявное создание классов и бросает ошибку при отсутствующей реализации вместо молчаливого `undefined`. Режим наследуется дочерними контейнерами и scope'ами. Рекомендуемая комбинация — `di: "error"` в плагине вместе со строгим контейнером.
 
+### Политика строгого MVVM
+
+Опция `mvvm` управляет диагностиками компилятора, которые проверяют, что во view остаётся только логика отображения. ViewModel не обязателен: view без `this.vm` разрешён, но в нём нельзя создавать реактивное состояние, писать логику и вызывать side effects.
+
+- `"error"` (по умолчанию) — `transform` выбрасывает `Error` с диагностикой, и сборка падает;
+- `"warn"` — каждая диагностика передаётся в `this.warn` Vite с префиксом `[silent-vite] MVVM: `;
+- `"allow"` — проверка отключена, поведение прежнее (например, для бенчмарков).
+
+```ts
+silent({ mvvm: "warn" });
+```
+
+Проверка выполняется только в компиляторе: runtime-защиты нет, поэтому `allow` не меняет рантайм, а лишь отключает диагностику. `mvvm` не связан с `view`: `view: false` вырезает view/VM-рантайм из бандла, а `mvvm` проверяет исходный код view.
+
 ### Внедрение HMR
 
 Флаг `hmr` (по умолчанию `true`) передаётся в `optionsJson`. Компилятор внедряет `import.meta.hot.accept` в зависимости от этого флага и метаданных компонентов. В рантайме `@ivlev-dev/silent-core` использует реестр инстансов (`globalThis`) и функции `hmrUpdate`/`hmrInvalidate` для сохранения или пересоздания ViewModel.
@@ -272,4 +299,5 @@ const container = new Container("root", undefined, { implicitBindings: "error" }
 - Индекс DI строится один раз за запуск и инвалидируется только при изменении исходных модулей; правки конфигурации требуют перезапуска dev-сервера.
 - `swc` передаётся в addon как есть; валидация опций SWC выполняется самим addon'ом.
 - `di` управляет только compile-time диагностиками: классы без `DI_CREATE`/биндинга требуют строгого режима контейнера (`implicitBindings: "error"`).
+- `mvvm` — только compile-time проверка view; runtime-защиты от локального состояния нет. `view: false` и `mvvm` управляют разными вещами: первое вырезает рантайм, второе проверяет код.
 - HMR не выполняет горячую замену самого рантайма фреймворка — в этом случае происходит полная перезагрузка.

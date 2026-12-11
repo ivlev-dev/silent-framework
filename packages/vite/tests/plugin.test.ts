@@ -453,6 +453,7 @@ describe("silent()", () => {
     expect(optionsJson.runtime).toBe("@ivlev-dev/silent-core");
     expect(optionsJson.hmr).toBe(true);
     expect(optionsJson.hydrate).toBe(true);
+    expect(optionsJson.mvvm).toBe("error");
   });
 
   it("options JSON передаёт hydrate", async () => {
@@ -472,6 +473,22 @@ describe("silent()", () => {
     const strict = createPlugin({ di: "error" });
     await strict.transform?.("code", fileFor("src", "b.ts"));
     expect(JSON.parse(transformMock.mock.calls[0]?.[2] ?? "{}").di).toBe("error");
+  });
+
+  it("options JSON передаёт политику mvvm", async () => {
+    const byDefault = createPlugin();
+    await byDefault.transform?.("code", fileFor("src", "a.ts"));
+    expect(JSON.parse(transformMock.mock.calls[0]?.[2] ?? "{}").mvvm).toBe("error");
+
+    transformMock.mockClear();
+    const allowed = createPlugin({ mvvm: "allow" });
+    await allowed.transform?.("code", fileFor("src", "b.ts"));
+    expect(JSON.parse(transformMock.mock.calls[0]?.[2] ?? "{}").mvvm).toBe("allow");
+
+    transformMock.mockClear();
+    const warned = createPlugin({ mvvm: "warn" });
+    await warned.transform?.("code", fileFor("src", "c.ts"));
+    expect(JSON.parse(transformMock.mock.calls[0]?.[2] ?? "{}").mvvm).toBe("warn");
   });
 
   it("не просит sourcemap, если Vite его не запросил", async () => {
@@ -1328,5 +1345,87 @@ describe("режим di", () => {
     expect(transformMock).toHaveBeenCalledTimes(1);
     expect(firstWarn).toHaveBeenCalledTimes(2);
     expect(secondWarn).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("режим mvvm", () => {
+  const mvvmDiagnostic = "MVVM: /path/file.tsx:12:3: неверное использование mvvm";
+  const diDiagnostic = "для интерфейса Store не найдено реализации";
+
+  const mockDiagnostics = (list: readonly string[]): void => {
+    transformMock.mockImplementation((source: string) =>
+      JSON.stringify({
+        code: `${source} // out`,
+        map: null,
+        diagnostics: list,
+      }),
+    );
+  };
+
+  it("MVVM-диагностика показывается при mvvm: \"warn\" даже если di: \"allow\"", async () => {
+    mockDiagnostics([mvvmDiagnostic]);
+    const plugin = createPlugin({ mvvm: "warn", di: "allow" });
+    await plugin.buildStart?.();
+
+    const warn = vi.fn();
+    await plugin.transform?.call({ warn }, "code", fileFor("src", "mvvm.ts"));
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toBe(`[silent-vite] ${mvvmDiagnostic}`);
+  });
+
+  it("MVVM-диагностика показывается по умолчанию и не падает", async () => {
+    mockDiagnostics([mvvmDiagnostic]);
+    const plugin = createPlugin();
+    await plugin.buildStart?.();
+
+    const warn = vi.fn();
+    const result = (await plugin.transform?.call(
+      { warn },
+      "code",
+      fileFor("src", "mvvm-default.ts"),
+    )) as TransformOutput | undefined;
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toBe(`[silent-vite] ${mvvmDiagnostic}`);
+    expect(result?.code).toBe("code // out");
+  });
+
+  it("mvvm: \"allow\" подавляет MVVM-диагностику", async () => {
+    mockDiagnostics([mvvmDiagnostic]);
+    const plugin = createPlugin({ mvvm: "allow", di: "warn" });
+    await plugin.buildStart?.();
+
+    const warn = vi.fn();
+    await plugin.transform?.call({ warn }, "code", fileFor("src", "mvvm-allow.ts"));
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("диагностика без префикса MVVM подчиняется политике di", async () => {
+    mockDiagnostics([diDiagnostic]);
+
+    const allowed = createPlugin({ mvvm: "warn", di: "allow" });
+    await allowed.buildStart?.();
+    const allowedWarn = vi.fn();
+    await allowed.transform?.call(
+      { warn: allowedWarn },
+      "code",
+      fileFor("src", "di.ts"),
+    );
+    expect(allowedWarn).not.toHaveBeenCalled();
+
+    const warned = createPlugin({ mvvm: "allow", di: "warn" });
+    await warned.buildStart?.();
+    const warnedWarn = vi.fn();
+    await warned.transform?.call(
+      { warn: warnedWarn },
+      "code",
+      fileFor("src", "di.ts"),
+    );
+    expect(warnedWarn).toHaveBeenCalledTimes(1);
+    expect(warnedWarn.mock.calls[0]?.[0]).toBe(
+      `[silent-vite] DI: ${diDiagnostic}`,
+    );
   });
 });

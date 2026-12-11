@@ -9,6 +9,33 @@ export class AppVM extends ViewModel {
 
   private disposed = false;
 
+  /** Список id подсказки и ошибки для `aria-describedby`. */
+  describedBy(
+    id: string,
+    hint: string | undefined,
+    error: string | undefined,
+  ): string | undefined {
+    const ids: string[] = [];
+    if (hint !== undefined) {
+      ids.push(`${id}-hint`);
+    }
+    if (error !== undefined) {
+      ids.push(`${id}-error`);
+    }
+    return ids.length === 0 ? undefined : ids.join(" ");
+  }
+
+  upload(event: Event): void {
+    const input = event.currentTarget;
+    if (!(input instanceof HTMLInputElement)) {
+      return;
+    }
+    const file = input.files?.[0];
+    if (file !== undefined) {
+      this.form.upload(file);
+    }
+  }
+
   readonly submit = this.form.onSubmit(async (form) => {
     if (this.disposed) {
       return;

@@ -242,7 +242,7 @@ const _tmpl$0 = 2;
 function C() { return <div>{value()}</div>; }
 "#,
         "/proj/src/view.tsx",
-        "{}",
+        r#"{"mvvm":"allow"}"#,
         Index::default(),
     )
     .unwrap();

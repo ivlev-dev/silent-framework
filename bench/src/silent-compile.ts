@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import { transform, type NativeTransformResult } from "@ivlev-dev/silent-swc";
 
-const OPTIONS_JSON = JSON.stringify({ swc: {}, hmr: false });
+const OPTIONS_JSON = JSON.stringify({ swc: {}, hmr: false, mvvm: "allow" });
 const INDEX_JSON = JSON.stringify({ interfaces: {}, values: {} });
 
 function optionsJson(ssr: boolean): string {
-  return ssr ? JSON.stringify({ swc: {}, hmr: false, ssr: true }) : OPTIONS_JSON;
+  return ssr
+    ? JSON.stringify({ swc: {}, hmr: false, ssr: true, mvvm: "allow" })
+    : OPTIONS_JSON;
 }
 
 export function compileSilent(filename: string, ssr = false): string {

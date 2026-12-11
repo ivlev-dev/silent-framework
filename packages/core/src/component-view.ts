@@ -9,6 +9,7 @@ import {
   getOwner,
   onCleanup,
   runWithOwner,
+  storeFor,
   type Owner,
 } from "@ivlev-dev/silent-reactivity";
 import { registerView } from "./registry.js";
@@ -651,17 +652,27 @@ export function createViewResult(
           }
           vmInstance = null;
           createdCalled = false;
+          const snapshot: object | null = previous !== null ? {} : null;
+          if (previous !== null && snapshot !== null) {
+            copyReactiveState(previous, snapshot);
+          }
           scope.clearCache();
           const next = await scope.resolve<object>(metaRef.vm);
           if (disposed || ticket !== generation) {
+            if (snapshot !== null) {
+              storeFor(snapshot).dispose();
+            }
             disposeVm(next);
             if (previous !== null) {
               disposeVm(previous);
             }
             return;
           }
+          if (snapshot !== null) {
+            copyReactiveState(snapshot, next);
+            storeFor(snapshot).dispose();
+          }
           if (previous !== null) {
-            copyReactiveState(previous, next);
             disposeVm(previous);
           }
           vmInstance = next;

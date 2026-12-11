@@ -189,7 +189,6 @@
       "TransitionProps",
       "uninstallDevtools",
       "updateProps",
-      "useId",
       "VIEW_META",
       "ViewComponent",
       "ViewContext",
@@ -584,6 +583,7 @@
     ],
     "@ivlev-dev/silent-vite": [
       "DiMode",
+      "MvvmMode",
       "silent",
       "SilentOptions"
     ]
