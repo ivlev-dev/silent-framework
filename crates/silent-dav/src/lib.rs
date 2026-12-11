@@ -3,6 +3,7 @@
 mod backend;
 mod depth;
 mod error;
+mod fs;
 mod if_header;
 mod limits;
 mod lock;
@@ -22,6 +23,7 @@ pub use backend::{
 };
 pub use depth::Depth;
 pub use error::{DavError, Result};
+pub use fs::FsDav;
 pub use if_header::{
     parse_if_header, EntityTag, IfCondition, IfHeader, IfItem, IfList, ResourceTag,
 };

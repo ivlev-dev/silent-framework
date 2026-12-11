@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 quick-xml.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

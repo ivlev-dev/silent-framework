@@ -64,6 +64,7 @@ pub mod cid;
 pub mod congestion;
 pub mod connection;
 pub mod crypto;
+pub mod ecn;
 pub mod error;
 pub mod frame;
 pub mod header;
@@ -77,15 +78,21 @@ pub mod transport_params;
 pub mod varint;
 
 pub use cid::{ConnectionId, ConnectionIdGenerator, MAX_CONNECTION_ID_LEN};
-pub use congestion::{CongestionControl, Pacer};
-pub use connection::{Connection, ConnectionEvent, EarlyDataPolicy, Role, ServerOptions, State};
+pub use congestion::{
+    CongestionControl, CongestionController, CongestionControllerKind, CongestionStats, Cubic,
+    NewReno, Pacer, MAX_CONGESTION_WINDOW,
+};
+pub use connection::{
+    Connection, ConnectionConfig, ConnectionEvent, EarlyDataPolicy, Role, ServerOptions, State,
+};
 pub use crypto::{
     client_initial_secret, derive_initial, hkdf_expand, hkdf_expand_label, hkdf_extract,
     initial_secret, retry_tag, server_initial_secret, verify_retry_tag, AeadKey, HashAlgorithm,
     InitialKeys, PacketKeys, PacketProtector, Side, Unprotected,
 };
+pub use ecn::{EcnAckOutcome, EcnCodepoint, EcnConfig, EcnState, EcnValidation};
 pub use error::{Error, Result};
-pub use frame::{DatagramFrame, Frame, Limits};
+pub use frame::{DatagramFrame, EcnCounts, Frame, Limits};
 pub use header::{
     DecodedHeader, Header, LongHeader, LongHeaderKind, PacketLayout, PacketType, RetryHeader,
     ShortHeader, VersionNegotiationHeader, QUIC_VERSION_1, RETRY_INTEGRITY_TAG_LEN,

@@ -48,7 +48,10 @@ pub(crate) async fn serve<T: Transport, S: Service>(
             if head.is_connect() {
                 let response =
                     Response::text("tunnel is not supported").status(StatusCode::NOT_IMPLEMENTED);
-                let _ = write_response(transport, &mut encoder, &head, response).await;
+                let context = RequestContext::from_head(&head);
+                let is_head = matches!(head.method, Method::Head);
+                let _ =
+                    write_response(transport, &mut encoder, context, is_head, true, response).await;
                 return Ok(());
             }
             pending_head = Some(head);
@@ -65,16 +68,38 @@ pub(crate) async fn serve<T: Transport, S: Service>(
             let body = Bytes::from(std::mem::take(&mut pending_body));
             continue_sent = false;
             let upgrade_requested = head.is_upgrade();
-            let request = Request::new(head.clone(), body);
+            let context = RequestContext::from_head(&head);
+            let is_head = matches!(head.method, Method::Head);
+            let is_connect = head.is_connect();
+            let upgrade_head = upgrade_requested.then(|| head.clone());
+            let request = Request::new(head, body);
             let mut response = service.call(request).await;
             if let Some(upgrade) = response.upgrade {
                 let early = decoder.take_tunnel();
-                return serve_upgrade(transport, &head, upgrade, early).await;
+                return match upgrade_head {
+                    Some(head) => serve_upgrade(transport, &head, upgrade, early).await,
+                    None => {
+                        write_plain(
+                            transport,
+                            StatusCode::BAD_REQUEST,
+                            "websocket upgrade required",
+                        )
+                        .await
+                    }
+                };
             }
             if upgrade_requested {
                 let _ = response.headers.append_str("connection", "close");
             }
-            let keep_alive = write_response(transport, &mut encoder, &head, response).await?;
+            let keep_alive = write_response(
+                transport,
+                &mut encoder,
+                context,
+                is_head,
+                is_connect,
+                response,
+            )
+            .await?;
             if !keep_alive || upgrade_requested {
                 return Ok(());
             }
@@ -184,19 +209,20 @@ async fn write_plain<T: Transport>(
 async fn write_response<T: Transport>(
     transport: &mut T,
     encoder: &mut ResponseEncoder,
-    request: &RequestHead,
+    context: RequestContext,
+    is_head: bool,
+    is_connect: bool,
     response: Response,
 ) -> io::Result<bool> {
-    encoder.reset(RequestContext::from_head(request));
+    encoder.reset(context);
     let mut head = ResponseHead::new(response.status);
     head.headers = response.headers;
     let length = response.body.len() as u64;
     encoder
         .start(head, BodyKind::Fixed(length))
         .map_err(io::Error::other)?;
-    let send_body = response.status.allows_body()
-        && !matches!(request.method, Method::Head)
-        && !(request.is_connect() && response.status.is_success());
+    let send_body =
+        response.status.allows_body() && !is_head && !(is_connect && response.status.is_success());
     if send_body && !response.body.is_empty() {
         encoder.write(response.body).map_err(io::Error::other)?;
     }

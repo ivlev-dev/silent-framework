@@ -54,6 +54,38 @@ pub struct EcnCounts {
     pub ce: u64,
 }
 
+impl EcnCounts {
+    pub const ZERO: Self = Self {
+        ect0: 0,
+        ect1: 0,
+        ce: 0,
+    };
+
+    pub const fn total(self) -> u64 {
+        self.ect0.saturating_add(self.ect1).saturating_add(self.ce)
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.ect0 == 0 && self.ect1 == 0 && self.ce == 0
+    }
+
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            ect0: self.ect0.saturating_add(other.ect0),
+            ect1: self.ect1.saturating_add(other.ect1),
+            ce: self.ce.saturating_add(other.ce),
+        }
+    }
+
+    pub fn checked_delta(self, base: Self) -> Option<Self> {
+        Some(Self {
+            ect0: self.ect0.checked_sub(base.ect0)?,
+            ect1: self.ect1.checked_sub(base.ect1)?,
+            ce: self.ce.checked_sub(base.ce)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AckFrame {
     pub largest_acknowledged: u64,

@@ -11,7 +11,7 @@ struct Entry {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Headers {
-    entries: Vec<Entry>,
+    entries: smallvec::SmallVec<[Entry; 4]>,
     total_bytes: usize,
 }
 
@@ -22,7 +22,7 @@ impl Headers {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            entries: Vec::with_capacity(capacity),
+            entries: smallvec::SmallVec::with_capacity(capacity),
             total_bytes: 0,
         }
     }

@@ -54,6 +54,7 @@ pub enum DavError {
     TooManyLocks,
     InvalidLockToken,
     InvalidTimeout,
+    Io(std::io::ErrorKind),
 }
 
 impl DavError {
@@ -109,6 +110,7 @@ impl DavError {
             Self::TooManyLocks => "too many active locks",
             Self::InvalidLockToken => "invalid lock token",
             Self::InvalidTimeout => "invalid lock timeout",
+            Self::Io(_) => "filesystem error",
         }
     }
 
@@ -128,6 +130,17 @@ impl DavError {
             | Self::TooManyDeadProperties
             | Self::TooManyLocks => Some(507),
             Self::InvalidPath | Self::InvalidLockToken | Self::InvalidTimeout => Some(400),
+            Self::Io(kind) => match kind {
+                std::io::ErrorKind::NotFound => Some(404),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+                    Some(403)
+                }
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::IsADirectory => Some(405),
+                std::io::ErrorKind::NotADirectory | std::io::ErrorKind::DirectoryNotEmpty => {
+                    Some(409)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }

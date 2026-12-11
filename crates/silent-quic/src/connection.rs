@@ -1,12 +1,13 @@
 //! Sans-io QUIC connection и handshake (RFC 9000, RFC 9001).
 
 use crate::cid::ConnectionId;
-use crate::congestion::CongestionControl;
+use crate::congestion::{CongestionController, CongestionControllerKind, CongestionStats};
 use crate::crypto::{retry_tag, verify_retry_tag};
 use crate::crypto::{InitialKeys, PacketProtector, Side};
+use crate::ecn::{EcnCodepoint, EcnConfig, EcnState, EcnValidation};
 use crate::error::{Error, Result};
 use crate::frame::{
-    AckFrame, AckRange, ConnectionCloseFrame, CryptoFrame, Direction, Frame, Limits,
+    AckFrame, AckRange, ConnectionCloseFrame, CryptoFrame, Direction, EcnCounts, Frame, Limits,
     MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame, StopSendingFrame,
     StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
 };
@@ -105,6 +106,21 @@ struct ServerRetryState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionConfig {
+    pub congestion_controller: CongestionControllerKind,
+    pub ecn: EcnConfig,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            congestion_controller: CongestionControllerKind::NewReno,
+            ecn: EcnConfig::Disabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionEvent {
     StreamOpened { id: StreamId, direction: Direction },
     StreamReadable(StreamId),
@@ -145,7 +161,10 @@ pub struct Connection {
     probe_pending: [usize; 3],
     retransmit: VecDeque<(usize, SentFrame)>,
     recovery: LossRecovery,
-    congestion: CongestionControl,
+    congestion: CongestionController,
+    ecn: EcnValidation,
+    ecn_received: [EcnCounts; 3],
+    ecn_feedback: bool,
     clock: Instant,
     pacing_deadline: Option<Instant>,
     address_validated: bool,
@@ -219,7 +238,25 @@ impl Connection {
         server_name: ServerName<'static>,
         local_cid: ConnectionId,
         initial_dcid: ConnectionId,
+        parameters: TransportParameters,
+    ) -> Result<Self> {
+        Self::new_client_with_config(
+            config,
+            server_name,
+            local_cid,
+            initial_dcid,
+            parameters,
+            ConnectionConfig::default(),
+        )
+    }
+
+    pub fn new_client_with_config(
+        config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+        local_cid: ConnectionId,
+        initial_dcid: ConnectionId,
         mut parameters: TransportParameters,
+        connection_config: ConnectionConfig,
     ) -> Result<Self> {
         parameters.initial_source_connection_id = Some(local_cid);
         let tls = tls::Session::client(config, server_name, &parameters)?;
@@ -230,6 +267,7 @@ impl Connection {
             Some(initial_dcid),
             initial_dcid,
             parameters,
+            connection_config,
         )?;
         connection.pump_tls()?;
         connection.zero_rtt_keys = connection.tls.zero_rtt_keys();
@@ -242,12 +280,13 @@ impl Connection {
         initial_dcid: ConnectionId,
         parameters: TransportParameters,
     ) -> Result<Self> {
-        Self::new_server_with_options(
+        Self::new_server_with_config(
             config,
             local_cid,
             initial_dcid,
             parameters,
             ServerOptions::default(),
+            ConnectionConfig::default(),
         )
     }
 
@@ -255,8 +294,26 @@ impl Connection {
         config: Arc<ServerConfig>,
         local_cid: ConnectionId,
         initial_dcid: ConnectionId,
+        parameters: TransportParameters,
+        options: ServerOptions,
+    ) -> Result<Self> {
+        Self::new_server_with_config(
+            config,
+            local_cid,
+            initial_dcid,
+            parameters,
+            options,
+            ConnectionConfig::default(),
+        )
+    }
+
+    pub fn new_server_with_config(
+        config: Arc<ServerConfig>,
+        local_cid: ConnectionId,
+        initial_dcid: ConnectionId,
         mut parameters: TransportParameters,
         options: ServerOptions,
+        connection_config: ConnectionConfig,
     ) -> Result<Self> {
         let mut server_config = (*config).clone();
         server_config.max_early_data_size = options.early_data.max_early_data_size();
@@ -264,8 +321,15 @@ impl Connection {
         parameters.initial_source_connection_id = Some(local_cid);
         parameters.original_destination_connection_id = Some(initial_dcid);
         let tls = tls::Session::server(Arc::clone(&config), &parameters)?;
-        let mut connection =
-            Self::new(Role::Server, tls, local_cid, None, initial_dcid, parameters)?;
+        let mut connection = Self::new(
+            Role::Server,
+            tls,
+            local_cid,
+            None,
+            initial_dcid,
+            parameters,
+            connection_config,
+        )?;
         connection.tls_server_config = Some(config);
         connection.early_data_policy = options.early_data;
         connection.peer_address = options.peer_address;
@@ -286,6 +350,7 @@ impl Connection {
         remote_cid: Option<ConnectionId>,
         initial_dcid: ConnectionId,
         parameters: TransportParameters,
+        connection_config: ConnectionConfig,
     ) -> Result<Self> {
         let keys = InitialKeys::derive(initial_dcid.as_slice())?;
         let (local_side, remote_side) = match role {
@@ -328,7 +393,13 @@ impl Connection {
             probe_pending: [0; 3],
             retransmit: VecDeque::new(),
             recovery: LossRecovery::new(),
-            congestion: CongestionControl::new(MAX_DATAGRAM_SIZE),
+            congestion: CongestionController::new_with_kind(
+                connection_config.congestion_controller,
+                MAX_DATAGRAM_SIZE,
+            ),
+            ecn: EcnValidation::new(connection_config.ecn),
+            ecn_received: [EcnCounts::ZERO; 3],
+            ecn_feedback: false,
             clock: Instant::now(),
             pacing_deadline: None,
             address_validated: role == Role::Client,
@@ -530,6 +601,36 @@ impl Connection {
         self.perform_key_update(phase, false)
     }
 
+    pub const fn congestion_controller_kind(&self) -> CongestionControllerKind {
+        self.congestion.kind()
+    }
+
+    pub fn congestion_stats(&self) -> CongestionStats {
+        self.congestion.stats()
+    }
+
+    pub const fn ecn_state(&self) -> EcnState {
+        self.ecn.state()
+    }
+
+    pub const fn ecn_enabled(&self) -> bool {
+        self.ecn.config().enabled()
+    }
+
+    pub fn ecn_counts(&self) -> EcnCounts {
+        self.ecn_received
+            .iter()
+            .copied()
+            .fold(EcnCounts::ZERO, EcnCounts::saturating_add)
+    }
+
+    pub fn ecn_counts_for(&self, level: Level) -> EcnCounts {
+        self.ecn_received
+            .get(level.index())
+            .copied()
+            .unwrap_or(EcnCounts::ZERO)
+    }
+
     pub const fn congestion_window(&self) -> u64 {
         self.congestion.cwnd()
     }
@@ -727,7 +828,33 @@ impl Connection {
         self.receive_at(now, datagram)
     }
 
+    pub fn on_datagram_received(
+        &mut self,
+        datagram: &[u8],
+        ecn: Option<EcnCodepoint>,
+    ) -> Result<()> {
+        self.receive_at_with_ecn(Instant::now(), datagram, ecn)
+    }
+
+    pub fn on_datagram_received_at(
+        &mut self,
+        now: Instant,
+        datagram: &[u8],
+        ecn: Option<EcnCodepoint>,
+    ) -> Result<()> {
+        self.receive_at_with_ecn(now, datagram, ecn)
+    }
+
     pub fn receive_at(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
+        self.receive_at_with_ecn(now, datagram, None)
+    }
+
+    pub fn receive_at_with_ecn(
+        &mut self,
+        now: Instant,
+        datagram: &[u8],
+        ecn: Option<EcnCodepoint>,
+    ) -> Result<()> {
         if now > self.clock {
             self.clock = now;
         }
@@ -765,7 +892,7 @@ impl Connection {
             if packet_len == 0 || end > datagram.len() {
                 return Err(Error::LengthExceedsPacket);
             }
-            self.process_packet(&mut datagram[offset..end])?;
+            self.process_packet(&mut datagram[offset..end], ecn)?;
             offset = end;
             if self.state == State::Draining {
                 break;
@@ -931,6 +1058,27 @@ impl Connection {
     }
 
     pub fn poll_transmit_at(&mut self, now: Instant) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .poll_transmit_inner(now, false)?
+            .map(|(datagram, _)| datagram))
+    }
+
+    pub fn poll_transmit_ecn(&mut self) -> Result<Option<(Vec<u8>, Option<EcnCodepoint>)>> {
+        self.poll_transmit_ecn_at(Instant::now())
+    }
+
+    pub fn poll_transmit_ecn_at(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<(Vec<u8>, Option<EcnCodepoint>)>> {
+        self.poll_transmit_inner(now, true)
+    }
+
+    fn poll_transmit_inner(
+        &mut self,
+        now: Instant,
+        mark_ecn: bool,
+    ) -> Result<Option<(Vec<u8>, Option<EcnCodepoint>)>> {
         if now > self.clock {
             self.clock = now;
         }
@@ -940,7 +1088,7 @@ impl Connection {
         }
         if let Some(packet) = self.pending_retry.take() {
             self.bytes_sent = self.bytes_sent.saturating_add(packet.len() as u64);
-            return Ok(Some(packet));
+            return Ok(Some(self.finish_transmit(packet, mark_ecn)));
         }
         let Some(level) = self.next_level() else {
             return Ok(None);
@@ -985,7 +1133,20 @@ impl Connection {
             self.congestion.on_packet_sent(size);
         }
         self.pacing_deadline = self.next_pacing_deadline(now);
-        Ok(Some(packet))
+        Ok(Some(self.finish_transmit(packet, mark_ecn)))
+    }
+
+    fn finish_transmit(
+        &mut self,
+        packet: Vec<u8>,
+        mark_ecn: bool,
+    ) -> (Vec<u8>, Option<EcnCodepoint>) {
+        let codepoint = if mark_ecn {
+            self.ecn.mark_outgoing()
+        } else {
+            None
+        };
+        (packet, codepoint)
     }
 
     pub fn timeout(&self) -> Option<Instant> {
@@ -1882,7 +2043,9 @@ impl Connection {
         } else {
             0
         };
-        ack_frame(&self.received[space], delay)
+        let ecn =
+            (self.ecn.config().enabled() && self.ecn_feedback).then_some(self.ecn_received[space]);
+        ack_frame(&self.received[space], delay, ecn)
     }
 
     fn build_packet(&mut self, level: Level, mut payload: Vec<u8>) -> Result<(Vec<u8>, u64)> {
@@ -2078,7 +2241,7 @@ impl Connection {
         Ok(())
     }
 
-    fn process_packet(&mut self, packet: &mut [u8]) -> Result<()> {
+    fn process_packet(&mut self, packet: &mut [u8], ecn: Option<EcnCodepoint>) -> Result<()> {
         let decoded = Header::decode(packet, self.local_cid.len())?;
         let level = match decoded.header.packet_type() {
             PacketType::Initial => Level::Initial,
@@ -2170,7 +2333,24 @@ impl Connection {
             self.largest_received[space] = Some(number);
             self.largest_received_time[space] = Some(self.clock);
         }
-        self.process_frames(level, &plaintext)
+        let result = self.process_frames(level, &plaintext);
+        if result.is_ok() {
+            self.record_ecn(level, ecn);
+        }
+        result
+    }
+
+    fn record_ecn(&mut self, level: Level, ecn: Option<EcnCodepoint>) {
+        if !self.ecn.config().enabled() {
+            return;
+        }
+        let Some(codepoint) = ecn else {
+            return;
+        };
+        self.ecn_feedback = true;
+        if let Some(counts) = self.ecn_received.get_mut(level.index()) {
+            counts.record(codepoint);
+        }
     }
 
     fn mark_early(&mut self, level: Level, stream_id: u64) {
@@ -2345,15 +2525,34 @@ impl Connection {
         let outcome = self
             .recovery
             .on_ack(space, ack, now, apply_ack_delay, exponent);
+        let rtt = self.recovery.rtt().smoothed_rtt();
         for packet in &outcome.acked {
             self.congestion
-                .on_packet_acked(packet.size, packet.time_sent, now);
+                .on_packet_acked(packet.size, packet.time_sent, now, rtt);
         }
         for packet in &outcome.lost {
             self.congestion
                 .on_packet_lost(packet.size, packet.time_sent, now);
             for frame in &packet.frames {
                 self.retransmit.push_back((space, frame.clone()));
+            }
+        }
+        let newly_acked_ect0 = outcome.acked.len() as u64;
+        let largest_acked_time = outcome
+            .acked
+            .iter()
+            .max_by_key(|packet| packet.number)
+            .map(|packet| packet.time_sent);
+        let ecn = self.ecn.on_ack(
+            space,
+            ack.ecn,
+            newly_acked_ect0,
+            0,
+            ack.largest_acknowledged,
+        );
+        if ecn.ce_increase > 0 {
+            if let Some(sent_time) = largest_acked_time {
+                self.congestion.on_ecn_ce(sent_time, now);
             }
         }
         if self.largest_acked[space].is_none_or(|current| ack.largest_acknowledged > current) {
@@ -2626,7 +2825,7 @@ fn append_frame(payload: &mut Vec<u8>, budget: usize, frame: &Frame) -> Result<b
     Ok(true)
 }
 
-fn ack_frame(received: &BTreeSet<u64>, ack_delay: u64) -> Option<AckFrame> {
+fn ack_frame(received: &BTreeSet<u64>, ack_delay: u64, ecn: Option<EcnCounts>) -> Option<AckFrame> {
     let mut numbers = received.iter().rev();
     let mut largest = *numbers.next()?;
     let mut smallest = largest;
@@ -2645,7 +2844,7 @@ fn ack_frame(received: &BTreeSet<u64>, ack_delay: u64) -> Option<AckFrame> {
         largest_acknowledged: ranges.first().map_or(0, |range| range.largest),
         ack_delay,
         ranges,
-        ecn: None,
+        ecn,
     })
 }
 
@@ -3469,7 +3668,7 @@ mod tests {
         for number in [1, 2, 3, 7, 9, 10] {
             received.insert(number);
         }
-        let ack = ack_frame(&received, 0).expect("ack");
+        let ack = ack_frame(&received, 0, None).expect("ack");
         assert_eq!(ack.largest_acknowledged, 10);
         assert_eq!(
             ack.ranges,
@@ -3488,7 +3687,7 @@ mod tests {
                 },
             ]
         );
-        assert!(ack_frame(&BTreeSet::new(), 0).is_none());
+        assert!(ack_frame(&BTreeSet::new(), 0, None).is_none());
     }
 
     #[test]
@@ -4006,5 +4205,212 @@ mod tests {
         assert!(client.rttvar() > Duration::ZERO);
         assert!(client.congestion_window() >= 12_000);
         assert_eq!(client.bytes_in_flight(), 0);
+    }
+
+    fn pair_with_configs(
+        client_config: ConnectionConfig,
+        server_config: ConnectionConfig,
+    ) -> (Connection, Connection) {
+        let (client_tls, server_tls) = configs_with_alpn(&[b"h3"], &[b"h3"]);
+        let initial_dcid = cid(&[9, 10, 11, 12]);
+        let client = Connection::new_client_with_config(
+            client_tls,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[1, 2, 3, 4]),
+            initial_dcid,
+            transport_parameters(),
+            client_config,
+        )
+        .expect("client");
+        let server = Connection::new_server_with_config(
+            server_tls,
+            cid(&[5, 6, 7, 8]),
+            initial_dcid,
+            transport_parameters(),
+            ServerOptions::default(),
+            server_config,
+        )
+        .expect("server");
+        (client, server)
+    }
+
+    fn drive_ecn(client: &mut Connection, server: &mut Connection, max_rounds: usize) {
+        let start = Instant::now();
+        for round in 0..max_rounds {
+            let now = start + Duration::from_millis(round as u64);
+            let mut progress = false;
+            while let Some((datagram, ecn)) = client.poll_transmit_ecn_at(now).expect("client tx") {
+                server
+                    .on_datagram_received_at(now, &datagram, ecn.or(Some(EcnCodepoint::NotEct)))
+                    .expect("server rx");
+                progress = true;
+            }
+            while let Some((datagram, ecn)) = server.poll_transmit_ecn_at(now).expect("server tx") {
+                client
+                    .on_datagram_received_at(now, &datagram, ecn.or(Some(EcnCodepoint::NotEct)))
+                    .expect("client rx");
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn congestion_controller_defaults_to_new_reno_without_ecn() {
+        let (client, _server) = pair(20);
+        assert_eq!(
+            client.congestion_controller_kind(),
+            CongestionControllerKind::NewReno
+        );
+        assert_eq!(
+            client.congestion_stats().kind,
+            CongestionControllerKind::NewReno
+        );
+        assert_eq!(client.ecn_state(), EcnState::Disabled);
+        assert!(!client.ecn_enabled());
+        assert_eq!(client.ecn_counts(), EcnCounts::ZERO);
+    }
+
+    #[test]
+    fn cubic_controller_is_selected_by_config() {
+        let (mut client, mut server) = pair_with_configs(
+            ConnectionConfig {
+                congestion_controller: CongestionControllerKind::Cubic,
+                ecn: EcnConfig::Disabled,
+            },
+            ConnectionConfig::default(),
+        );
+        drive(&mut client, &mut server, 20);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+        assert_eq!(
+            client.congestion_controller_kind(),
+            CongestionControllerKind::Cubic
+        );
+        assert_eq!(
+            client.congestion_stats().kind,
+            CongestionControllerKind::Cubic
+        );
+        assert!(client.congestion_window() >= 12_000);
+    }
+
+    #[test]
+    fn disabled_ecn_never_marks_or_counts() {
+        let (mut client, mut server) = new_pair();
+        let mut marked = false;
+        let start = Instant::now();
+        for round in 0..20u64 {
+            let now = start + Duration::from_millis(round);
+            while let Some((datagram, ecn)) = client.poll_transmit_ecn_at(now).expect("client tx") {
+                marked |= ecn.is_some();
+                server
+                    .on_datagram_received_at(now, &datagram, Some(EcnCodepoint::Ect0))
+                    .expect("server rx");
+            }
+            while let Some((datagram, ecn)) = server.poll_transmit_ecn_at(now).expect("server tx") {
+                marked |= ecn.is_some();
+                client
+                    .on_datagram_received_at(now, &datagram, Some(EcnCodepoint::Ect0))
+                    .expect("client rx");
+            }
+        }
+        assert!(!marked);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+        assert_eq!(client.ecn_counts(), EcnCounts::ZERO);
+        assert_eq!(server.ecn_counts(), EcnCounts::ZERO);
+        assert_eq!(client.ecn_state(), EcnState::Disabled);
+    }
+
+    #[test]
+    fn enabled_ecn_marks_and_validates_counts() {
+        let config = ConnectionConfig {
+            congestion_controller: CongestionControllerKind::NewReno,
+            ecn: EcnConfig::Enabled,
+        };
+        let (mut client, mut server) = pair_with_configs(config, config);
+        drive_ecn(&mut client, &mut server, 30);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+        assert_eq!(client.ecn_state(), EcnState::Capable);
+        assert_eq!(server.ecn_state(), EcnState::Capable);
+        assert!(client.ecn_counts().total() > 0);
+        assert!(server.ecn_counts().total() > 0);
+        assert!(client.ecn_counts_for(Level::Initial).total() > 0);
+    }
+
+    #[test]
+    fn ecn_failure_disables_marking_without_closing() {
+        let (mut client, mut server) = pair_with_configs(
+            ConnectionConfig {
+                congestion_controller: CongestionControllerKind::NewReno,
+                ecn: EcnConfig::Enabled,
+            },
+            ConnectionConfig::default(),
+        );
+        drive_ecn(&mut client, &mut server, 30);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+        assert_eq!(client.ecn_state(), EcnState::Failed);
+        assert_eq!(client.ecn_counts(), EcnCounts::ZERO);
+        assert_eq!(server.ecn_state(), EcnState::Disabled);
+    }
+
+    #[test]
+    fn ecn_counts_are_reported_per_space() {
+        let config = ConnectionConfig {
+            congestion_controller: CongestionControllerKind::Cubic,
+            ecn: EcnConfig::Enabled,
+        };
+        let (mut client, mut server) = pair_with_configs(config, config);
+        drive_ecn(&mut client, &mut server, 30);
+        let initial = server.ecn_counts_for(Level::Initial);
+        assert!(initial.total() > 0);
+        assert_eq!(
+            server.ecn_counts(),
+            server
+                .ecn_counts_for(Level::Initial)
+                .saturating_add(server.ecn_counts_for(Level::Handshake))
+                .saturating_add(server.ecn_counts_for(Level::OneRtt))
+        );
+    }
+
+    #[test]
+    fn ce_marking_reduces_sender_window() {
+        let config = ConnectionConfig {
+            congestion_controller: CongestionControllerKind::NewReno,
+            ecn: EcnConfig::Enabled,
+        };
+        let (mut client, mut server) = pair_with_configs(config, config);
+        drive_ecn(&mut client, &mut server, 30);
+        assert_eq!(client.state(), State::Established);
+        let before = client.congestion_window();
+        let id = client.open_bidi().expect("open");
+        client.write_stream(id, b"ce", false).expect("write");
+        let start = Instant::now() + Duration::from_secs(1);
+        let (datagram, ecn) = client
+            .poll_transmit_ecn_at(start)
+            .expect("client tx")
+            .expect("datagram");
+        assert_eq!(ecn, Some(EcnCodepoint::Ect0));
+        server
+            .on_datagram_received_at(start, &datagram, Some(EcnCodepoint::Ce))
+            .expect("server rx");
+        for round in 0..10u64 {
+            let now = start + Duration::from_millis(round + 1);
+            while let Some((reply, reply_ecn)) =
+                server.poll_transmit_ecn_at(now).expect("server tx")
+            {
+                client
+                    .on_datagram_received_at(now, &reply, reply_ecn)
+                    .expect("client rx");
+            }
+        }
+        assert_eq!(client.ecn_state(), EcnState::Capable);
+        assert!(server.ecn_counts().ce >= 1);
+        assert!(client.congestion_window() < before);
+        assert_eq!(client.congestion_window(), client.slow_start_threshold());
     }
 }

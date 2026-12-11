@@ -1,8 +1,14 @@
 use bytes::Bytes;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, ServerConnection};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ClientConfig, ClientConnection};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{
+    DigitallySignedStruct, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
+    SignatureScheme, SupportedCipherSuite,
+};
 use std::fmt;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,6 +20,10 @@ pub enum TlsError {
     Rustls(rustls::Error),
     NoCertificates,
     NoPrivateKey,
+    InvalidServerName,
+    NoRoots,
+    HandshakeIncomplete,
+    Certificate(String),
 }
 
 impl fmt::Display for TlsError {
@@ -23,6 +33,10 @@ impl fmt::Display for TlsError {
             Self::Rustls(error) => write!(formatter, "TLS: {error}"),
             Self::NoCertificates => formatter.write_str("в PEM нет сертификатов"),
             Self::NoPrivateKey => formatter.write_str("в PEM нет приватного ключа"),
+            Self::InvalidServerName => formatter.write_str("некорректное имя сервера"),
+            Self::NoRoots => formatter.write_str("нет доверенных корневых сертификатов"),
+            Self::HandshakeIncomplete => formatter.write_str("TLS handshake не завершён"),
+            Self::Certificate(message) => write!(formatter, "TLS сертификат: {message}"),
         }
     }
 }
@@ -32,7 +46,12 @@ impl std::error::Error for TlsError {
         match self {
             Self::Io(error) => Some(error),
             Self::Rustls(error) => Some(error),
-            Self::NoCertificates | Self::NoPrivateKey => None,
+            Self::NoCertificates
+            | Self::NoPrivateKey
+            | Self::InvalidServerName
+            | Self::NoRoots
+            | Self::HandshakeIncomplete
+            | Self::Certificate(_) => None,
         }
     }
 }
@@ -173,7 +192,6 @@ impl TlsSession {
     }
 
     pub fn read_plaintext(&mut self, output: &mut [u8]) -> Result<ReadOutcome, TlsError> {
-        use io::Read;
         match self.connection.reader().read(output) {
             Ok(0) => Ok(ReadOutcome::Closed),
             Ok(read) => Ok(ReadOutcome::Data(read)),
@@ -219,5 +237,407 @@ impl TlsSession {
             }
         }
         Ok(())
+    }
+}
+
+struct ClientAuth {
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
+pub struct TlsConnector {
+    roots: Option<RootCertStore>,
+    alpn: Vec<Vec<u8>>,
+    client_auth: Option<ClientAuth>,
+}
+
+impl fmt::Debug for TlsConnector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TlsConnector")
+            .field("alpn", &self.alpn)
+            .field("verify_certificates", &self.roots.is_some())
+            .field("client_auth", &self.client_auth.is_some())
+            .finish()
+    }
+}
+
+impl TlsConnector {
+    pub fn from_webpki_roots() -> Self {
+        Self::with_roots(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+    }
+
+    pub fn from_native_roots() -> Result<Self, TlsError> {
+        let loaded = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(loaded.certs);
+        if roots.is_empty() {
+            let details = loaded
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(if details.is_empty() {
+                TlsError::NoRoots
+            } else {
+                TlsError::Certificate(details)
+            });
+        }
+        Ok(Self::with_roots(roots))
+    }
+
+    pub fn from_der(
+        certificates: impl IntoIterator<Item = CertificateDer<'static>>,
+    ) -> Result<Self, TlsError> {
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates {
+            roots
+                .add(certificate)
+                .map_err(|error| TlsError::Certificate(error.to_string()))?;
+        }
+        if roots.is_empty() {
+            return Err(TlsError::NoRoots);
+        }
+        Ok(Self::with_roots(roots))
+    }
+
+    /// Отключает проверку сертификата сервера и подписи handshake.
+    /// Предназначен только для тестов и локальной отладки, никогда для продакшена.
+    /// Имя сервера всё равно передаётся явно и уходит в SNI.
+    pub fn insecure_for_tests() -> Self {
+        Self {
+            roots: None,
+            alpn: Vec::new(),
+            client_auth: None,
+        }
+    }
+
+    pub fn with_alpn(mut self, protocols: &[&[u8]]) -> Self {
+        self.alpn = protocols.iter().map(|value| value.to_vec()).collect();
+        self
+    }
+
+    /// Добавляет клиентский сертификат и ключ для mTLS.
+    /// Сервер должен запросить клиентский сертификат, иначе он не будет отправлен.
+    pub fn with_client_auth(mut self, cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, TlsError> {
+        let certificates =
+            rustls_pemfile::certs(&mut Cursor::new(cert_pem)).collect::<Result<Vec<_>, _>>()?;
+        if certificates.is_empty() {
+            return Err(TlsError::NoCertificates);
+        }
+        let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem))?
+            .ok_or(TlsError::NoPrivateKey)?;
+        self.client_auth = Some(ClientAuth { certificates, key });
+        Ok(self)
+    }
+
+    pub fn connect(&self, server_name: &str) -> Result<TlsClientSession, TlsError> {
+        let name = ServerName::try_from(server_name.to_owned())
+            .map_err(|_| TlsError::InvalidServerName)?;
+        let config = self.build_config()?;
+        Ok(TlsClientSession::new(
+            ClientConnection::new(config, name)?,
+            server_name,
+        ))
+    }
+
+    fn with_roots(roots: RootCertStore) -> Self {
+        Self {
+            roots: Some(roots),
+            alpn: Vec::new(),
+            client_auth: None,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn build_config(&self) -> Result<Arc<ClientConfig>, TlsError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?;
+        let builder = match &self.roots {
+            Some(roots) => builder.with_root_certificates(roots.clone()),
+            None => builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureVerifier::new(&provider))),
+        };
+        let mut config = match &self.client_auth {
+            Some(auth) => {
+                builder.with_client_auth_cert(auth.certificates.clone(), auth.key.clone_key())?
+            }
+            None => builder.with_no_client_auth(),
+        };
+        config.alpn_protocols = self.alpn.clone();
+        Ok(Arc::new(config))
+    }
+}
+
+pub struct TlsClientSession {
+    connection: ClientConnection,
+    output: Vec<u8>,
+    peer_closed: bool,
+    server_name: String,
+    alpn: Option<Vec<u8>>,
+    protocol: Option<ProtocolVersion>,
+    cipher_suite: Option<SupportedCipherSuite>,
+}
+
+impl fmt::Debug for TlsClientSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TlsClientSession")
+            .field("server_name", &self.server_name)
+            .field("handshaking", &self.connection.is_handshaking())
+            .field("alpn", &self.alpn)
+            .field("protocol", &self.protocol)
+            .field("peer_closed", &self.peer_closed)
+            .finish()
+    }
+}
+
+impl TlsClientSession {
+    pub fn new(connection: ClientConnection, server_name: impl Into<String>) -> Self {
+        Self {
+            connection,
+            output: Vec::new(),
+            peer_closed: false,
+            server_name: server_name.into(),
+            alpn: None,
+            protocol: None,
+            cipher_suite: None,
+        }
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        let mut cursor = Cursor::new(data);
+        while cursor.position() < data.len() as u64 {
+            let read = self.connection.read_tls(&mut cursor)?;
+            if read == 0 {
+                break;
+            }
+            let state = self.connection.process_new_packets()?;
+            self.peer_closed |= state.peer_has_closed();
+            self.pump()?;
+        }
+        Ok(())
+    }
+
+    pub fn feed_eof(&mut self) -> Result<(), TlsError> {
+        self.connection.read_tls(&mut io::empty())?;
+        let state = self.connection.process_new_packets()?;
+        self.peer_closed |= state.peer_has_closed();
+        self.pump()
+    }
+
+    pub fn write_plaintext(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        use io::Write;
+        self.connection.writer().write_all(data)?;
+        self.pump()
+    }
+
+    pub fn read_plaintext(&mut self, output: &mut [u8]) -> Result<ReadOutcome, TlsError> {
+        match self.connection.reader().read(output) {
+            Ok(0) => Ok(ReadOutcome::Closed),
+            Ok(read) => Ok(ReadOutcome::Data(read)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(ReadOutcome::WouldBlock),
+            Err(error) => Err(TlsError::Io(error)),
+        }
+    }
+
+    pub fn close(&mut self) -> Result<(), TlsError> {
+        self.connection.send_close_notify();
+        self.pump()
+    }
+
+    pub fn take_output(&mut self) -> Bytes {
+        Bytes::from(std::mem::take(&mut self.output))
+    }
+
+    pub fn has_output(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    pub fn is_handshaking(&self) -> bool {
+        self.connection.is_handshaking()
+    }
+
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.alpn.as_deref()
+    }
+
+    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
+        self.cipher_suite
+    }
+
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        self.protocol
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    pub fn peer_has_closed(&self) -> bool {
+        self.peer_closed
+    }
+
+    pub fn handshake_blocking(
+        &mut self,
+        stream: &mut (impl Read + io::Write),
+    ) -> Result<(), TlsError> {
+        let mut buffer = [0_u8; 16 * 1024];
+        self.pump()?;
+        loop {
+            self.flush_blocking(stream)?;
+            if !self.is_handshaking() {
+                return Ok(());
+            }
+            let read = read_retry(stream, &mut buffer)?;
+            if read == 0 {
+                self.feed_eof()?;
+                self.flush_blocking(stream)?;
+                return if self.is_handshaking() {
+                    Err(TlsError::HandshakeIncomplete)
+                } else {
+                    Ok(())
+                };
+            }
+            self.feed(&buffer[..read])?;
+        }
+    }
+
+    pub fn read_blocking(
+        &mut self,
+        stream: &mut (impl Read + io::Write),
+        output: &mut [u8],
+    ) -> Result<ReadOutcome, TlsError> {
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            match self.read_plaintext(output)? {
+                ReadOutcome::WouldBlock => {}
+                outcome => return Ok(outcome),
+            }
+            self.flush_blocking(stream)?;
+            let read = read_retry(stream, &mut buffer)?;
+            if read == 0 {
+                self.feed_eof()?;
+                self.flush_blocking(stream)?;
+                return match self.read_plaintext(output)? {
+                    ReadOutcome::WouldBlock => Ok(ReadOutcome::Closed),
+                    outcome => Ok(outcome),
+                };
+            }
+            self.feed(&buffer[..read])?;
+        }
+    }
+
+    pub fn write_blocking(
+        &mut self,
+        stream: &mut (impl Read + io::Write),
+        data: &[u8],
+    ) -> Result<(), TlsError> {
+        self.write_plaintext(data)?;
+        self.flush_blocking(stream)
+    }
+
+    fn flush_blocking(&mut self, stream: &mut impl io::Write) -> Result<(), TlsError> {
+        loop {
+            let output = self.take_output();
+            if output.is_empty() {
+                break;
+            }
+            stream.write_all(&output)?;
+        }
+        stream.flush()?;
+        Ok(())
+    }
+
+    fn pump(&mut self) -> Result<(), TlsError> {
+        loop {
+            let written = self.connection.write_tls(&mut self.output)?;
+            if written == 0 {
+                break;
+            }
+        }
+        self.cache_negotiation();
+        Ok(())
+    }
+
+    fn cache_negotiation(&mut self) {
+        if self.connection.is_handshaking() {
+            return;
+        }
+        if self.alpn.is_none() {
+            self.alpn = self
+                .connection
+                .alpn_protocol()
+                .map(|protocol| protocol.to_vec());
+        }
+        self.protocol = self.connection.protocol_version();
+        self.cipher_suite = self.connection.negotiated_cipher_suite();
+    }
+}
+
+fn read_retry(stream: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match stream.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+struct InsecureVerifier {
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl InsecureVerifier {
+    fn new(provider: &rustls::crypto::CryptoProvider) -> Self {
+        Self {
+            algorithms: provider.signature_verification_algorithms,
+        }
+    }
+}
+
+impl fmt::Debug for InsecureVerifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("InsecureVerifier")
+    }
+}
+
+impl ServerCertVerifier for InsecureVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
     }
 }
