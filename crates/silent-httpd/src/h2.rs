@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::time::Instant;
 
 use bytes::Bytes;
 use silent_hpack::{Decoder, Encoder, HeaderField};
@@ -8,7 +9,9 @@ use silent_http::{
     BodyKind, HeaderName, HeaderValue, Headers, Limits, Method, RequestHead, StatusCode, Version,
 };
 
+use crate::drain::{read_or_deadline, read_or_shutdown};
 use crate::service::{Request, Response, Service};
+use crate::shutdown::{Shutdown, ShutdownConfig};
 use crate::transport::Transport;
 
 pub const H2_PROTOCOL: &[u8] = b"h2";
@@ -69,15 +72,68 @@ pub async fn serve<T: Transport, S: Service>(
     service: &S,
     limits: Limits,
 ) -> io::Result<()> {
+    serve_inner(transport, service, limits, None, &ShutdownConfig::default()).await
+}
+
+pub(crate) async fn serve_draining<T: Transport, S: Service>(
+    transport: &mut T,
+    service: &S,
+    limits: Limits,
+    shutdown: &Shutdown,
+    config: &ShutdownConfig,
+) -> io::Result<()> {
+    serve_inner(transport, service, limits, Some(shutdown), config).await
+}
+
+async fn serve_inner<T: Transport, S: Service>(
+    transport: &mut T,
+    service: &S,
+    limits: Limits,
+    shutdown: Option<&Shutdown>,
+    config: &ShutdownConfig,
+) -> io::Result<()> {
     let h2_limits = h2_limits(limits);
     let mut connection =
         Connection::with_limits(Role::Server, h2_limits).map_err(io::Error::other)?;
     connection.start().map_err(io::Error::other)?;
     let mut session = Session::new(limits);
     let mut buffer = vec![0_u8; READ_CHUNK];
+    let mut goaway_sent = false;
+    let mut drain_deadline: Option<Instant> = None;
     loop {
+        if let Some(shutdown) = shutdown {
+            if shutdown.is_triggered() && !goaway_sent {
+                let last_stream_id = connection.last_peer_stream_id();
+                let _ = connection.send_goaway(last_stream_id, error_code::NO_ERROR, Bytes::new());
+                session.flush(&mut connection, transport).await?;
+                goaway_sent = true;
+                drain_deadline = Some(config.deadline());
+            }
+        }
+        if goaway_sent && session.is_idle(&connection) {
+            session.flush(&mut connection, transport).await?;
+            return Ok(());
+        }
+        if drain_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(());
+        }
         session.flush(&mut connection, transport).await?;
-        let read = transport.read(&mut buffer).await?;
+        let read = match (shutdown, goaway_sent) {
+            (Some(shutdown), false) => {
+                match read_or_shutdown(transport, &mut buffer, shutdown).await? {
+                    Some(read) => read,
+                    None => continue,
+                }
+            }
+            (_, true) => {
+                let deadline = drain_deadline.unwrap_or_else(Instant::now);
+                match read_or_deadline(transport, &mut buffer, deadline).await? {
+                    Some(read) => read,
+                    None => return Ok(()),
+                }
+            }
+            (None, false) => transport.read(&mut buffer).await?,
+        };
         if read == 0 {
             return Ok(());
         }
@@ -109,6 +165,10 @@ impl Session {
             requests: HashMap::new(),
             responses: HashMap::new(),
         }
+    }
+
+    fn is_idle(&self, connection: &Connection) -> bool {
+        connection.active_streams() == 0 && self.requests.is_empty() && self.responses.is_empty()
     }
 
     async fn handle<S: Service>(

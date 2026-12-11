@@ -18,6 +18,7 @@ use crate::h3::{
 };
 use crate::server::ServerError;
 use crate::service::{Response, Service};
+use crate::shutdown::{Shutdown, ShutdownConfig};
 use crate::webtransport::{WebTransportConfig, WebTransportService, WebTransportSetup};
 
 pub const H3_PROTOCOL: &[u8] = b"h3";
@@ -40,6 +41,7 @@ pub struct Http3Server {
     webtransport: Option<WebTransportSetup>,
     early_data: EarlyDataPolicy,
     retry: Option<RetryConfig>,
+    shutdown_config: ShutdownConfig,
 }
 
 impl fmt::Debug for Http3Server {
@@ -66,6 +68,7 @@ impl Http3Server {
             webtransport: None,
             early_data: EarlyDataPolicy::Disabled,
             retry: None,
+            shutdown_config: ShutdownConfig::default(),
         })
     }
 
@@ -111,11 +114,39 @@ impl Http3Server {
         self
     }
 
+    pub fn shutdown_config(mut self, config: ShutdownConfig) -> Self {
+        self.shutdown_config = config;
+        self
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.socket.local_addr()
     }
 
     pub async fn serve<S>(self, service: S) -> Result<(), ServerError>
+    where
+        S: Service,
+    {
+        self.serve_with_optional_shutdown(service, None).await
+    }
+
+    pub async fn serve_with_shutdown<S>(
+        self,
+        service: S,
+        shutdown: Shutdown,
+    ) -> Result<(), ServerError>
+    where
+        S: Service,
+    {
+        self.serve_with_optional_shutdown(service, Some(shutdown))
+            .await
+    }
+
+    async fn serve_with_optional_shutdown<S>(
+        self,
+        service: S,
+        shutdown: Option<Shutdown>,
+    ) -> Result<(), ServerError>
     where
         S: Service,
     {
@@ -128,6 +159,7 @@ impl Http3Server {
             webtransport,
             early_data,
             retry,
+            shutdown_config,
         } = self;
         let tls = tls.with_alpn(&[H3_PROTOCOL]);
         let mut table = ConnectionTable::new(
@@ -140,9 +172,28 @@ impl Http3Server {
             retry,
         )?;
         let mut buffer = vec![0_u8; MAX_DATAGRAM];
+        let mut draining = false;
+        let mut drain_deadline: Option<Instant> = None;
         loop {
+            if let Some(shutdown) = &shutdown {
+                if shutdown.is_triggered() && !draining {
+                    draining = true;
+                    table.begin_drain();
+                    drain_deadline = Some(shutdown_config.deadline());
+                }
+            }
             let now = Instant::now();
-            let wait = table.wait_duration(now);
+            if draining
+                && (table.is_empty() || drain_deadline.is_some_and(|deadline| now >= deadline))
+            {
+                return Ok(());
+            }
+            let mut wait = table.wait_duration(now);
+            if let Some(deadline) = drain_deadline {
+                wait = wait
+                    .min(deadline.saturating_duration_since(now))
+                    .max(Duration::from_millis(1));
+            }
             match silent_io::timeout(wait, socket.recv_from(&mut buffer)).await {
                 Ok(Ok((len, peer))) => table.receive(&buffer[..len], peer),
                 Ok(Err(error)) => return Err(ServerError::Io(error)),
@@ -154,6 +205,9 @@ impl Http3Server {
             table.drive(&service).await;
             table.transmit(&socket).await?;
             table.expire(now);
+            if draining && table.is_empty() {
+                return Ok(());
+            }
         }
     }
 }
@@ -174,6 +228,7 @@ struct Entry {
     failed: bool,
     goaway_at: Option<Instant>,
     goaway_sent: bool,
+    last_request_stream: u64,
     early_data: EarlyDataPolicy,
 }
 
@@ -200,6 +255,7 @@ impl Entry {
             failed: false,
             goaway_at: None,
             goaway_sent: false,
+            last_request_stream: 0,
             early_data,
         }
     }
@@ -210,6 +266,7 @@ impl Entry {
         }
         let requests = self.collect_requests()?;
         for request in requests {
+            self.last_request_stream = self.last_request_stream.max(request.stream_id);
             if self.early_data == EarlyDataPolicy::SafeMethodsOnly
                 && self
                     .connection
@@ -445,6 +502,12 @@ impl Entry {
         self.failed || self.connection.state() == State::Draining
     }
 
+    fn is_drain_complete(&self) -> bool {
+        self.pending.is_empty()
+            && !self.session.has_outbound()
+            && !self.session.has_pending_requests()
+    }
+
     fn close_session(&mut self, error: &crate::h3::SessionError) {
         let code = session_error_code(error);
         self.connection
@@ -500,6 +563,7 @@ struct ConnectionTable {
     webtransport: Option<WebTransportSetup>,
     early_data: EarlyDataPolicy,
     retry: Option<RetryConfig>,
+    draining: bool,
 }
 
 impl ConnectionTable {
@@ -548,6 +612,7 @@ impl ConnectionTable {
             webtransport,
             early_data,
             retry,
+            draining: false,
         })
     }
 
@@ -559,7 +624,8 @@ impl ConnectionTable {
         let id = match self.routes.get(&dcid).copied() {
             Some(id) => id,
             None => {
-                if decoded.header.packet_type() != PacketType::Initial
+                if self.draining
+                    || decoded.header.packet_type() != PacketType::Initial
                     || self.entries.len() >= self.max_connections
                 {
                     return;
@@ -626,7 +692,20 @@ impl ConnectionTable {
         Some(id)
     }
 
+    fn begin_drain(&mut self) {
+        self.draining = true;
+        for entry in self.entries.values_mut() {
+            let last_stream = entry.last_request_stream;
+            let _ = entry.session.send_goaway(last_stream);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     async fn drive<S: Service>(&mut self, service: &S) {
+        let draining = self.draining;
         let ids: Vec<u64> = self.entries.keys().copied().collect();
         for id in ids {
             let Some(entry) = self.entries.get_mut(&id) else {
@@ -637,6 +716,10 @@ impl ConnectionTable {
                     DriveError::Quic(error) => entry.close_quic(&error),
                     DriveError::Session(error) => entry.close_session(&error),
                 }
+            }
+            if draining && entry.connection.state() != State::Draining && entry.is_drain_complete()
+            {
+                entry.connection.close(0, b"graceful shutdown".to_vec());
             }
         }
     }

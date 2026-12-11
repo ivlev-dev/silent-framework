@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 use silent_http::{
@@ -10,7 +11,9 @@ use silent_ws::{
     WsError,
 };
 
+use crate::drain::{read_or_deadline, read_or_shutdown};
 use crate::service::{Request, Response, Service, WebSocketUpgrade};
+use crate::shutdown::{Shutdown, ShutdownConfig};
 use crate::transport::Transport;
 
 const READ_CHUNK: usize = 16 * 1024;
@@ -20,15 +23,52 @@ pub(crate) async fn serve<T: Transport, S: Service>(
     service: &S,
     limits: silent_http::Limits,
 ) -> io::Result<()> {
+    serve_inner(transport, service, limits, None, &ShutdownConfig::default()).await
+}
+
+pub(crate) async fn serve_draining<T: Transport, S: Service>(
+    transport: &mut T,
+    service: &S,
+    limits: silent_http::Limits,
+    shutdown: &Shutdown,
+    config: &ShutdownConfig,
+) -> io::Result<()> {
+    serve_inner(transport, service, limits, Some(shutdown), config).await
+}
+
+async fn serve_inner<T: Transport, S: Service>(
+    transport: &mut T,
+    service: &S,
+    limits: silent_http::Limits,
+    shutdown: Option<&Shutdown>,
+    config: &ShutdownConfig,
+) -> io::Result<()> {
     let mut decoder = RequestDecoder::with_limits(limits);
     let mut encoder = ResponseEncoder::new(RequestContext::new(Method::Get, Version::Http11));
     let mut buffer = vec![0_u8; READ_CHUNK];
     let mut pending_head: Option<RequestHead> = None;
     let mut pending_body = Vec::new();
     let mut continue_sent = false;
+    let mut drain_deadline: Option<Instant> = None;
     let mut progress = decoder.poll().map_err(io::Error::other)?;
 
     loop {
+        if let Some(shutdown) = shutdown {
+            if shutdown.is_triggered() {
+                let deadline = *drain_deadline.get_or_insert_with(|| config.deadline());
+                if pending_head.is_none()
+                    && progress.head.is_none()
+                    && !progress.complete
+                    && decoder.buffered() == 0
+                {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+            }
+        }
+
         if let Some(head) = progress.head.take() {
             if pending_head.is_some() {
                 return Err(io::Error::other(
@@ -74,7 +114,17 @@ pub(crate) async fn serve<T: Transport, S: Service>(
             let upgrade_head = upgrade_requested.then(|| head.clone());
             let request = Request::new(head, body);
             let mut response = service.call(request).await;
+            let draining = shutdown.is_some_and(|shutdown| shutdown.is_triggered());
             if let Some(upgrade) = response.upgrade {
+                if draining {
+                    let _ = write_plain(
+                        transport,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server is shutting down",
+                    )
+                    .await;
+                    return Ok(());
+                }
                 let early = decoder.take_tunnel();
                 return match upgrade_head {
                     Some(head) => serve_upgrade(transport, &head, upgrade, early).await,
@@ -88,7 +138,7 @@ pub(crate) async fn serve<T: Transport, S: Service>(
                     }
                 };
             }
-            if upgrade_requested {
+            if upgrade_requested || draining {
                 let _ = response.headers.append_str("connection", "close");
             }
             let keep_alive = write_response(
@@ -100,14 +150,27 @@ pub(crate) async fn serve<T: Transport, S: Service>(
                 response,
             )
             .await?;
-            if !keep_alive || upgrade_requested {
+            if !keep_alive || upgrade_requested || draining {
                 return Ok(());
             }
             progress = decoder.poll().map_err(io::Error::other)?;
             continue;
         }
 
-        let read = transport.read(&mut buffer).await?;
+        let read = match shutdown {
+            Some(shutdown) if shutdown.is_triggered() => {
+                let deadline = *drain_deadline.get_or_insert_with(|| config.deadline());
+                match read_or_deadline(transport, &mut buffer, deadline).await? {
+                    Some(read) => read,
+                    None => return Ok(()),
+                }
+            }
+            Some(shutdown) => match read_or_shutdown(transport, &mut buffer, shutdown).await? {
+                Some(read) => read,
+                None => continue,
+            },
+            None => transport.read(&mut buffer).await?,
+        };
         if read == 0 {
             return if pending_head.is_none() {
                 Ok(())

@@ -2,13 +2,16 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use silent_http::Limits;
 use silent_io::{Runtime, TcpListener, TcpStream};
 use silent_tls::TlsAcceptor;
 
+use crate::drain::accept_or_shutdown;
 use crate::h2::{self, select_protocol, Protocol, H2_PROTOCOL, HTTP11_PROTOCOL};
 use crate::service::Service;
+use crate::shutdown::{ServerStats, ServerStatsSnapshot, Shutdown, ShutdownConfig, ShutdownSignal};
 use crate::transport::{TcpTransport, TlsStream, Transport};
 
 #[derive(Debug)]
@@ -62,6 +65,8 @@ pub struct HttpServer {
     alpn: Vec<Vec<u8>>,
     limits: Limits,
     reuse_port: bool,
+    shutdown_config: ShutdownConfig,
+    stats: ServerStats,
 }
 
 impl fmt::Debug for HttpServer {
@@ -71,6 +76,7 @@ impl fmt::Debug for HttpServer {
             .field("local_addr", &self.listener.local_addr())
             .field("tls", &self.tls.is_some())
             .field("alpn", &self.alpn)
+            .field("stats", &self.stats.snapshot())
             .finish()
     }
 }
@@ -83,6 +89,8 @@ impl HttpServer {
             alpn: vec![H2_PROTOCOL.to_vec(), HTTP11_PROTOCOL.to_vec()],
             limits: Limits::default(),
             reuse_port: false,
+            shutdown_config: ShutdownConfig::default(),
+            stats: ServerStats::default(),
         })
     }
 
@@ -97,6 +105,8 @@ impl HttpServer {
             alpn: vec![H2_PROTOCOL.to_vec(), HTTP11_PROTOCOL.to_vec()],
             limits: Limits::default(),
             reuse_port: true,
+            shutdown_config: ShutdownConfig::default(),
+            stats: ServerStats::default(),
         })
     }
 
@@ -115,11 +125,47 @@ impl HttpServer {
         self
     }
 
+    pub fn shutdown_config(mut self, config: ShutdownConfig) -> Self {
+        self.shutdown_config = config;
+        self
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.listener.local_addr()
     }
 
+    pub fn stats(&self) -> ServerStats {
+        self.stats.clone()
+    }
+
+    pub fn stats_snapshot(&self) -> ServerStatsSnapshot {
+        self.stats.snapshot()
+    }
+
     pub async fn serve<S>(self, service: S) -> Result<(), ServerError>
+    where
+        S: Service + 'static,
+    {
+        self.serve_with_optional_shutdown(service, None).await
+    }
+
+    pub async fn serve_with_shutdown<S>(
+        self,
+        service: S,
+        shutdown: Shutdown,
+    ) -> Result<(), ServerError>
+    where
+        S: Service + 'static,
+    {
+        self.serve_with_optional_shutdown(service, Some(shutdown))
+            .await
+    }
+
+    async fn serve_with_optional_shutdown<S>(
+        self,
+        service: S,
+        shutdown: Option<Shutdown>,
+    ) -> Result<(), ServerError>
     where
         S: Service + 'static,
     {
@@ -128,10 +174,21 @@ impl HttpServer {
             tls,
             alpn,
             limits,
+            shutdown_config,
+            stats,
             ..
         } = self;
         let tls = tls.map(|acceptor| with_alpn(acceptor, &alpn));
-        serve_listener(listener, tls, Arc::new(service), limits).await
+        serve_listener(
+            listener,
+            tls,
+            Arc::new(service),
+            limits,
+            shutdown,
+            shutdown_config,
+            stats,
+        )
+        .await
     }
 
     /// Запускает несколько worker-потоков, каждый со своим `Runtime` и listener'ом.
@@ -148,6 +205,46 @@ impl HttpServer {
     where
         S: Service + Clone + Send + 'static,
     {
+        self.serve_workers_with_optional_shutdown(service, workers, None)
+            .await
+    }
+
+    pub async fn serve_workers_with_shutdown<S>(
+        self,
+        service: S,
+        workers: usize,
+        shutdown: Shutdown,
+    ) -> Result<(), ServerError>
+    where
+        S: Service + Clone + Send + 'static,
+    {
+        self.serve_workers_with_optional_shutdown(service, workers, Some(shutdown))
+            .await
+    }
+
+    pub async fn serve_workers_signals<S>(
+        self,
+        service: S,
+        workers: usize,
+    ) -> Result<(), ServerError>
+    where
+        S: Service + Clone + Send + 'static,
+    {
+        let shutdown = Shutdown::new();
+        let _guard = shutdown.on_signal(ShutdownSignal::Both)?;
+        self.serve_workers_with_shutdown(service, workers, shutdown)
+            .await
+    }
+
+    async fn serve_workers_with_optional_shutdown<S>(
+        self,
+        service: S,
+        workers: usize,
+        shutdown: Option<Shutdown>,
+    ) -> Result<(), ServerError>
+    where
+        S: Service + Clone + Send + 'static,
+    {
         if workers == 0 {
             return Err(ServerError::Io(silent_io::Error::InvalidInput(
                 "количество worker'ов должно быть больше нуля",
@@ -159,10 +256,21 @@ impl HttpServer {
             alpn,
             limits,
             reuse_port,
+            shutdown_config,
+            stats,
         } = self;
         let tls = tls.map(|acceptor| with_alpn(acceptor, &alpn));
         if workers == 1 {
-            return serve_listener(listener, tls, Arc::new(service), limits).await;
+            return serve_listener(
+                listener,
+                tls,
+                Arc::new(service),
+                limits,
+                shutdown,
+                shutdown_config,
+                stats,
+            )
+            .await;
         }
 
         let address = listener.local_addr();
@@ -180,21 +288,59 @@ impl HttpServer {
         for (index, listener) in listeners.into_iter().enumerate() {
             let worker_service = service.clone();
             let worker_tls = tls.clone();
+            let worker_shutdown = shutdown.clone();
+            let worker_config = shutdown_config.clone();
+            let worker_stats = stats.clone();
             let sender = sender.clone();
             thread::Builder::new()
                 .name(format!("silent-httpd-worker-{index}"))
                 .spawn(move || {
-                    let result = run_worker(listener, worker_tls, worker_service, limits);
+                    let result = run_worker(
+                        listener,
+                        worker_tls,
+                        worker_service,
+                        limits,
+                        worker_shutdown,
+                        worker_config,
+                        worker_stats,
+                    );
                     let _ = sender.send(result);
                 })
                 .map_err(|error| ServerError::Io(error.into()))?;
         }
         drop(sender);
-        match receiver.recv() {
-            Ok(result) => result,
-            Err(_) => Err(ServerError::Io(
-                std::io::Error::other("все worker'ы silent-httpd завершились паникой").into(),
-            )),
+
+        let mut remaining = workers;
+        let mut failure: Option<ServerError> = None;
+        while remaining > 0 {
+            match receiver.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let stopping = shutdown
+                        .as_ref()
+                        .is_some_and(|shutdown| shutdown.is_triggered());
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                    if !stopping {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if failure.is_none() {
+                        failure = Some(ServerError::Io(
+                            std::io::Error::other("все worker'ы silent-httpd завершились паникой")
+                                .into(),
+                        ));
+                    }
+                    break;
+                }
+            }
+            remaining -= 1;
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 }
@@ -204,17 +350,107 @@ async fn serve_listener<S>(
     tls: Option<TlsAcceptor>,
     service: Arc<S>,
     limits: Limits,
+    shutdown: Option<Shutdown>,
+    config: ShutdownConfig,
+    stats: ServerStats,
 ) -> Result<(), ServerError>
 where
     S: Service + 'static,
 {
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        if shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.is_triggered())
+        {
+            break;
+        }
+        let (stream, _peer) = match &shutdown {
+            Some(shutdown) => match accept_or_shutdown(&listener, shutdown).await {
+                Ok(Some(accepted)) => accepted,
+                Ok(None) => break,
+                Err(error) => {
+                    if shutdown.is_triggered() {
+                        break;
+                    }
+                    return Err(ServerError::Io(error));
+                }
+            },
+            None => listener.accept().await?,
+        };
+        stats.connection_started();
         let service = Arc::clone(&service);
         let tls = tls.clone();
+        let worker_shutdown = shutdown.clone();
+        let worker_config = config.clone();
+        let worker_stats = stats.clone();
         silent_io::spawn(async move {
-            let _ = handle_connection(stream, tls, service, limits).await;
+            let mut guard = ConnectionGuard::new(worker_stats);
+            let result = handle_connection(
+                stream,
+                tls,
+                service,
+                limits,
+                worker_shutdown.as_ref(),
+                &worker_config,
+            )
+            .await;
+            guard.finish(result.is_ok());
         });
+    }
+    drop(listener);
+    if let Some(shutdown) = &shutdown {
+        drain_connections(&stats, shutdown, &config).await;
+    }
+    Ok(())
+}
+
+async fn drain_connections(stats: &ServerStats, shutdown: &Shutdown, config: &ShutdownConfig) {
+    if !shutdown.is_triggered() {
+        return;
+    }
+    let deadline = config.deadline();
+    let interval = config.poll_interval.max(Duration::from_millis(1));
+    loop {
+        if stats.active() == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if silent_io::sleep(interval.min(remaining)).await.is_err() {
+            return;
+        }
+    }
+}
+
+struct ConnectionGuard {
+    stats: ServerStats,
+    done: bool,
+}
+
+impl ConnectionGuard {
+    fn new(stats: ServerStats) -> Self {
+        Self { stats, done: false }
+    }
+
+    fn finish(&mut self, completed: bool) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.stats.connection_finished(completed);
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.stats.connection_finished(false);
     }
 }
 
@@ -223,12 +459,23 @@ fn run_worker<S>(
     tls: Option<TlsAcceptor>,
     service: S,
     limits: Limits,
+    shutdown: Option<Shutdown>,
+    config: ShutdownConfig,
+    stats: ServerStats,
 ) -> Result<(), ServerError>
 where
     S: Service + 'static,
 {
     let runtime = Runtime::new()?;
-    runtime.block_on(serve_listener(listener, tls, Arc::new(service), limits))?
+    runtime.block_on(serve_listener(
+        listener,
+        tls,
+        Arc::new(service),
+        limits,
+        shutdown,
+        config,
+        stats,
+    ))?
 }
 
 fn with_alpn(acceptor: TlsAcceptor, protocols: &[Vec<u8>]) -> TlsAcceptor {
@@ -241,6 +488,8 @@ async fn handle_connection<S>(
     tls: Option<TlsAcceptor>,
     service: Arc<S>,
     limits: Limits,
+    shutdown: Option<&Shutdown>,
+    config: &ShutdownConfig,
 ) -> std::io::Result<()>
 where
     S: Service,
@@ -250,16 +499,50 @@ where
             let session = acceptor.accept().map_err(std::io::Error::other)?;
             let mut transport = TlsStream::handshake(TcpTransport::new(stream), session).await?;
             match select_protocol(transport.alpn_protocol()) {
-                Protocol::Http2 => h2::serve(&mut transport, service.as_ref(), limits).await?,
-                Protocol::Http11 => {
-                    crate::http1::serve(&mut transport, service.as_ref(), limits).await?
-                }
+                Protocol::Http2 => match shutdown {
+                    Some(shutdown) => {
+                        h2::serve_draining(
+                            &mut transport,
+                            service.as_ref(),
+                            limits,
+                            shutdown,
+                            config,
+                        )
+                        .await?
+                    }
+                    None => h2::serve(&mut transport, service.as_ref(), limits).await?,
+                },
+                Protocol::Http11 => match shutdown {
+                    Some(shutdown) => {
+                        crate::http1::serve_draining(
+                            &mut transport,
+                            service.as_ref(),
+                            limits,
+                            shutdown,
+                            config,
+                        )
+                        .await?
+                    }
+                    None => crate::http1::serve(&mut transport, service.as_ref(), limits).await?,
+                },
             }
             transport.shutdown().await
         }
         None => {
             let mut transport = TcpTransport::new(stream);
-            crate::http1::serve(&mut transport, service.as_ref(), limits).await?;
+            match shutdown {
+                Some(shutdown) => {
+                    crate::http1::serve_draining(
+                        &mut transport,
+                        service.as_ref(),
+                        limits,
+                        shutdown,
+                        config,
+                    )
+                    .await?
+                }
+                None => crate::http1::serve(&mut transport, service.as_ref(), limits).await?,
+            }
             transport.shutdown().await
         }
     }

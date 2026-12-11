@@ -2461,6 +2461,9 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "silent-http",
+ "silent-httpd",
+ "silent-io",
  "silent-transform",
 ]
 

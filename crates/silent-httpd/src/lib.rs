@@ -2,12 +2,14 @@
 #![allow(async_fn_in_trait)]
 
 mod dav;
+mod drain;
 pub mod h2;
 mod h3;
 mod h3_server;
 mod http1;
 mod server;
 mod service;
+mod shutdown;
 mod transport;
 mod websocket;
 mod webtransport;
@@ -18,6 +20,9 @@ pub use h3::{Http3Request, Http3Session, OutboundFrame, ServerStreams, SessionEr
 pub use h3_server::{Http3Server, H3_PROTOCOL};
 pub use server::{HttpServer, ServerError};
 pub use service::{Request, Response, Service, WebSocketConfig, WebSocketUpgrade};
+pub use shutdown::{
+    ServerStats, ServerStatsSnapshot, Shutdown, ShutdownConfig, ShutdownSignal, SignalGuard,
+};
 pub use silent_ws::{CloseFrame, Message, WsConfig};
 pub use transport::{TcpTransport, TlsStream, Transport};
 pub use websocket::{EchoService, WebSocketService};
