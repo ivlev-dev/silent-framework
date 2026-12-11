@@ -1,0 +1,15 @@
+[package]
+name = "silent-app-orm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+silent-io.workspace = true
+base64 = "0.22"
+ring = "0.17"
+
+[dev-dependencies]
+ring = "0.17"
+base64 = "0.22"

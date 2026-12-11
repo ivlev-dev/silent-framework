@@ -1,0 +1,166 @@
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use silent_http::{HeaderValue, Method};
+use silent_httpd::Request;
+
+use crate::error::AppError;
+use crate::query::Query;
+use crate::response::deserialize_json;
+use crate::state::StateMap;
+
+#[derive(Clone)]
+pub struct RequestContext {
+    pub request: Request,
+    params: HashMap<String, String>,
+    query: HashMap<String, String>,
+    state: StateMap,
+}
+
+impl RequestContext {
+    pub fn new(
+        request: Request,
+        params: HashMap<String, String>,
+        query: HashMap<String, String>,
+        state: StateMap,
+    ) -> Self {
+        Self {
+            request,
+            params,
+            query,
+            state,
+        }
+    }
+
+    pub fn method(&self) -> &Method {
+        self.request.method()
+    }
+
+    pub fn path(&self) -> &[u8] {
+        self.request.path()
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.request.body
+    }
+
+    pub fn params(&self) -> &HashMap<String, String> {
+        &self.params
+    }
+
+    pub fn query_map(&self) -> &HashMap<String, String> {
+        &self.query
+    }
+
+    pub fn state_map(&self) -> &StateMap {
+        &self.state
+    }
+
+    pub fn set_params(&mut self, params: HashMap<String, String>) {
+        self.params = params;
+    }
+
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.params.get(name).map(String::as_str)
+    }
+
+    pub fn path_param<T>(&self, name: &str) -> Result<T, AppError>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
+        let value = self
+            .param(name)
+            .ok_or_else(|| AppError::bad_request(format!("missing path parameter `{name}`")))?;
+        value.parse().map_err(|error| {
+            AppError::bad_request(format!("invalid path parameter `{name}`: {error}"))
+        })
+    }
+
+    pub fn query_param<T>(&self, name: &str) -> Result<T, AppError>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
+        let value = self
+            .query
+            .get(name)
+            .ok_or_else(|| AppError::bad_request(format!("missing query parameter `{name}`")))?;
+        value.parse().map_err(|error| {
+            AppError::bad_request(format!("invalid query parameter `{name}`: {error}"))
+        })
+    }
+
+    pub fn query_param_opt<T>(&self, name: &str) -> Result<Option<T>, AppError>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
+        match self.query.get(name) {
+            Some(value) => value.parse().map(Some).map_err(|error| {
+                AppError::bad_request(format!("invalid query parameter `{name}`: {error}"))
+            }),
+            None => Ok(None),
+        }
+    }
+
+    pub fn query<T>(&self) -> Result<T, AppError>
+    where
+        T: DeserializeOwned,
+    {
+        Query::from_map(&self.query).map(Query::into_inner)
+    }
+
+    pub fn json<T>(&self) -> Result<T, AppError>
+    where
+        T: DeserializeOwned,
+    {
+        deserialize_json(&self.request.body)
+    }
+
+    pub fn header(&self, name: &str) -> Option<&HeaderValue> {
+        self.request.head.headers.get_str(name)
+    }
+
+    pub fn header_value(&self, name: &str) -> Option<HeaderValue> {
+        self.header(name).cloned()
+    }
+
+    pub fn header_str(&self, name: &str) -> Option<&str> {
+        self.header(name).and_then(|value| value.to_str().ok())
+    }
+
+    pub fn header_param<T>(&self, name: &str) -> Result<T, AppError>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
+        let value = self
+            .header_str(name)
+            .ok_or_else(|| AppError::bad_request(format!("missing header `{name}`")))?;
+        value
+            .parse()
+            .map_err(|error| AppError::bad_request(format!("invalid header `{name}`: {error}")))
+    }
+
+    pub fn state<T>(&self) -> Result<Arc<T>, AppError>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.state.get::<T>().ok_or_else(|| {
+            AppError::internal(format!(
+                "state `{}` is not registered",
+                std::any::type_name::<T>()
+            ))
+        })
+    }
+
+    pub fn state_opt<T>(&self) -> Option<Arc<T>>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.state.get::<T>()
+    }
+}

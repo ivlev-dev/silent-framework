@@ -1,0 +1,119 @@
+use std::fmt;
+
+use silent_http::{HttpError, StatusCode};
+
+use silent_httpd::Response;
+
+#[derive(Debug)]
+pub enum AppError {
+    Status(StatusCode),
+    BadRequest(String),
+    Unauthorized(String),
+    Forbidden(String),
+    NotFound(String),
+    MethodNotAllowed(String),
+    Conflict(String),
+    UnprocessableEntity(String),
+    Internal(String),
+    Custom(Box<Response>),
+}
+
+impl AppError {
+    pub fn status(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::BadRequest(message.into())
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::Unauthorized(message.into())
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::Forbidden(message.into())
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::NotFound(message.into())
+    }
+
+    pub fn method_not_allowed(message: impl Into<String>) -> Self {
+        Self::MethodNotAllowed(message.into())
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        Self::UnprocessableEntity(message.into())
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
+    }
+
+    pub fn custom(response: Response) -> Self {
+        Self::Custom(Box::new(response))
+    }
+
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Status(status) => *status,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_CONTENT,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Custom(response) => response.status,
+        }
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Status(_) | Self::Custom(_) => None,
+            Self::BadRequest(message)
+            | Self::Unauthorized(message)
+            | Self::Forbidden(message)
+            | Self::NotFound(message)
+            | Self::MethodNotAllowed(message)
+            | Self::Conflict(message)
+            | Self::UnprocessableEntity(message)
+            | Self::Internal(message) => Some(message),
+        }
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.message() {
+            Some(message) => write!(formatter, "{}: {message}", self.status_code().as_u16()),
+            None => write!(formatter, "{}", self.status_code().as_u16()),
+        }
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<HttpError> for AppError {
+    fn from(error: HttpError) -> Self {
+        Self::BadRequest(error.message().to_owned())
+    }
+}
+
+impl From<serde_json::Error> for AppError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::BadRequest(error.to_string())
+    }
+}
+
+impl From<StatusCode> for AppError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}

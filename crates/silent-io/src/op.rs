@@ -79,6 +79,11 @@ pub(crate) enum Spec {
         fd: RawFd,
         how: i32,
     },
+    Connect {
+        fd: RawFd,
+        addr: *const libc::sockaddr,
+        len: libc::socklen_t,
+    },
     RecvMsg {
         fd: RawFd,
         msg: *mut libc::msghdr,
@@ -124,6 +129,7 @@ impl Spec {
             Self::Read { fd, .. }
             | Self::Write { fd, .. }
             | Self::Shutdown { fd, .. }
+            | Self::Connect { fd, .. }
             | Self::RecvMsg { fd, .. }
             | Self::SendMsg { fd, .. }
             | Self::WriteFixed { fd, .. }
@@ -138,7 +144,7 @@ impl Spec {
     fn poll_mask(self) -> Option<u32> {
         match self {
             Self::Read { .. } | Self::Shutdown { .. } | Self::RecvMsg { .. } => Some(POLLIN),
-            Self::Write { .. } | Self::SendMsg { .. } => Some(POLLOUT),
+            Self::Write { .. } | Self::SendMsg { .. } | Self::Connect { .. } => Some(POLLOUT),
             Self::WriteFixed { .. } | Self::SendZc { .. } => Some(POLLOUT),
             Self::Timeout { .. }
             | Self::OpenAt { .. }
@@ -168,6 +174,9 @@ impl Spec {
                 .build()
                 .user_data(user_data),
             Self::Shutdown { fd, how } => opcode::Shutdown::new(types::Fd(fd), how)
+                .build()
+                .user_data(user_data),
+            Self::Connect { fd, addr, len } => opcode::Connect::new(types::Fd(fd), addr, len)
                 .build()
                 .user_data(user_data),
             Self::RecvMsg { fd, msg } => opcode::RecvMsg::new(types::Fd(fd), msg)
@@ -328,6 +337,14 @@ impl<'a> IoOp<'a> {
 
     pub(crate) fn shutdown(fd: RawFd, how: i32) -> Result<Self> {
         Self::start(Spec::Shutdown { fd, how }, Phase::Submit)
+    }
+
+    pub(crate) fn connect(
+        fd: RawFd,
+        addr: *const libc::sockaddr,
+        len: libc::socklen_t,
+    ) -> Result<Self> {
+        Self::start(Spec::Connect { fd, addr, len }, Phase::Submit)
     }
 
     pub(crate) fn recv_msg(fd: RawFd, msg: *mut libc::msghdr) -> Result<Self> {

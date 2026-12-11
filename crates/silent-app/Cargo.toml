@@ -1,0 +1,17 @@
+[package]
+name = "silent-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+silent-http.workspace = true
+silent-httpd.workspace = true
+silent-ssr.workspace = true
+silent-app-macros.workspace = true
+
+[dev-dependencies]
+silent-io.workspace = true

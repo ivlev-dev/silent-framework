@@ -1,0 +1,329 @@
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use silent_http::{Method, StatusCode};
+use silent_httpd::{Request, Response, Service};
+
+use crate::context::RequestContext;
+use crate::di::{AppContext, DiError, Injectable};
+use crate::handler::{BoxFuture, Handler, StaticHandler};
+use crate::middleware::{run_chain, Middleware};
+use crate::router::RoutePattern;
+use crate::state::StateMap;
+use crate::url::{join_paths, parse_query};
+
+#[derive(Clone)]
+struct Route {
+    method: Method,
+    pattern: RoutePattern,
+    handler: Arc<dyn Handler>,
+}
+
+impl Route {
+    fn with_prefix(&self, prefix: &str) -> Self {
+        Self {
+            method: self.method.clone(),
+            pattern: self.pattern.with_prefix(prefix),
+            handler: Arc::clone(&self.handler),
+        }
+    }
+}
+
+type Resolved = (u32, HashMap<String, String>, Arc<dyn Handler>);
+
+pub trait Controller {
+    fn register(self, app: App) -> App;
+}
+
+#[derive(Clone)]
+pub struct App {
+    state: StateMap,
+    routes: Vec<Route>,
+    middleware: Vec<Arc<dyn Middleware>>,
+    prefix: String,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            state: StateMap::new(),
+            routes: Vec::new(),
+            middleware: Vec::new(),
+            prefix: "/".to_owned(),
+        }
+    }
+
+    pub fn with_state<T>(mut self, value: T) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
+        self.state.insert(value);
+        self
+    }
+
+    pub fn state_map(&self) -> &StateMap {
+        &self.state
+    }
+
+    pub fn state<T>(&self) -> Option<Arc<T>>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.state.get::<T>()
+    }
+
+    pub fn has_state<T>(&self) -> bool
+    where
+        T: Send + Sync + 'static,
+    {
+        self.state.contains::<T>()
+    }
+
+    pub fn provide<T>(mut self, value: T) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
+        self.state.insert(value);
+        self
+    }
+
+    pub fn provide_arc<T>(mut self, value: Arc<T>) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
+        self.state.insert_arc(value);
+        self
+    }
+
+    pub fn provide_injectable<T>(self) -> Result<Self, DiError>
+    where
+        T: Injectable + Clone + Send + Sync + 'static,
+    {
+        let context = AppContext::from_app(self.clone());
+        let value = <T as Injectable>::inject(&context)?;
+        Ok(self.provide(value))
+    }
+
+    pub fn provide_injectable_arc<T>(self) -> Result<Self, DiError>
+    where
+        T: Injectable + Send + Sync + 'static,
+    {
+        let context = AppContext::from_app(self.clone());
+        let value = <T as Injectable>::inject(&context)?;
+        Ok(self.provide_arc(Arc::new(value)))
+    }
+
+    pub fn context(&self) -> AppContext {
+        AppContext::from_app(self.clone())
+    }
+
+    pub fn route<H>(mut self, method: Method, path: &str, handler: H) -> Self
+    where
+        H: Handler,
+    {
+        let pattern = RoutePattern::new(&join_paths(&self.prefix, path));
+        self.routes.push(Route {
+            method,
+            pattern,
+            handler: Arc::new(handler),
+        });
+        self
+    }
+
+    pub fn get<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler,
+    {
+        self.route(Method::Get, path, handler)
+    }
+
+    pub fn post<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler,
+    {
+        self.route(Method::Post, path, handler)
+    }
+
+    pub fn put<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler,
+    {
+        self.route(Method::Put, path, handler)
+    }
+
+    pub fn delete<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler,
+    {
+        self.route(Method::Delete, path, handler)
+    }
+
+    pub fn patch<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler,
+    {
+        self.route(Method::Patch, path, handler)
+    }
+
+    pub fn options<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler,
+    {
+        self.route(Method::Options, path, handler)
+    }
+
+    pub fn with_middleware<M>(mut self, middleware: M) -> Self
+    where
+        M: Middleware,
+    {
+        self.middleware.push(Arc::new(middleware));
+        self
+    }
+
+    pub fn scope<F>(mut self, prefix: &str, build: F) -> Self
+    where
+        F: FnOnce(App) -> App,
+    {
+        let child = App {
+            state: self.state.clone(),
+            routes: Vec::new(),
+            middleware: Vec::new(),
+            prefix: join_paths(&self.prefix, prefix),
+        };
+        let child = build(child);
+        self.routes.extend(child.routes);
+        self.middleware.extend(child.middleware);
+        self.state.merge(&child.state);
+        self
+    }
+
+    pub fn mount(mut self, prefix: &str, other: App) -> Self {
+        let base = join_paths(&self.prefix, prefix);
+        for route in &other.routes {
+            self.routes.push(route.with_prefix(&base));
+        }
+        self.middleware.extend(other.middleware);
+        self.state.merge(&other.state);
+        self
+    }
+
+    pub fn controller<C>(self, controller: C) -> Self
+    where
+        C: Controller,
+    {
+        controller.register(self)
+    }
+
+    pub fn inject_controller<C>(self) -> Result<Self, DiError>
+    where
+        C: Controller + Injectable,
+    {
+        let context = AppContext::from_app(self.clone());
+        let controller = <C as Injectable>::inject(&context)?;
+        Ok(controller.register(self))
+    }
+
+    pub fn handle(&self, request: Request) -> BoxFuture {
+        self.dispatch(request)
+    }
+
+    fn dispatch(&self, request: Request) -> BoxFuture {
+        let query = parse_query(&request.head.target);
+        let path = String::from_utf8_lossy(request.path()).into_owned();
+        let method = request.method().clone();
+
+        let mut allowed = BTreeSet::new();
+        let mut matched: Option<Resolved> = None;
+
+        for route in &self.routes {
+            if let Some(params) = route.pattern.capture(&path) {
+                allowed.insert(route.method.to_string());
+                if route.method == method {
+                    let score = route.pattern.specificity();
+                    if matched
+                        .as_ref()
+                        .is_none_or(|(current, _, _)| score > *current)
+                    {
+                        matched = Some((score, params, Arc::clone(&route.handler)));
+                    }
+                }
+            }
+        }
+
+        if matched.is_none() && method == Method::Head {
+            for route in &self.routes {
+                if route.method == Method::Get {
+                    if let Some(params) = route.pattern.capture(&path) {
+                        let score = route.pattern.specificity();
+                        if matched
+                            .as_ref()
+                            .is_none_or(|(current, _, _)| score > *current)
+                        {
+                            matched = Some((score, params, Arc::clone(&route.handler)));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_, params, handler)) = matched {
+            return run_chain(
+                self.middleware.clone(),
+                0,
+                handler,
+                RequestContext::new(request, params, query, self.state.clone()),
+            );
+        }
+
+        if allowed.contains("GET") {
+            allowed.insert("HEAD".to_owned());
+        }
+        if !allowed.is_empty() {
+            allowed.insert("OPTIONS".to_owned());
+        }
+        let allow_header = allowed.iter().cloned().collect::<Vec<_>>().join(", ");
+
+        let terminal: Arc<dyn Handler> = if method == Method::Options && !allowed.is_empty() {
+            let mut response = Response::empty(StatusCode::NO_CONTENT);
+            if !allow_header.is_empty() {
+                let _ = response.headers.append_str("allow", &allow_header);
+            }
+            Arc::new(StaticHandler(response))
+        } else if !allowed.is_empty() {
+            let mut response =
+                Response::text("method not allowed").status(StatusCode::METHOD_NOT_ALLOWED);
+            if !allow_header.is_empty() {
+                let _ = response.headers.append_str("allow", &allow_header);
+            }
+            Arc::new(StaticHandler(response))
+        } else {
+            Arc::new(StaticHandler(Response::not_found()))
+        };
+
+        run_chain(
+            self.middleware.clone(),
+            0,
+            terminal,
+            RequestContext::new(request, HashMap::new(), query, self.state.clone()),
+        )
+    }
+}
+
+impl Service for App {
+    async fn call(&self, request: Request) -> Response {
+        let is_head = matches!(request.method(), Method::Head);
+        let mut response = self.dispatch(request).await;
+        if is_head {
+            response.body = Bytes::new();
+            response.headers.remove_str("content-length");
+        }
+        response
+    }
+}

@@ -3,8 +3,10 @@ use std::fmt;
 use std::net::{Shutdown as StdShutdown, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::rc::Rc;
+use std::time::Duration;
 
 use bytes::BufMut;
+use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::error::{Error, Result};
 use crate::op::IoOp;
@@ -24,6 +26,40 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
+    /// Устанавливает TCP-соединение с `address` через `io_uring`.
+    ///
+    /// Сокет создаётся неблокирующим; `EINPROGRESS`/`EAGAIN` обрабатываются
+    /// ожиданием готовности к записи и повторной попыткой `connect`. Future
+    /// отменяема: при дропе ожидающая операция снимается с кольца.
+    pub async fn connect(address: SocketAddr) -> Result<Self> {
+        Self::connect_inner(address, None).await
+    }
+
+    /// Как [`TcpStream::connect`], но с ограничением времени ожидания.
+    pub async fn connect_timeout(address: SocketAddr, timeout: Duration) -> Result<Self> {
+        Self::connect_inner(address, Some(timeout)).await
+    }
+
+    async fn connect_inner(address: SocketAddr, timeout: Option<Duration>) -> Result<Self> {
+        let domain = if address.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        let fd: OwnedFd = socket.into();
+        let raw = fd.as_raw_fd();
+        let (storage, len) = addr::to_storage(address);
+        let pointer = (&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr>();
+        let future = async { IoOp::connect(raw, pointer, len)?.await };
+        match timeout {
+            Some(duration) => crate::time::timeout(duration, future).await??,
+            None => future.await?,
+        };
+        Self::from_owned(fd)
+    }
+
     pub(crate) fn from_owned(fd: OwnedFd) -> Result<Self> {
         addr::set_nonblocking(fd.as_raw_fd())?;
         addr::set_nodelay(fd.as_raw_fd())?;

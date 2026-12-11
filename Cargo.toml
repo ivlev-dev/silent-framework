@@ -15,6 +15,11 @@ members = [
   "crates/silent-webtransport",
   "crates/silent-httpd",
   "crates/silent-bench",
+  "crates/silent-app",
+  "crates/silent-app-macros",
+  "crates/silent-app-orm",
+  "crates/silent-app-events",
+  "crates/silent-ssr",
 ]
 resolver = "2"
 
@@ -57,6 +62,11 @@ silent-ws = { path = "crates/silent-ws" }
 silent-dav = { path = "crates/silent-dav" }
 silent-webtransport = { path = "crates/silent-webtransport" }
 silent-httpd = { path = "crates/silent-httpd" }
+silent-app = { path = "crates/silent-app" }
+silent-app-macros = { path = "crates/silent-app-macros" }
+silent-app-orm = { path = "crates/silent-app-orm" }
+silent-app-events = { path = "crates/silent-app-events" }
+silent-ssr = { path = "crates/silent-ssr" }
 
 [profile.release]
 lto = "thin"

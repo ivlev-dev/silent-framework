@@ -2176,6 +2176,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "silent-app"
+version = "0.14.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "serde_json",
+ "silent-app-macros",
+ "silent-http",
+ "silent-httpd",
+ "silent-io",
+ "silent-ssr",
+]
+
+[[package]]
+name = "silent-app-events"
+version = "0.14.0"
+
+[[package]]
+name = "silent-app-macros"
+version = "0.14.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "silent-app-orm"
+version = "0.14.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "silent-io",
+]
+
+[[package]]
 name = "silent-bench"
 version = "0.14.0"
 dependencies = [
@@ -2291,6 +2328,10 @@ dependencies = [
  "ring",
  "rustls",
 ]
+
+[[package]]
+name = "silent-ssr"
+version = "0.14.0"
 
 [[package]]
 name = "silent-tls"
