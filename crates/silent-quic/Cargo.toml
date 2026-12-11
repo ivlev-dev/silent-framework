@@ -1,0 +1,17 @@
+[package]
+name = "silent-quic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+ring = "0.17"
+rustls.workspace = true
+
+[dev-dependencies]
+rcgen = "0.14"
+
+[features]
+default = ["datagram"]
+datagram = []

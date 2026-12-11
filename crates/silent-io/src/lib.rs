@@ -1,0 +1,24 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("silent-io поддерживает только Linux");
+
+mod addr;
+mod error;
+mod op;
+mod reactor;
+mod runtime;
+mod slab;
+mod tcp;
+mod time;
+mod udp;
+mod waker;
+
+pub use error::{Error, Result};
+pub use runtime::{block_on, spawn, JoinHandle, Runtime};
+pub use std::net::Shutdown;
+pub use tcp::{TcpListener, TcpStream};
+pub use time::{sleep, timeout, Sleep};
+pub use udp::UdpSocket;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

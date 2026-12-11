@@ -1,0 +1,10 @@
+[package]
+name = "silent-webtransport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+silent-h3.workspace = true
+silent-quic.workspace = true

@@ -1,5 +1,21 @@
 [workspace]
-members = ["crates/silent-transform", "crates/silent-node", "crates/silent-protocol", "crates/silent-protocol-macros"]
+members = [
+  "crates/silent-transform",
+  "crates/silent-node",
+  "crates/silent-protocol",
+  "crates/silent-protocol-macros",
+  "crates/silent-io",
+  "crates/silent-http",
+  "crates/silent-hpack",
+  "crates/silent-tls",
+  "crates/silent-quic",
+  "crates/silent-h3",
+  "crates/silent-ws",
+  "crates/silent-dav",
+  "crates/silent-webtransport",
+  "crates/silent-httpd",
+  "crates/silent-bench",
+]
 resolver = "2"
 
 [workspace.package]
@@ -23,6 +39,24 @@ napi = { version = "3", default-features = false, features = ["napi8", "serde-js
 napi-derive = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+bytes = "1"
+libc = "0.2"
+io-uring = "0.7.17"
+socket2 = { version = "0.6", features = ["all"] }
+io-lifetimes = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+quick-xml = "0.42"
+silent-io = { path = "crates/silent-io" }
+silent-http = { path = "crates/silent-http" }
+silent-hpack = { path = "crates/silent-hpack" }
+silent-tls = { path = "crates/silent-tls" }
+silent-quic = { path = "crates/silent-quic" }
+silent-h3 = { path = "crates/silent-h3" }
+silent-ws = { path = "crates/silent-ws" }
+silent-dav = { path = "crates/silent-dav" }
+silent-webtransport = { path = "crates/silent-webtransport" }
+silent-httpd = { path = "crates/silent-httpd" }
 
 [profile.release]
 lto = "thin"

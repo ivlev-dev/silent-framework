@@ -1,0 +1,27 @@
+#![forbid(unsafe_code)]
+#![allow(async_fn_in_trait)]
+
+pub mod h2;
+mod h3;
+mod h3_server;
+mod http1;
+mod server;
+mod service;
+mod transport;
+mod websocket;
+mod webtransport;
+
+pub use h2::{select_protocol, Protocol};
+pub use h3::{Http3Request, Http3Session, OutboundFrame, ServerStreams, SessionError};
+pub use h3_server::{Http3Server, H3_PROTOCOL};
+pub use server::{HttpServer, ServerError};
+pub use service::{Request, Response, Service, WebSocketConfig, WebSocketUpgrade};
+pub use silent_ws::{CloseFrame, Message, WsConfig};
+pub use transport::{TcpTransport, TlsStream, Transport};
+pub use websocket::{EchoService, WebSocketService};
+pub use webtransport::{
+    OriginPolicy, StreamReset, WebTransportConfig, WebTransportEcho, WebTransportLimits,
+    WebTransportService,
+};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

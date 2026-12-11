@@ -1,0 +1,20 @@
+[package]
+name = "silent-httpd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+silent-io.workspace = true
+silent-http.workspace = true
+silent-hpack.workspace = true
+silent-tls.workspace = true
+silent-ws.workspace = true
+silent-quic.workspace = true
+silent-h3.workspace = true
+silent-webtransport.workspace = true
+
+[dev-dependencies]
+rcgen = "0.14"
+rustls.workspace = true

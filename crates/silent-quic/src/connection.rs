@@ -1,0 +1,2467 @@
+//! Sans-io QUIC connection и handshake (RFC 9000, RFC 9001).
+
+use crate::cid::ConnectionId;
+use crate::crypto::{InitialKeys, PacketProtector, Side};
+use crate::error::{Error, Result};
+use crate::frame::{
+    AckFrame, AckRange, ConnectionCloseFrame, CryptoFrame, Direction, Frame, Limits,
+    MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame, StopSendingFrame,
+    StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
+};
+use crate::header::{
+    Header, LongHeader, LongHeaderKind, PacketLayout, PacketType, ShortHeader, QUIC_VERSION_1,
+};
+use crate::packet_number;
+use crate::stream::{Stream, StreamId, StreamWrite, MAX_SEND_BUFFER};
+use crate::tls::{self, Level};
+use crate::transport_params::TransportParameters;
+use crate::varint;
+use bytes::Bytes;
+use rustls::pki_types::ServerName;
+use rustls::quic;
+use rustls::{ClientConfig, ServerConfig};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const MAX_DATAGRAM_SIZE: usize = 1200;
+pub const MAX_CRYPTO_CHUNK: usize = 1000;
+pub const DEFAULT_PTO: Duration = Duration::from_millis(300);
+const TAG_LEN: usize = 16;
+const MAX_BUFFERED_CRYPTO: usize = 1024;
+const MIN_ONE_RTT_PAYLOAD: usize = 32;
+#[cfg(feature = "datagram")]
+const MAX_DATAGRAM_QUEUE: usize = 64;
+#[cfg(feature = "datagram")]
+const MAX_DATAGRAM_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Client,
+    Server,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Initial,
+    Handshake,
+    Established,
+    Closing,
+    Draining,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionEvent {
+    StreamOpened { id: StreamId, direction: Direction },
+    StreamReadable(StreamId),
+    StreamWritable(StreamId),
+    StreamFinished(StreamId),
+    StreamReset { id: StreamId, code: u64 },
+    StopSending { id: StreamId, code: u64 },
+    StreamsAvailable { direction: Direction },
+    Datagram,
+}
+
+pub struct Connection {
+    role: Role,
+    state: State,
+    local_cid: ConnectionId,
+    remote_cid: Option<ConnectionId>,
+    local_parameters: TransportParameters,
+    peer_parameters: Option<TransportParameters>,
+    tls: tls::Session,
+    initial_local: PacketProtector,
+    initial_remote: PacketProtector,
+    handshake_keys: Option<quic::Keys>,
+    one_rtt_keys: Option<quic::Keys>,
+    packet_number: [u64; 3],
+    largest_acked: [Option<u64>; 3],
+    largest_received: [Option<u64>; 3],
+    received: [BTreeSet<u64>; 3],
+    ack_pending: [bool; 3],
+    crypto_send: [Vec<u8>; 3],
+    crypto_sent: [usize; 3],
+    crypto_recv: [CryptoStream; 3],
+    handshake_done_pending: bool,
+    pending_close: Option<(Level, ConnectionCloseFrame)>,
+    peer_close: Option<ConnectionCloseFrame>,
+    probe_pending: Option<Level>,
+    last_sent: Option<Level>,
+    pto: Option<Instant>,
+    streams: BTreeMap<StreamId, Stream>,
+    next_bidi: u64,
+    next_uni: u64,
+    peer_max_streams_bidi: u64,
+    peer_max_streams_uni: u64,
+    local_max_streams_bidi: u64,
+    local_max_streams_uni: u64,
+    send_max_data: u64,
+    send_offset_total: u64,
+    recv_max_data: u64,
+    recv_data_total: u64,
+    recv_read_total: u64,
+    recv_window: u64,
+    pending_max_data: Option<u64>,
+    pending_max_streams: [Option<u64>; 2],
+    pending_max_stream_data: BTreeMap<StreamId, u64>,
+    pending_data_blocked: Option<u64>,
+    pending_stream_data_blocked: BTreeMap<StreamId, u64>,
+    pending_streams_blocked: [Option<u64>; 2],
+    events: VecDeque<ConnectionEvent>,
+    accept_bidi: VecDeque<StreamId>,
+    accept_uni: VecDeque<StreamId>,
+    send_datagrams: VecDeque<Vec<u8>>,
+    #[cfg(feature = "datagram")]
+    recv_datagrams: VecDeque<Vec<u8>>,
+    dropped_datagrams: u64,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Connection")
+            .field("role", &self.role)
+            .field("state", &self.state)
+            .field("alpn", &self.alpn_protocol())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connection {
+    pub fn new_client(
+        config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+        local_cid: ConnectionId,
+        initial_dcid: ConnectionId,
+        mut parameters: TransportParameters,
+    ) -> Result<Self> {
+        parameters.initial_source_connection_id = Some(local_cid);
+        let tls = tls::Session::client(config, server_name, &parameters)?;
+        let mut connection = Self::new(
+            Role::Client,
+            tls,
+            local_cid,
+            Some(initial_dcid),
+            initial_dcid,
+            parameters,
+        )?;
+        connection.pump_tls()?;
+        Ok(connection)
+    }
+
+    pub fn new_server(
+        config: Arc<ServerConfig>,
+        local_cid: ConnectionId,
+        initial_dcid: ConnectionId,
+        mut parameters: TransportParameters,
+    ) -> Result<Self> {
+        parameters.initial_source_connection_id = Some(local_cid);
+        parameters.original_destination_connection_id = Some(initial_dcid);
+        let tls = tls::Session::server(config, &parameters)?;
+        Self::new(Role::Server, tls, local_cid, None, initial_dcid, parameters)
+    }
+
+    fn new(
+        role: Role,
+        tls: tls::Session,
+        local_cid: ConnectionId,
+        remote_cid: Option<ConnectionId>,
+        initial_dcid: ConnectionId,
+        parameters: TransportParameters,
+    ) -> Result<Self> {
+        let keys = InitialKeys::derive(initial_dcid.as_slice())?;
+        let (local_side, remote_side) = match role {
+            Role::Client => (Side::Client, Side::Server),
+            Role::Server => (Side::Server, Side::Client),
+        };
+        let local_max_streams_bidi = parameters.initial_max_streams_bidi.unwrap_or(0);
+        let local_max_streams_uni = parameters.initial_max_streams_uni.unwrap_or(0);
+        let recv_max_data = parameters.initial_max_data.unwrap_or(0);
+        Ok(Self {
+            role,
+            state: State::Initial,
+            local_cid,
+            remote_cid,
+            local_parameters: parameters,
+            peer_parameters: None,
+            tls,
+            initial_local: PacketProtector::new(keys.get(local_side))?,
+            initial_remote: PacketProtector::new(keys.get(remote_side))?,
+            handshake_keys: None,
+            one_rtt_keys: None,
+            packet_number: [0; 3],
+            largest_acked: [None; 3],
+            largest_received: [None; 3],
+            received: [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()],
+            ack_pending: [false; 3],
+            crypto_send: [Vec::new(), Vec::new(), Vec::new()],
+            crypto_sent: [0; 3],
+            crypto_recv: [
+                CryptoStream::default(),
+                CryptoStream::default(),
+                CryptoStream::default(),
+            ],
+            handshake_done_pending: false,
+            pending_close: None,
+            peer_close: None,
+            probe_pending: None,
+            last_sent: None,
+            pto: None,
+            streams: BTreeMap::new(),
+            next_bidi: 0,
+            next_uni: 0,
+            peer_max_streams_bidi: 0,
+            peer_max_streams_uni: 0,
+            local_max_streams_bidi,
+            local_max_streams_uni,
+            send_max_data: 0,
+            send_offset_total: 0,
+            recv_max_data,
+            recv_data_total: 0,
+            recv_read_total: 0,
+            recv_window: recv_max_data,
+            pending_max_data: None,
+            pending_max_streams: [None, None],
+            pending_max_stream_data: BTreeMap::new(),
+            pending_data_blocked: None,
+            pending_stream_data_blocked: BTreeMap::new(),
+            pending_streams_blocked: [None, None],
+            events: VecDeque::new(),
+            accept_bidi: VecDeque::new(),
+            accept_uni: VecDeque::new(),
+            send_datagrams: VecDeque::new(),
+            #[cfg(feature = "datagram")]
+            recv_datagrams: VecDeque::new(),
+            dropped_datagrams: 0,
+        })
+    }
+
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    pub const fn state(&self) -> State {
+        self.state
+    }
+
+    pub const fn local_cid(&self) -> ConnectionId {
+        self.local_cid
+    }
+
+    pub const fn remote_cid(&self) -> Option<ConnectionId> {
+        self.remote_cid
+    }
+
+    pub const fn local_parameters(&self) -> &TransportParameters {
+        &self.local_parameters
+    }
+
+    pub const fn peer_parameters(&self) -> Option<&TransportParameters> {
+        self.peer_parameters.as_ref()
+    }
+
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.tls.alpn_protocol()
+    }
+
+    pub const fn peer_close(&self) -> Option<&ConnectionCloseFrame> {
+        self.peer_close.as_ref()
+    }
+
+    pub fn poll_event(&mut self) -> Option<ConnectionEvent> {
+        self.events.pop_front()
+    }
+
+    pub fn open_bidi(&mut self) -> Result<StreamId> {
+        self.open_stream(Direction::Bidi)
+    }
+
+    pub fn open_uni(&mut self) -> Result<StreamId> {
+        self.open_stream(Direction::Uni)
+    }
+
+    pub fn accept_bidi(&mut self) -> Option<StreamId> {
+        self.accept_bidi.pop_front()
+    }
+
+    pub fn accept_uni(&mut self) -> Option<StreamId> {
+        self.accept_uni.pop_front()
+    }
+
+    pub fn stream(&self, id: StreamId) -> Option<&Stream> {
+        self.streams.get(&id)
+    }
+
+    pub fn stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    pub const fn send_window(&self) -> u64 {
+        self.send_max_data.saturating_sub(self.send_offset_total)
+    }
+
+    pub const fn recv_window(&self) -> u64 {
+        self.recv_max_data.saturating_sub(self.recv_data_total)
+    }
+
+    pub const fn dropped_datagrams(&self) -> u64 {
+        self.dropped_datagrams
+    }
+
+    pub fn write_stream(&mut self, id: StreamId, data: &[u8], fin: bool) -> Result<StreamWrite> {
+        let connection_credit = self.send_window();
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or(Error::InvalidStream(id.raw()))?;
+        let send = stream.send.as_mut().ok_or(Error::StreamNotWritable)?;
+        let result = send.write(data, fin, connection_credit);
+        self.send_offset_total += result.accepted as u64;
+        if result.blocked {
+            if send.max_data <= send.offset {
+                self.pending_stream_data_blocked.insert(id, send.max_data);
+            }
+            if connection_credit == 0 {
+                self.pending_data_blocked = Some(self.send_max_data);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn read_stream(&mut self, id: StreamId, buf: &mut [u8]) -> Result<(usize, bool)> {
+        let (len, finished) = {
+            let stream = self
+                .streams
+                .get_mut(&id)
+                .ok_or(Error::InvalidStream(id.raw()))?;
+            let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
+            if let Some(code) = recv.reset {
+                return Err(Error::StreamReset(code));
+            }
+            let len = recv.read(buf);
+            (len, recv.is_finished())
+        };
+        if len == 0 && !finished {
+            return Ok((0, false));
+        }
+        self.recv_read_total += len as u64;
+        if self.recv_max_data.saturating_sub(self.recv_data_total) < self.recv_window / 2 {
+            let limit = self
+                .recv_data_total
+                .max(self.recv_read_total.saturating_add(self.recv_window));
+            if limit > self.recv_max_data {
+                self.recv_max_data = limit;
+                self.pending_max_data = Some(limit);
+            }
+        }
+        let mut readable_left = false;
+        if let Some(stream) = self.streams.get_mut(&id) {
+            if let Some(recv) = stream.recv.as_mut() {
+                if let Some(limit) = recv.grant() {
+                    self.pending_max_stream_data.insert(id, limit);
+                }
+                readable_left = recv.available() > 0;
+                if finished && !recv.fin_emitted {
+                    recv.fin_emitted = true;
+                    self.events.push_back(ConnectionEvent::StreamFinished(id));
+                }
+            }
+        }
+        if readable_left {
+            self.events.push_back(ConnectionEvent::StreamReadable(id));
+        }
+        if finished {
+            self.maybe_release_stream_credit(id);
+        }
+        Ok((len, finished))
+    }
+
+    pub fn reset_stream(&mut self, id: StreamId, code: u64) -> Result<()> {
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or(Error::InvalidStream(id.raw()))?;
+        let send = stream.send.as_mut().ok_or(Error::StreamNotWritable)?;
+        if send.fin_sent || send.reset_sent {
+            return Ok(());
+        }
+        send.reset = Some(code);
+        send.reset_sent = false;
+        send.buffer.clear();
+        Ok(())
+    }
+
+    pub fn stop_sending(&mut self, id: StreamId, code: u64) -> Result<()> {
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or(Error::InvalidStream(id.raw()))?;
+        let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
+        if recv.reset.is_some() || recv.is_finished() {
+            return Ok(());
+        }
+        recv.stop(code);
+        self.maybe_release_stream_credit(id);
+        Ok(())
+    }
+
+    #[cfg(feature = "datagram")]
+    pub fn send_datagram(&mut self, data: &[u8]) -> Result<()> {
+        if self.state != State::Established {
+            return Err(Error::InvalidState("датаграммы доступны в Established"));
+        }
+        let max_frame_size = self
+            .peer_parameters
+            .as_ref()
+            .and_then(|parameters| parameters.max_datagram_frame_size)
+            .unwrap_or(0);
+        let encoded = 1 + varint::encoded_len(data.len() as u64) + data.len();
+        if max_frame_size == 0 {
+            return Err(Error::DatagramNotSupported);
+        }
+        if encoded as u64 > max_frame_size || encoded > self.max_payload_size() {
+            return Err(Error::DatagramTooLarge);
+        }
+        let queued: usize = self.send_datagrams.iter().map(Vec::len).sum();
+        if self.send_datagrams.len() >= MAX_DATAGRAM_QUEUE
+            || queued.saturating_add(data.len()) > MAX_DATAGRAM_BYTES
+        {
+            return Err(Error::DatagramQueueFull);
+        }
+        self.send_datagrams.push_back(data.to_vec());
+        Ok(())
+    }
+
+    #[cfg(not(feature = "datagram"))]
+    pub fn send_datagram(&mut self, _data: &[u8]) -> Result<()> {
+        Err(Error::DatagramNotSupported)
+    }
+
+    #[cfg(feature = "datagram")]
+    pub fn recv_datagram(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+        let Some(datagram) = self.recv_datagrams.pop_front() else {
+            return Ok(None);
+        };
+        if datagram.len() > buf.len() {
+            return Err(Error::DatagramTooLarge);
+        }
+        buf[..datagram.len()].copy_from_slice(&datagram);
+        Ok(Some(datagram.len()))
+    }
+
+    #[cfg(not(feature = "datagram"))]
+    pub fn recv_datagram(&mut self, _buf: &mut [u8]) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
+    pub fn receive(&mut self, datagram: &[u8]) -> Result<()> {
+        if self.state == State::Draining {
+            return Ok(());
+        }
+        let mut datagram = datagram.to_vec();
+        let mut offset = 0;
+        while offset < datagram.len() {
+            let packet_len = match packet_length(&datagram[offset..], self.local_cid.len())? {
+                Some(length) => length,
+                None => break,
+            };
+            let end = offset
+                .checked_add(packet_len)
+                .ok_or(Error::LengthExceedsPacket)?;
+            if packet_len == 0 || end > datagram.len() {
+                return Err(Error::LengthExceedsPacket);
+            }
+            self.process_packet(&mut datagram[offset..end])?;
+            offset = end;
+            if self.state == State::Draining {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn poll_transmit(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.state == State::Draining {
+            return Ok(None);
+        }
+        let Some(level) = self.next_level() else {
+            return Ok(None);
+        };
+        let (payload, ack_eliciting) = self.build_payload(level)?;
+        if payload.is_empty() {
+            return Ok(None);
+        }
+        let closing = self.state == State::Closing;
+        let packet = self.build_packet(level, payload)?;
+        if closing && self.pending_close.is_none() {
+            self.state = State::Draining;
+        }
+        if ack_eliciting {
+            self.pto = Some(Instant::now() + DEFAULT_PTO);
+            self.last_sent = Some(level);
+        }
+        Ok(Some(packet))
+    }
+
+    pub fn timeout(&self) -> Option<Instant> {
+        self.pto
+    }
+
+    pub fn on_timeout(&mut self, now: Instant) {
+        if matches!(self.state, State::Closing | State::Draining) {
+            self.pto = None;
+            return;
+        }
+        if matches!(self.pto, Some(deadline) if now >= deadline) {
+            self.pto = None;
+            self.probe_pending = self.last_sent;
+        }
+    }
+
+    pub fn close(&mut self, error_code: u64, reason: impl Into<Vec<u8>>) {
+        let level = if self.one_rtt_keys.is_some() {
+            Level::OneRtt
+        } else if self.handshake_keys.is_some() {
+            Level::Handshake
+        } else {
+            Level::Initial
+        };
+        self.pending_close = Some((
+            level,
+            ConnectionCloseFrame {
+                error_code,
+                frame_type: Some(0),
+                reason: Bytes::from(reason.into()),
+            },
+        ));
+        self.state = State::Closing;
+    }
+
+    fn open_stream(&mut self, direction: Direction) -> Result<StreamId> {
+        if self.state != State::Established {
+            return Err(Error::InvalidState("потоки доступны только в Established"));
+        }
+        let limit = match direction {
+            Direction::Bidi => self.peer_max_streams_bidi,
+            Direction::Uni => self.peer_max_streams_uni,
+        };
+        let next = match direction {
+            Direction::Bidi => self.next_bidi,
+            Direction::Uni => self.next_uni,
+        };
+        if next >= limit {
+            self.pending_streams_blocked[direction_index(direction)] = Some(limit);
+            return Err(Error::StreamsExhausted);
+        }
+        let index = next;
+        match direction {
+            Direction::Bidi => self.next_bidi = index + 1,
+            Direction::Uni => self.next_uni = index + 1,
+        }
+        let id = StreamId::new(self.role, direction, index)?;
+        let send_limit = Some(self.send_stream_limit(id));
+        let recv_limit = match direction {
+            Direction::Bidi => Some(self.recv_stream_limit(id)),
+            Direction::Uni => None,
+        };
+        self.streams
+            .insert(id, Stream::new(id, send_limit, recv_limit));
+        Ok(id)
+    }
+
+    fn send_stream_limit(&self, id: StreamId) -> u64 {
+        let Some(parameters) = self.peer_parameters.as_ref() else {
+            return 0;
+        };
+        match (id.direction(), id.is_local(self.role)) {
+            (Direction::Uni, _) => parameters.initial_max_stream_data_uni.unwrap_or(0),
+            (Direction::Bidi, true) => parameters.initial_max_stream_data_bidi_remote.unwrap_or(0),
+            (Direction::Bidi, false) => parameters.initial_max_stream_data_bidi_local.unwrap_or(0),
+        }
+    }
+
+    fn recv_stream_limit(&self, id: StreamId) -> u64 {
+        match (id.direction(), id.is_local(self.role)) {
+            (Direction::Uni, _) => self
+                .local_parameters
+                .initial_max_stream_data_uni
+                .unwrap_or(0),
+            (Direction::Bidi, true) => self
+                .local_parameters
+                .initial_max_stream_data_bidi_local
+                .unwrap_or(0),
+            (Direction::Bidi, false) => self
+                .local_parameters
+                .initial_max_stream_data_bidi_remote
+                .unwrap_or(0),
+        }
+    }
+
+    fn ensure_stream(&mut self, id: StreamId) -> Result<()> {
+        if self.streams.contains_key(&id) {
+            return Ok(());
+        }
+        if id.initiator() == self.role {
+            return Err(Error::InvalidStream(id.raw()));
+        }
+        let index = id.index();
+        let (send, recv) = match id.direction() {
+            Direction::Bidi => {
+                if index >= self.local_max_streams_bidi {
+                    return Err(Error::StreamsExhausted);
+                }
+                (
+                    Some(self.send_stream_limit(id)),
+                    Some(self.recv_stream_limit(id)),
+                )
+            }
+            Direction::Uni => {
+                if index >= self.local_max_streams_uni {
+                    return Err(Error::StreamsExhausted);
+                }
+                (None, Some(self.recv_stream_limit(id)))
+            }
+        };
+        self.streams.insert(id, Stream::new(id, send, recv));
+        let direction = id.direction();
+        match direction {
+            Direction::Bidi => self.accept_bidi.push_back(id),
+            Direction::Uni => self.accept_uni.push_back(id),
+        }
+        self.events
+            .push_back(ConnectionEvent::StreamOpened { id, direction });
+        Ok(())
+    }
+
+    fn maybe_release_stream_credit(&mut self, id: StreamId) {
+        let peer = match self.role {
+            Role::Client => Role::Server,
+            Role::Server => Role::Client,
+        };
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if id.initiator() != peer || stream.credit_granted || !stream.is_closed() {
+            return;
+        }
+        stream.credit_granted = true;
+        match id.direction() {
+            Direction::Bidi => {
+                self.local_max_streams_bidi = self.local_max_streams_bidi.saturating_add(1);
+                self.pending_max_streams[0] = Some(self.local_max_streams_bidi);
+            }
+            Direction::Uni => {
+                self.local_max_streams_uni = self.local_max_streams_uni.saturating_add(1);
+                self.pending_max_streams[1] = Some(self.local_max_streams_uni);
+            }
+        }
+    }
+
+    fn notify_writable(&mut self) {
+        let connection_credit = self.send_window();
+        let ids: Vec<StreamId> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| {
+                stream
+                    .send
+                    .as_ref()
+                    .is_some_and(|send| send.write_blocked && send.can_write(connection_credit))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(send) = self
+                .streams
+                .get_mut(&id)
+                .and_then(|stream| stream.send.as_mut())
+            {
+                send.write_blocked = false;
+            }
+            self.events.push_back(ConnectionEvent::StreamWritable(id));
+        }
+    }
+
+    fn on_stream_frame(&mut self, frame: StreamFrame) -> Result<()> {
+        let id = StreamId::from_raw(frame.stream_id);
+        if id.direction() == Direction::Uni && id.is_local(self.role) {
+            return Err(Error::InvalidState("STREAM на локальном uni-потоке"));
+        }
+        self.ensure_stream(id)?;
+        let (readable, finished) = {
+            let stream = self
+                .streams
+                .get_mut(&id)
+                .ok_or(Error::InvalidStream(id.raw()))?;
+            let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
+            if recv.stop_sent || recv.reset.is_some() {
+                return Ok(());
+            }
+            let old_highest = recv.highest;
+            let outcome = recv.receive(frame.offset, &frame.data, frame.fin)?;
+            let delta = outcome.highest.saturating_sub(old_highest);
+            let total = self
+                .recv_data_total
+                .checked_add(delta)
+                .ok_or(Error::FlowControl("переполнение MAX_DATA"))?;
+            if total > self.recv_max_data {
+                return Err(Error::FlowControl("превышен MAX_DATA"));
+            }
+            self.recv_data_total = total;
+            let finished = recv.is_finished() && !recv.fin_emitted;
+            if finished {
+                recv.fin_emitted = true;
+            }
+            (outcome.readable, finished)
+        };
+        if readable {
+            self.events.push_back(ConnectionEvent::StreamReadable(id));
+        }
+        if finished {
+            self.events.push_back(ConnectionEvent::StreamFinished(id));
+            self.maybe_release_stream_credit(id);
+        }
+        Ok(())
+    }
+
+    fn on_max_data(&mut self, value: u64) {
+        if value <= self.send_max_data {
+            return;
+        }
+        self.send_max_data = value;
+        self.notify_writable();
+    }
+
+    fn on_max_stream_data(&mut self, frame: MaxStreamDataFrame) -> Result<()> {
+        let id = StreamId::from_raw(frame.stream_id);
+        self.ensure_stream(id)?;
+        let connection_credit = self.send_window();
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or(Error::InvalidStream(id.raw()))?;
+        let send = stream.send.as_mut().ok_or(Error::StreamNotWritable)?;
+        if frame.maximum_data > send.max_data {
+            send.max_data = frame.maximum_data;
+        }
+        if send.write_blocked && send.can_write(connection_credit) {
+            send.write_blocked = false;
+            self.events.push_back(ConnectionEvent::StreamWritable(id));
+        }
+        Ok(())
+    }
+
+    fn on_max_streams(&mut self, frame: MaxStreamsFrame) {
+        let slot = match frame.direction {
+            Direction::Bidi => &mut self.peer_max_streams_bidi,
+            Direction::Uni => &mut self.peer_max_streams_uni,
+        };
+        if frame.maximum_streams > *slot {
+            *slot = frame.maximum_streams;
+        }
+        self.events.push_back(ConnectionEvent::StreamsAvailable {
+            direction: frame.direction,
+        });
+    }
+
+    fn on_reset_stream(&mut self, frame: ResetStreamFrame) -> Result<()> {
+        let id = StreamId::from_raw(frame.stream_id);
+        if id.direction() == Direction::Uni && id.is_local(self.role) {
+            return Err(Error::InvalidState("RESET_STREAM на локальном uni-потоке"));
+        }
+        self.ensure_stream(id)?;
+        let delta = {
+            let stream = self
+                .streams
+                .get_mut(&id)
+                .ok_or(Error::InvalidStream(id.raw()))?;
+            let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
+            if recv.reset.is_some() {
+                return Ok(());
+            }
+            let old_highest = recv.highest;
+            recv.reset_received(frame.application_error_code, frame.final_size)?;
+            recv.highest.saturating_sub(old_highest)
+        };
+        let total = self
+            .recv_data_total
+            .checked_add(delta)
+            .ok_or(Error::FlowControl("переполнение MAX_DATA"))?;
+        if total > self.recv_max_data {
+            return Err(Error::FlowControl("превышен MAX_DATA"));
+        }
+        self.recv_data_total = total;
+        self.events.push_back(ConnectionEvent::StreamReset {
+            id,
+            code: frame.application_error_code,
+        });
+        self.maybe_release_stream_credit(id);
+        Ok(())
+    }
+
+    fn on_stop_sending(&mut self, frame: StopSendingFrame) -> Result<()> {
+        let id = StreamId::from_raw(frame.stream_id);
+        if id.direction() == Direction::Uni && !id.is_local(self.role) {
+            return Err(Error::InvalidState("STOP_SENDING на чужом uni-потоке"));
+        }
+        self.ensure_stream(id)?;
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or(Error::InvalidStream(id.raw()))?;
+        let send = stream.send.as_mut().ok_or(Error::StreamNotWritable)?;
+        if send.stop.is_some() {
+            return Ok(());
+        }
+        send.stop = Some(frame.application_error_code);
+        if !send.fin_sent {
+            send.reset = Some(frame.application_error_code);
+            send.reset_sent = false;
+            send.buffer.clear();
+        }
+        self.events.push_back(ConnectionEvent::StopSending {
+            id,
+            code: frame.application_error_code,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "datagram")]
+    fn on_datagram(&mut self, frame: crate::frame::DatagramFrame) -> Result<()> {
+        let limit = self.local_parameters.max_datagram_frame_size.unwrap_or(0);
+        let encoded =
+            1 + if frame.has_length {
+                varint::encoded_len(frame.data.len() as u64)
+            } else {
+                0
+            } + frame.data.len();
+        if limit == 0 || encoded as u64 > limit {
+            return Err(Error::DatagramTooLarge);
+        }
+        if self.recv_datagrams.len() >= MAX_DATAGRAM_QUEUE {
+            self.recv_datagrams.pop_front();
+            self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
+        }
+        self.recv_datagrams.push_back(frame.data.to_vec());
+        self.events.push_back(ConnectionEvent::Datagram);
+        Ok(())
+    }
+
+    fn max_payload_size(&self) -> usize {
+        let mtu = self
+            .peer_parameters
+            .as_ref()
+            .and_then(|parameters| parameters.max_udp_payload_size)
+            .unwrap_or(MAX_DATAGRAM_SIZE as u64);
+        let mtu = usize::try_from(mtu).unwrap_or(MAX_DATAGRAM_SIZE);
+        let overhead = 1 + self.remote_cid.map_or(0, |cid| cid.len()) + 4 + TAG_LEN;
+        mtu.saturating_sub(overhead).max(64)
+    }
+
+    fn has_one_rtt_work(&self) -> bool {
+        self.pending_max_data.is_some()
+            || self.pending_max_streams.iter().any(Option::is_some)
+            || !self.pending_max_stream_data.is_empty()
+            || self.pending_data_blocked.is_some()
+            || !self.pending_stream_data_blocked.is_empty()
+            || self.pending_streams_blocked.iter().any(Option::is_some)
+            || !self.send_datagrams.is_empty()
+            || self.streams.values().any(Stream::has_send_work)
+    }
+
+    fn build_one_rtt_frames(
+        &mut self,
+        payload: &mut Vec<u8>,
+        budget: usize,
+        ack_eliciting: &mut bool,
+    ) -> Result<()> {
+        self.build_flow_control(payload, budget, ack_eliciting)?;
+        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
+        for id in &ids {
+            if payload.len() >= budget {
+                break;
+            }
+            self.build_stream_control(*id, payload, budget, ack_eliciting)?;
+        }
+        for id in &ids {
+            if payload.len() >= budget {
+                break;
+            }
+            self.build_stream_data(*id, payload, budget, ack_eliciting)?;
+        }
+        #[cfg(feature = "datagram")]
+        self.build_datagrams(payload, budget, ack_eliciting)?;
+        Ok(())
+    }
+
+    fn build_flow_control(
+        &mut self,
+        payload: &mut Vec<u8>,
+        budget: usize,
+        ack_eliciting: &mut bool,
+    ) -> Result<()> {
+        if let Some(value) = self.pending_max_data {
+            if append_frame(payload, budget, &Frame::MaxData(value))? {
+                self.pending_max_data = None;
+                *ack_eliciting = true;
+            }
+        }
+        for direction in [Direction::Bidi, Direction::Uni] {
+            let index = direction_index(direction);
+            if let Some(value) = self.pending_max_streams[index] {
+                let frame = Frame::MaxStreams(MaxStreamsFrame {
+                    direction,
+                    maximum_streams: value,
+                });
+                if append_frame(payload, budget, &frame)? {
+                    self.pending_max_streams[index] = None;
+                    *ack_eliciting = true;
+                }
+            }
+        }
+        let limits: Vec<(StreamId, u64)> = self
+            .pending_max_stream_data
+            .iter()
+            .map(|(id, value)| (*id, *value))
+            .collect();
+        for (id, value) in limits {
+            let frame = Frame::MaxStreamData(MaxStreamDataFrame {
+                stream_id: id.raw(),
+                maximum_data: value,
+            });
+            if !append_frame(payload, budget, &frame)? {
+                break;
+            }
+            self.pending_max_stream_data.remove(&id);
+            *ack_eliciting = true;
+        }
+        if let Some(limit) = self.pending_data_blocked {
+            if append_frame(payload, budget, &Frame::DataBlocked(limit))? {
+                self.pending_data_blocked = None;
+                *ack_eliciting = true;
+            }
+        }
+        let blocked: Vec<(StreamId, u64)> = self
+            .pending_stream_data_blocked
+            .iter()
+            .map(|(id, limit)| (*id, *limit))
+            .collect();
+        for (id, limit) in blocked {
+            let frame = Frame::StreamDataBlocked(StreamDataBlockedFrame {
+                stream_id: id.raw(),
+                stream_data_limit: limit,
+            });
+            if !append_frame(payload, budget, &frame)? {
+                break;
+            }
+            self.pending_stream_data_blocked.remove(&id);
+            *ack_eliciting = true;
+        }
+        for direction in [Direction::Bidi, Direction::Uni] {
+            let index = direction_index(direction);
+            if let Some(limit) = self.pending_streams_blocked[index] {
+                let frame = Frame::StreamsBlocked(StreamsBlockedFrame {
+                    direction,
+                    stream_limit: limit,
+                });
+                if append_frame(payload, budget, &frame)? {
+                    self.pending_streams_blocked[index] = None;
+                    *ack_eliciting = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_stream_control(
+        &mut self,
+        id: StreamId,
+        payload: &mut Vec<u8>,
+        budget: usize,
+        ack_eliciting: &mut bool,
+    ) -> Result<()> {
+        let mut send_closed = false;
+        {
+            let Some(stream) = self.streams.get_mut(&id) else {
+                return Ok(());
+            };
+            if let Some(send) = stream.send.as_mut() {
+                if let Some(code) = send.reset {
+                    if !send.reset_sent {
+                        let frame = Frame::ResetStream(ResetStreamFrame {
+                            stream_id: id.raw(),
+                            application_error_code: code,
+                            final_size: send.offset,
+                        });
+                        if append_frame(payload, budget, &frame)? {
+                            send.reset_sent = true;
+                            send_closed = true;
+                            *ack_eliciting = true;
+                        }
+                    }
+                }
+            }
+            if let Some(recv) = stream.recv.as_mut() {
+                if recv.stop_pending {
+                    let frame = Frame::StopSending(StopSendingFrame {
+                        stream_id: id.raw(),
+                        application_error_code: recv.stop_code,
+                    });
+                    if append_frame(payload, budget, &frame)? {
+                        recv.stop_pending = false;
+                        *ack_eliciting = true;
+                    }
+                }
+            }
+        }
+        if send_closed {
+            self.maybe_release_stream_credit(id);
+        }
+        Ok(())
+    }
+
+    fn build_stream_data(
+        &mut self,
+        id: StreamId,
+        payload: &mut Vec<u8>,
+        budget: usize,
+        ack_eliciting: &mut bool,
+    ) -> Result<()> {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        let Some(send) = stream.send.as_mut() else {
+            return Ok(());
+        };
+        if send.reset.is_some() || send.stop.is_some() || send.fin_sent {
+            return Ok(());
+        }
+        let pending = send.buffer.len();
+        if pending == 0 && !send.fin {
+            return Ok(());
+        }
+        let available = budget.saturating_sub(payload.len());
+        let offset = send.sent;
+        let id_len = varint::encoded_len(id.raw());
+        let offset_len = if offset > 0 {
+            varint::encoded_len(offset)
+        } else {
+            0
+        };
+        let base = 1 + id_len + offset_len;
+        let mut chunk = pending.min(available.saturating_sub(base + 1));
+        while base + varint::encoded_len(chunk as u64) + chunk > available {
+            if chunk == 0 {
+                return Ok(());
+            }
+            chunk -= 1;
+        }
+        let fin = send.fin && chunk == pending;
+        let frame = Frame::Stream(StreamFrame {
+            stream_id: id.raw(),
+            offset,
+            data: Bytes::copy_from_slice(&send.buffer[..chunk]),
+            fin,
+            has_length: true,
+        });
+        let encoded = frame.encode_to_vec()?;
+        if payload.len() + encoded.len() > budget {
+            return Ok(());
+        }
+        payload.extend_from_slice(&encoded);
+        send.advance(chunk, fin);
+        *ack_eliciting = true;
+        let writable = send.write_blocked && send.buffer.len() < MAX_SEND_BUFFER;
+        if writable {
+            send.write_blocked = false;
+        }
+        let finished = send.fin_sent;
+        if writable {
+            self.events.push_back(ConnectionEvent::StreamWritable(id));
+        }
+        if finished {
+            self.maybe_release_stream_credit(id);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "datagram")]
+    fn build_datagrams(
+        &mut self,
+        payload: &mut Vec<u8>,
+        budget: usize,
+        ack_eliciting: &mut bool,
+    ) -> Result<()> {
+        while let Some(front) = self.send_datagrams.front() {
+            let len = front.len();
+            let total = 1 + varint::encoded_len(len as u64) + len;
+            if payload.len() + total > budget {
+                break;
+            }
+            let Some(data) = self.send_datagrams.pop_front() else {
+                break;
+            };
+            let frame = Frame::Datagram(crate::frame::DatagramFrame {
+                data: Bytes::from(data),
+                has_length: true,
+            });
+            frame.encode(payload)?;
+            *ack_eliciting = true;
+        }
+        Ok(())
+    }
+
+    fn next_level(&self) -> Option<Level> {
+        if self.state == State::Closing {
+            return self.pending_close.as_ref().map(|(level, _)| *level);
+        }
+        for level in [Level::Initial, Level::Handshake] {
+            let space = level.index();
+            let keys_ready = level == Level::Initial || self.handshake_keys.is_some();
+            if keys_ready
+                && (self.crypto_send[space].len() > self.crypto_sent[space]
+                    || self.ack_pending[space])
+            {
+                return Some(level);
+            }
+        }
+        if self.one_rtt_keys.is_some()
+            && (self.ack_pending[Level::OneRtt.index()]
+                || self.handshake_done_pending
+                || self.has_one_rtt_work())
+        {
+            return Some(Level::OneRtt);
+        }
+        self.probe_pending
+    }
+
+    fn build_payload(&mut self, level: Level) -> Result<(Vec<u8>, bool)> {
+        let mut payload = Vec::new();
+        let mut ack_eliciting = false;
+        let space = level.index();
+        if self.ack_pending[space] {
+            if let Some(ack) = ack_frame(&self.received[space]) {
+                Frame::Ack(ack).encode(&mut payload)?;
+            }
+            self.ack_pending[space] = false;
+        }
+        let pending = self.crypto_send[space]
+            .len()
+            .saturating_sub(self.crypto_sent[space]);
+        if pending > 0 {
+            let start = self.crypto_sent[space];
+            let end = start + MAX_CRYPTO_CHUNK.min(pending);
+            let data = Bytes::copy_from_slice(&self.crypto_send[space][start..end]);
+            Frame::Crypto(CryptoFrame {
+                offset: start as u64,
+                data,
+            })
+            .encode(&mut payload)?;
+            self.crypto_sent[space] = end;
+            ack_eliciting = true;
+        }
+        if level == Level::OneRtt && self.handshake_done_pending {
+            Frame::HandshakeDone.encode(&mut payload)?;
+            self.handshake_done_pending = false;
+            ack_eliciting = true;
+        }
+        if level == Level::OneRtt && self.state != State::Closing {
+            let budget = self.max_payload_size();
+            self.build_one_rtt_frames(&mut payload, budget, &mut ack_eliciting)?;
+        }
+        if self.probe_pending == Some(level) {
+            Frame::Ping.encode(&mut payload)?;
+            self.probe_pending = None;
+            ack_eliciting = true;
+        }
+        if let Some((close_level, frame)) = &self.pending_close {
+            if *close_level == level {
+                Frame::ConnectionClose(frame.clone()).encode(&mut payload)?;
+                self.pending_close = None;
+            }
+        }
+        Ok((payload, ack_eliciting))
+    }
+
+    fn build_packet(&mut self, level: Level, mut payload: Vec<u8>) -> Result<Vec<u8>> {
+        if level == Level::OneRtt && payload.len() < MIN_ONE_RTT_PAYLOAD {
+            payload.resize(MIN_ONE_RTT_PAYLOAD, 0);
+        }
+        let space = level.index();
+        let number = self.packet_number[space];
+        self.packet_number[space] = number.checked_add(1).ok_or(Error::PacketNumberTooLarge)?;
+        let (truncated, number_len) = packet_number::encode(number, self.largest_acked[space])?;
+        let remote = self
+            .remote_cid
+            .ok_or(Error::InvalidState("неизвестен remote Connection ID"))?;
+        let mut packet = Vec::new();
+        let layout = match level {
+            Level::OneRtt => ShortHeader {
+                dcid: remote,
+                spin: false,
+                reserved_bits: 0,
+                key_phase: false,
+                packet_number_len: number_len,
+                truncated_packet_number: truncated,
+                payload_len: payload.len() + TAG_LEN,
+            }
+            .encode(&mut packet)?,
+            Level::Initial | Level::Handshake => {
+                if level == Level::Initial {
+                    pad_initial(&mut payload, remote.len(), self.local_cid.len(), number_len);
+                }
+                LongHeader {
+                    kind: if level == Level::Initial {
+                        LongHeaderKind::Initial
+                    } else {
+                        LongHeaderKind::Handshake
+                    },
+                    version: QUIC_VERSION_1,
+                    dcid: remote,
+                    scid: self.local_cid,
+                    token: Bytes::new(),
+                    reserved_bits: 0,
+                    packet_number_len: number_len,
+                    truncated_packet_number: truncated,
+                    payload_len: payload.len() + TAG_LEN,
+                }
+                .encode(&mut packet)?
+            }
+        };
+        packet.extend_from_slice(&payload);
+        self.protect(level, &mut packet, layout, number)?;
+        Ok(packet)
+    }
+
+    fn protect(
+        &self,
+        level: Level,
+        packet: &mut Vec<u8>,
+        layout: PacketLayout,
+        number: u64,
+    ) -> Result<()> {
+        match level {
+            Level::Initial => self.initial_local.protect(packet, layout, number),
+            Level::Handshake => protect_rustls(
+                &self
+                    .handshake_keys
+                    .as_ref()
+                    .ok_or(Error::InvalidState("нет handshake ключей"))?
+                    .local,
+                packet,
+                layout,
+                number,
+            ),
+            Level::OneRtt => protect_rustls(
+                &self
+                    .one_rtt_keys
+                    .as_ref()
+                    .ok_or(Error::InvalidState("нет 1-RTT ключей"))?
+                    .local,
+                packet,
+                layout,
+                number,
+            ),
+        }
+    }
+
+    fn process_packet(&mut self, packet: &mut [u8]) -> Result<()> {
+        let decoded = Header::decode(packet, self.local_cid.len())?;
+        let level = match decoded.header.packet_type() {
+            PacketType::Initial => Level::Initial,
+            PacketType::Handshake => Level::Handshake,
+            PacketType::Short => Level::OneRtt,
+            PacketType::ZeroRtt | PacketType::Retry | PacketType::VersionNegotiation => {
+                return Ok(());
+            }
+        };
+        let layout = decoded.layout.ok_or(Error::UnexpectedEnd)?;
+        if let Header::Long(header) = &decoded.header {
+            if self.role == Role::Client || self.remote_cid.is_none() {
+                self.remote_cid = Some(header.scid);
+            }
+        }
+        let space = level.index();
+        let largest = self.largest_received[space].unwrap_or(0);
+        let (number, plaintext) = match level {
+            Level::Initial => {
+                let unprotected = self.initial_remote.unprotect(packet, layout, largest)?;
+                (
+                    unprotected.packet_number,
+                    unprotected.plaintext(packet)?.to_vec(),
+                )
+            }
+            Level::Handshake => unprotect_rustls(
+                &self
+                    .handshake_keys
+                    .as_ref()
+                    .ok_or(Error::InvalidState("нет handshake ключей"))?
+                    .remote,
+                packet,
+                layout,
+                largest,
+            )?,
+            Level::OneRtt => unprotect_rustls(
+                &self
+                    .one_rtt_keys
+                    .as_ref()
+                    .ok_or(Error::InvalidState("нет 1-RTT ключей"))?
+                    .remote,
+                packet,
+                layout,
+                largest,
+            )?,
+        };
+        if !self.received[space].insert(number) {
+            return Ok(());
+        }
+        if self.largest_received[space].is_none_or(|value| number > value) {
+            self.largest_received[space] = Some(number);
+        }
+        self.process_frames(level, &plaintext)
+    }
+
+    fn process_frames(&mut self, level: Level, plaintext: &[u8]) -> Result<()> {
+        let frames = Frame::decode_all(plaintext, &Limits::default())?;
+        let space = level.index();
+        let mut ack_eliciting = false;
+        let mut crypto_received = false;
+        for frame in frames {
+            match frame {
+                Frame::Padding => {}
+                Frame::Ack(ack) => self.on_ack(space, &ack),
+                Frame::Crypto(frame) => {
+                    ack_eliciting = true;
+                    let data = self.crypto_recv[space].insert(frame.offset, &frame.data)?;
+                    if !data.is_empty() {
+                        self.tls.read_handshake(&data, level)?;
+                        crypto_received = true;
+                    }
+                }
+                Frame::Ping => ack_eliciting = true,
+                Frame::HandshakeDone => {
+                    ack_eliciting = true;
+                    if self.role == Role::Client {
+                        self.state = State::Established;
+                    }
+                }
+                Frame::ConnectionClose(frame) => {
+                    self.peer_close = Some(frame);
+                    self.state = State::Draining;
+                    return Ok(());
+                }
+                Frame::Stream(frame) => {
+                    require_one_rtt(level, "STREAM")?;
+                    ack_eliciting = true;
+                    self.on_stream_frame(frame)?;
+                }
+                Frame::ResetStream(frame) => {
+                    require_one_rtt(level, "RESET_STREAM")?;
+                    ack_eliciting = true;
+                    self.on_reset_stream(frame)?;
+                }
+                Frame::StopSending(frame) => {
+                    require_one_rtt(level, "STOP_SENDING")?;
+                    ack_eliciting = true;
+                    self.on_stop_sending(frame)?;
+                }
+                Frame::MaxData(value) => {
+                    require_one_rtt(level, "MAX_DATA")?;
+                    ack_eliciting = true;
+                    self.on_max_data(value);
+                }
+                Frame::MaxStreamData(frame) => {
+                    require_one_rtt(level, "MAX_STREAM_DATA")?;
+                    ack_eliciting = true;
+                    self.on_max_stream_data(frame)?;
+                }
+                Frame::MaxStreams(frame) => {
+                    require_one_rtt(level, "MAX_STREAMS")?;
+                    ack_eliciting = true;
+                    self.on_max_streams(frame);
+                }
+                Frame::DataBlocked(_) => {
+                    require_one_rtt(level, "DATA_BLOCKED")?;
+                    ack_eliciting = true;
+                }
+                Frame::StreamDataBlocked(_) => {
+                    require_one_rtt(level, "STREAM_DATA_BLOCKED")?;
+                    ack_eliciting = true;
+                }
+                Frame::StreamsBlocked(_) => {
+                    require_one_rtt(level, "STREAMS_BLOCKED")?;
+                    ack_eliciting = true;
+                }
+                #[cfg(feature = "datagram")]
+                Frame::Datagram(frame) => {
+                    require_one_rtt(level, "DATAGRAM")?;
+                    ack_eliciting = true;
+                    self.on_datagram(frame)?;
+                }
+                other => {
+                    if level != Level::OneRtt {
+                        return Err(Error::MalformedFrame(
+                            "фрейм недопустим в Initial/Handshake",
+                        ));
+                    }
+                    if frame_type_is_ack_eliciting(&other) {
+                        ack_eliciting = true;
+                    }
+                }
+            }
+        }
+        if ack_eliciting {
+            self.ack_pending[space] = true;
+        }
+        if crypto_received {
+            self.pump_tls()?;
+        }
+        Ok(())
+    }
+
+    fn on_ack(&mut self, space: usize, ack: &AckFrame) {
+        let largest = self.largest_acked[space].unwrap_or(0);
+        if self.largest_acked[space].is_none() || ack.largest_acknowledged > largest {
+            self.largest_acked[space] = Some(ack.largest_acknowledged);
+        }
+        self.pto = None;
+    }
+
+    fn pump_tls(&mut self) -> Result<()> {
+        loop {
+            let mut output = Vec::new();
+            let change = self.tls.write_handshake(&mut output);
+            if !output.is_empty() {
+                let level = if self.handshake_keys.is_none() {
+                    Level::Initial
+                } else if self.one_rtt_keys.is_none() {
+                    Level::Handshake
+                } else {
+                    Level::OneRtt
+                };
+                self.crypto_send[level.index()].extend_from_slice(&output);
+            }
+            let changed = match change {
+                Some(quic::KeyChange::Handshake { keys }) => {
+                    self.handshake_keys = Some(keys);
+                    true
+                }
+                Some(quic::KeyChange::OneRtt { keys, .. }) => {
+                    self.one_rtt_keys = Some(keys);
+                    true
+                }
+                None => false,
+            };
+            if !changed && output.is_empty() {
+                break;
+            }
+        }
+        self.refresh_state()
+    }
+
+    fn refresh_state(&mut self) -> Result<()> {
+        if matches!(self.state, State::Closing | State::Draining) {
+            return Ok(());
+        }
+        let was_established = self.state == State::Established;
+        if self.tls.is_handshaking() {
+            self.state = if self.handshake_keys.is_some() {
+                State::Handshake
+            } else {
+                State::Initial
+            };
+        } else {
+            self.state = State::Established;
+            if self.role == Role::Server && !was_established {
+                self.handshake_done_pending = true;
+            }
+        }
+        if self.peer_parameters.is_none() {
+            if let Some(parameters) = self.tls.peer_transport_parameters()? {
+                self.send_max_data = parameters.initial_max_data.unwrap_or(0);
+                self.peer_max_streams_bidi = parameters.initial_max_streams_bidi.unwrap_or(0);
+                self.peer_max_streams_uni = parameters.initial_max_streams_uni.unwrap_or(0);
+                self.peer_parameters = Some(parameters);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CryptoStream {
+    next: u64,
+    buffered: BTreeMap<u64, Vec<u8>>,
+}
+
+impl CryptoStream {
+    fn insert(&mut self, offset: u64, data: &[u8]) -> Result<Vec<u8>> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(Error::MalformedFrame("переполнение offset CRYPTO"))?;
+        if end <= self.next {
+            return Ok(Vec::new());
+        }
+        if offset > self.next {
+            self.buffered.entry(offset).or_insert_with(|| data.to_vec());
+            if self.buffered.len() > MAX_BUFFERED_CRYPTO {
+                return Err(Error::MalformedFrame("слишком много фрагментов CRYPTO"));
+            }
+            return Ok(Vec::new());
+        }
+        let skip = (self.next - offset) as usize;
+        let mut contiguous = data[skip..].to_vec();
+        self.next = end;
+        while let Some((&buffered_offset, _)) = self.buffered.iter().next() {
+            if buffered_offset > self.next {
+                break;
+            }
+            let Some(entry) = self.buffered.remove(&buffered_offset) else {
+                break;
+            };
+            let entry_end = buffered_offset
+                .checked_add(entry.len() as u64)
+                .ok_or(Error::MalformedFrame("переполнение offset CRYPTO"))?;
+            if entry_end <= self.next {
+                continue;
+            }
+            let skip = (self.next - buffered_offset) as usize;
+            contiguous.extend_from_slice(&entry[skip..]);
+            self.next = entry_end;
+        }
+        Ok(contiguous)
+    }
+}
+
+fn frame_type_is_ack_eliciting(frame: &Frame) -> bool {
+    !matches!(
+        frame,
+        Frame::Padding | Frame::Ack(_) | Frame::ConnectionClose(_)
+    )
+}
+
+fn require_one_rtt(level: Level, name: &'static str) -> Result<()> {
+    if level == Level::OneRtt {
+        Ok(())
+    } else {
+        Err(Error::MalformedFrame(name))
+    }
+}
+
+fn direction_index(direction: Direction) -> usize {
+    match direction {
+        Direction::Bidi => 0,
+        Direction::Uni => 1,
+    }
+}
+
+fn append_frame(payload: &mut Vec<u8>, budget: usize, frame: &Frame) -> Result<bool> {
+    let encoded = frame.encode_to_vec()?;
+    if payload.len() + encoded.len() > budget {
+        return Ok(false);
+    }
+    payload.extend_from_slice(&encoded);
+    Ok(true)
+}
+
+fn ack_frame(received: &BTreeSet<u64>) -> Option<AckFrame> {
+    let mut numbers = received.iter().rev();
+    let mut largest = *numbers.next()?;
+    let mut smallest = largest;
+    let mut ranges = Vec::new();
+    for &number in numbers {
+        if number + 1 == smallest {
+            smallest = number;
+        } else {
+            ranges.push(AckRange { smallest, largest });
+            largest = number;
+            smallest = number;
+        }
+    }
+    ranges.push(AckRange { smallest, largest });
+    Some(AckFrame {
+        largest_acknowledged: ranges.first().map_or(0, |range| range.largest),
+        ack_delay: 0,
+        ranges,
+        ecn: None,
+    })
+}
+
+fn packet_length(buf: &[u8], short_dcid_len: usize) -> Result<Option<usize>> {
+    let decoded = Header::decode(buf, short_dcid_len)?;
+    match decoded.header {
+        Header::Long(_) => {
+            let layout = decoded.layout.ok_or(Error::UnexpectedEnd)?;
+            let length = usize::from(layout.packet_number_len)
+                .checked_add(layout.payload_len.ok_or(Error::UnexpectedEnd)?)
+                .ok_or(Error::LengthExceedsPacket)?;
+            Ok(Some(
+                layout
+                    .packet_number_offset
+                    .checked_add(length)
+                    .ok_or(Error::LengthExceedsPacket)?,
+            ))
+        }
+        Header::Short(_) => Ok(Some(buf.len())),
+        Header::Retry(_) | Header::VersionNegotiation(_) => Ok(None),
+    }
+}
+
+fn pad_initial(payload: &mut Vec<u8>, dcid_len: usize, scid_len: usize, number_len: u8) {
+    for _ in 0..4 {
+        let length = payload.len() + TAG_LEN + usize::from(number_len);
+        let header = 1
+            + 4
+            + 1
+            + dcid_len
+            + 1
+            + scid_len
+            + 1
+            + crate::varint::encoded_len(length as u64)
+            + usize::from(number_len);
+        let total = header + payload.len() + TAG_LEN;
+        if total >= MAX_DATAGRAM_SIZE {
+            break;
+        }
+        payload.resize(payload.len() + (MAX_DATAGRAM_SIZE - total), 0);
+    }
+}
+
+fn protect_rustls(
+    keys: &quic::DirectionalKeys,
+    packet: &mut Vec<u8>,
+    layout: PacketLayout,
+    number: u64,
+) -> Result<()> {
+    let payload_offset = layout.payload_offset;
+    let (header, payload) = packet.split_at_mut(payload_offset);
+    let tag = keys
+        .packet
+        .encrypt_in_place(number, header, payload)
+        .map_err(|error| Error::Tls(error.to_string()))?;
+    packet.extend_from_slice(tag.as_ref());
+    let sample_start = layout.header_protection_sample_offset();
+    let sample_end = sample_start
+        .checked_add(keys.header.sample_len())
+        .ok_or(Error::LengthExceedsPacket)?;
+    let sample = packet
+        .get(sample_start..sample_end)
+        .ok_or(Error::UnexpectedEnd)?
+        .to_vec();
+    let number_offset = layout.packet_number_offset;
+    let number_len = usize::from(layout.packet_number_len);
+    let start = number_offset
+        .checked_sub(1)
+        .ok_or(Error::LengthExceedsPacket)?;
+    let end = start
+        .checked_add(number_len)
+        .ok_or(Error::LengthExceedsPacket)?;
+    let (first_part, rest) = packet.split_at_mut(1);
+    let first = first_part.first_mut().ok_or(Error::UnexpectedEnd)?;
+    let number_bytes = rest.get_mut(start..end).ok_or(Error::LengthExceedsPacket)?;
+    keys.header
+        .encrypt_in_place(&sample, first, number_bytes)
+        .map_err(|error| Error::Tls(error.to_string()))
+}
+
+fn unprotect_rustls(
+    keys: &quic::DirectionalKeys,
+    packet: &mut [u8],
+    layout: PacketLayout,
+    largest: u64,
+) -> Result<(u64, Vec<u8>)> {
+    let number_offset = layout.packet_number_offset;
+    let sample_start = layout.header_protection_sample_offset();
+    let sample_end = sample_start
+        .checked_add(keys.header.sample_len())
+        .ok_or(Error::LengthExceedsPacket)?;
+    let sample = packet
+        .get(sample_start..sample_end)
+        .ok_or(Error::UnexpectedEnd)?
+        .to_vec();
+    {
+        let start = number_offset
+            .checked_sub(1)
+            .ok_or(Error::LengthExceedsPacket)?;
+        let end = start.checked_add(4).ok_or(Error::LengthExceedsPacket)?;
+        let (first_part, rest) = packet.split_at_mut(1);
+        let first = first_part.first_mut().ok_or(Error::UnexpectedEnd)?;
+        let number_bytes = rest.get_mut(start..end).ok_or(Error::UnexpectedEnd)?;
+        keys.header
+            .decrypt_in_place(&sample, first, number_bytes)
+            .map_err(|error| Error::Tls(error.to_string()))?;
+    }
+    let first_byte = *packet.first().ok_or(Error::UnexpectedEnd)?;
+    let number_len = (first_byte & 0x03) + 1;
+    let truncated = packet_number::read(
+        packet.get(number_offset..).ok_or(Error::UnexpectedEnd)?,
+        number_len,
+    )?;
+    let number = packet_number::decode(largest, truncated, number_len)?;
+    let header_end = number_offset
+        .checked_add(usize::from(number_len))
+        .ok_or(Error::LengthExceedsPacket)?;
+    let (header, payload) = packet.split_at_mut(header_end);
+    let plaintext = keys
+        .packet
+        .decrypt_in_place(number, header, payload)
+        .map_err(|error| Error::Tls(error.to_string()))?;
+    Ok((number, plaintext.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::CertifiedKey;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    #[derive(Debug)]
+    struct AcceptAny(Arc<CryptoProvider>);
+
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn certified() -> CertifiedKey<rcgen::KeyPair> {
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert")
+    }
+
+    #[allow(deprecated)]
+    fn configs_with_alpn(
+        client_alpn: &[&[u8]],
+        server_alpn: &[&[u8]],
+    ) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
+        let certified = certified();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let chain = vec![certified.cert.der().clone()];
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let mut server = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("server versions")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("server cert");
+        server.alpn_protocols = server_alpn.iter().map(|value| value.to_vec()).collect();
+        let mut client = ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("client versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+            .with_no_client_auth();
+        client.alpn_protocols = client_alpn.iter().map(|value| value.to_vec()).collect();
+        (Arc::new(client), Arc::new(server))
+    }
+
+    fn cid(bytes: &[u8]) -> ConnectionId {
+        ConnectionId::from_slice(bytes).expect("cid")
+    }
+
+    fn transport_parameters() -> TransportParameters {
+        TransportParameters {
+            max_idle_timeout: Some(30_000),
+            max_udp_payload_size: Some(1200),
+            initial_max_data: Some(1_000_000),
+            initial_max_stream_data_bidi_local: Some(1_000_000),
+            initial_max_stream_data_bidi_remote: Some(1_000_000),
+            initial_max_stream_data_uni: Some(1_000_000),
+            initial_max_streams_bidi: Some(128),
+            initial_max_streams_uni: Some(128),
+            max_datagram_frame_size: Some(1200),
+            ..TransportParameters::default()
+        }
+    }
+
+    fn small_parameters() -> TransportParameters {
+        TransportParameters {
+            max_idle_timeout: Some(30_000),
+            max_udp_payload_size: Some(1200),
+            initial_max_data: Some(16),
+            initial_max_stream_data_bidi_local: Some(8),
+            initial_max_stream_data_bidi_remote: Some(8),
+            initial_max_stream_data_uni: Some(8),
+            initial_max_streams_bidi: Some(8),
+            initial_max_streams_uni: Some(8),
+            max_datagram_frame_size: Some(1200),
+            ..TransportParameters::default()
+        }
+    }
+
+    fn new_pair_with_parameters(
+        client_parameters: TransportParameters,
+        server_parameters: TransportParameters,
+    ) -> (Connection, Connection) {
+        let (client_config, server_config) = configs_with_alpn(&[b"h3"], &[b"h3"]);
+        let client_cid = cid(&[1, 2, 3, 4]);
+        let server_cid = cid(&[5, 6, 7, 8]);
+        let initial_dcid = cid(&[9, 10, 11, 12]);
+        let client = Connection::new_client(
+            client_config,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            client_cid,
+            initial_dcid,
+            client_parameters,
+        )
+        .expect("client");
+        let server =
+            Connection::new_server(server_config, server_cid, initial_dcid, server_parameters)
+                .expect("server");
+        (client, server)
+    }
+
+    fn new_pair_with_alpn(
+        client_alpn: &[&[u8]],
+        server_alpn: &[&[u8]],
+    ) -> (Connection, Connection) {
+        let (client_config, server_config) = configs_with_alpn(client_alpn, server_alpn);
+        let client_cid = cid(&[1, 2, 3, 4]);
+        let server_cid = cid(&[5, 6, 7, 8]);
+        let initial_dcid = cid(&[9, 10, 11, 12]);
+        let client = Connection::new_client(
+            client_config,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            client_cid,
+            initial_dcid,
+            transport_parameters(),
+        )
+        .expect("client");
+        let server = Connection::new_server(
+            server_config,
+            server_cid,
+            initial_dcid,
+            transport_parameters(),
+        )
+        .expect("server");
+        (client, server)
+    }
+
+    fn new_pair() -> (Connection, Connection) {
+        new_pair_with_alpn(&[b"h3", b"http/1.1"], &[b"h3", b"http/1.1"])
+    }
+
+    fn drive(client: &mut Connection, server: &mut Connection, max_rounds: usize) {
+        for _ in 0..max_rounds {
+            let mut progress = false;
+            while let Some(datagram) = client.poll_transmit().expect("client tx") {
+                server.receive(&datagram).expect("server rx");
+                progress = true;
+            }
+            while let Some(datagram) = server.poll_transmit().expect("server tx") {
+                client.receive(&datagram).expect("client rx");
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn pair(max_rounds: usize) -> (Connection, Connection) {
+        let (mut client, mut server) = new_pair();
+        drive(&mut client, &mut server, max_rounds);
+        (client, server)
+    }
+
+    #[test]
+    fn client_server_handshake_reaches_established() {
+        let (client, server) = pair(20);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(server.state(), State::Established);
+        assert_eq!(client.alpn_protocol(), Some(b"h3".as_slice()));
+        assert_eq!(server.alpn_protocol(), Some(b"h3".as_slice()));
+    }
+
+    #[test]
+    fn alpn_negotiates_http11_when_offered() {
+        let (mut client, mut server) = new_pair_with_alpn(&[b"http/1.1"], &[b"h3", b"http/1.1"]);
+        drive(&mut client, &mut server, 20);
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(client.alpn_protocol(), Some(b"http/1.1".as_slice()));
+        assert_eq!(server.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    }
+
+    #[test]
+    fn negotiated_transport_parameters_are_exposed() {
+        let (client, server) = pair(20);
+        let client_peer = client.peer_parameters().expect("client peer params");
+        assert_eq!(client_peer.max_idle_timeout, Some(30_000));
+        assert_eq!(client_peer.max_datagram_frame_size, Some(1200));
+        assert_eq!(
+            client_peer.initial_source_connection_id,
+            Some(cid(&[5, 6, 7, 8]))
+        );
+        assert_eq!(
+            client_peer.original_destination_connection_id,
+            Some(cid(&[9, 10, 11, 12]))
+        );
+        let server_peer = server.peer_parameters().expect("server peer params");
+        assert_eq!(server_peer.initial_max_data, Some(1_000_000));
+        assert_eq!(
+            server_peer.initial_source_connection_id,
+            Some(cid(&[1, 2, 3, 4]))
+        );
+        assert_eq!(server_peer.original_destination_connection_id, None);
+    }
+
+    #[test]
+    fn duplicate_and_corrupted_datagrams_do_not_panic() {
+        let (mut client, mut server) = new_pair();
+        let first = client
+            .poll_transmit()
+            .expect("tx")
+            .expect("initial datagram");
+        server.receive(&first).expect("first rx");
+        server.receive(&first).expect("duplicate rx");
+        let mut corrupted = first.clone();
+        if let Some(byte) = corrupted.last_mut() {
+            *byte ^= 0xff;
+        }
+        assert!(server.receive(&corrupted).is_err());
+        assert!(server.receive(&[0xc0, 0x00]).is_err());
+        assert!(server.receive(&[]).is_ok());
+        assert_eq!(server.received[0].len(), 1);
+    }
+
+    #[test]
+    fn connection_close_transitions_to_draining() {
+        let (mut client, mut server) = pair(20);
+        client.close(0x1234, b"bye".to_vec());
+        let datagram = client.poll_transmit().expect("tx").expect("close packet");
+        server.receive(&datagram).expect("rx close");
+        assert_eq!(client.state(), State::Draining);
+        assert_eq!(server.state(), State::Draining);
+        let frame = server.peer_close().expect("peer close");
+        assert_eq!(frame.error_code, 0x1234);
+    }
+
+    #[test]
+    fn pto_timeout_queues_probe() {
+        let (mut client, _server) = new_pair();
+        let _ = client.poll_transmit().expect("tx").expect("initial");
+        let deadline = client.timeout().expect("pto armed");
+        client.on_timeout(deadline);
+        assert!(client.poll_transmit().expect("probe tx").is_some());
+    }
+
+    #[test]
+    fn crypto_stream_reassembles_and_ignores_duplicates() {
+        let mut stream = CryptoStream::default();
+        assert_eq!(stream.insert(3, b"def").expect("buffer"), Vec::<u8>::new());
+        assert_eq!(
+            stream.insert(0, b"abc").expect("append"),
+            b"abcdef".to_vec()
+        );
+        assert_eq!(
+            stream.insert(0, b"abc").expect("duplicate"),
+            Vec::<u8>::new()
+        );
+        assert_eq!(stream.insert(5, b"efgh").expect("overlap"), b"fgh".to_vec());
+    }
+
+    #[test]
+    fn ack_frame_compresses_ranges() {
+        let mut received = BTreeSet::new();
+        for number in [1, 2, 3, 7, 9, 10] {
+            received.insert(number);
+        }
+        let ack = ack_frame(&received).expect("ack");
+        assert_eq!(ack.largest_acknowledged, 10);
+        assert_eq!(
+            ack.ranges,
+            vec![
+                AckRange {
+                    smallest: 9,
+                    largest: 10
+                },
+                AckRange {
+                    smallest: 7,
+                    largest: 7
+                },
+                AckRange {
+                    smallest: 1,
+                    largest: 3
+                },
+            ]
+        );
+        assert!(ack_frame(&BTreeSet::new()).is_none());
+    }
+
+    #[test]
+    fn initial_packets_are_padded() {
+        let (mut client, _server) = new_pair();
+        let datagram = client.poll_transmit().expect("tx").expect("initial");
+        assert!(datagram.len() >= MAX_DATAGRAM_SIZE);
+        let decoded = Header::decode(&datagram, 0).expect("decode");
+        assert_eq!(decoded.header.packet_type(), PacketType::Initial);
+    }
+
+    fn has_event(
+        connection: &mut Connection,
+        predicate: impl Fn(&ConnectionEvent) -> bool,
+    ) -> bool {
+        let mut found = false;
+        while let Some(event) = connection.poll_event() {
+            if predicate(&event) {
+                found = true;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn bidi_stream_roundtrip_in_both_directions() {
+        let (mut client, mut server) = pair(20);
+        let id = client.open_bidi().expect("open bidi");
+        assert_eq!(id.raw(), 0);
+        let written = client.write_stream(id, b"ping", true).expect("write");
+        assert_eq!(written.accepted, 4);
+        assert!(written.fin);
+        assert!(!written.blocked);
+        drive(&mut client, &mut server, 10);
+        assert_eq!(server.accept_bidi(), Some(id));
+        assert!(has_event(&mut server, |event| matches!(
+            event,
+            ConnectionEvent::StreamOpened {
+                id: opened,
+                direction: Direction::Bidi
+            } if *opened == id
+        )));
+        let mut buf = [0u8; 16];
+        let (len, fin) = server.read_stream(id, &mut buf).expect("read");
+        assert_eq!(&buf[..len], b"ping");
+        assert!(fin);
+        assert!(has_event(&mut server, |event| matches!(
+            event,
+            ConnectionEvent::StreamFinished(stream) if *stream == id
+        )));
+        let written = server.write_stream(id, b"pong", true).expect("write back");
+        assert_eq!(written.accepted, 4);
+        drive(&mut client, &mut server, 10);
+        let (len, fin) = client.read_stream(id, &mut buf).expect("read back");
+        assert_eq!(&buf[..len], b"pong");
+        assert!(fin);
+    }
+
+    #[test]
+    fn uni_streams_are_unidirectional() {
+        let (mut client, mut server) = pair(20);
+        let id = client.open_uni().expect("open uni");
+        assert_eq!(id.raw(), 2);
+        assert!(client.stream(id).expect("stream").recv().is_none());
+        client.write_stream(id, b"hello", true).expect("write");
+        drive(&mut client, &mut server, 10);
+        assert_eq!(server.accept_uni(), Some(id));
+        let mut buf = [0u8; 8];
+        let (len, fin) = server.read_stream(id, &mut buf).expect("read");
+        assert_eq!(&buf[..len], b"hello");
+        assert!(fin);
+        assert_eq!(
+            server.write_stream(id, b"x", false),
+            Err(Error::StreamNotWritable)
+        );
+        assert_eq!(
+            client.read_stream(id, &mut buf),
+            Err(Error::StreamNotReadable)
+        );
+
+        let reverse = server.open_uni().expect("server uni");
+        assert_eq!(reverse.raw(), 3);
+        server.write_stream(reverse, b"back", true).expect("write");
+        drive(&mut client, &mut server, 10);
+        assert_eq!(client.accept_uni(), Some(reverse));
+        let (len, fin) = client.read_stream(reverse, &mut buf).expect("read");
+        assert_eq!(&buf[..len], b"back");
+        assert!(fin);
+    }
+
+    #[test]
+    fn stream_fin_preserves_order_across_writes() {
+        let (mut client, mut server) = pair(20);
+        let id = client.open_bidi().expect("open");
+        client.write_stream(id, b"one", false).expect("first");
+        client.write_stream(id, b"two", false).expect("second");
+        client.write_stream(id, b"", true).expect("fin");
+        drive(&mut client, &mut server, 10);
+        assert_eq!(server.accept_bidi(), Some(id));
+        let mut out = Vec::new();
+        let mut buf = [0u8; 3];
+        loop {
+            let (len, fin) = server.read_stream(id, &mut buf).expect("read");
+            out.extend_from_slice(&buf[..len]);
+            if fin {
+                break;
+            }
+            assert!(len > 0);
+        }
+        assert_eq!(out, b"onetwo");
+    }
+
+    #[test]
+    fn stream_reassembles_out_of_order_frames() {
+        let (mut client, mut server) = pair(20);
+        let id = client.open_bidi().expect("open");
+        let frame = |offset: u64, data: &[u8], fin: bool| StreamFrame {
+            stream_id: id.raw(),
+            offset,
+            data: Bytes::copy_from_slice(data),
+            fin,
+            has_length: true,
+        };
+        server
+            .on_stream_frame(frame(3, b"def", false))
+            .expect("fragment");
+        server
+            .on_stream_frame(frame(0, b"abc", false))
+            .expect("prefix");
+        server.on_stream_frame(frame(6, b"", true)).expect("fin");
+        let mut buf = [0u8; 16];
+        let (len, fin) = server.read_stream(id, &mut buf).expect("read");
+        assert_eq!(&buf[..len], b"abcdef");
+        assert!(fin);
+    }
+
+    #[test]
+    fn flow_control_blocks_and_resumes_write() {
+        let (mut client, mut server) =
+            new_pair_with_parameters(small_parameters(), small_parameters());
+        drive(&mut client, &mut server, 20);
+        assert_eq!(client.state(), State::Established);
+        let id = client.open_bidi().expect("open");
+        let first = client.write_stream(id, b"12345678", false).expect("write");
+        assert_eq!(first.accepted, 8);
+        assert!(!first.blocked);
+        let blocked = client
+            .write_stream(id, b"abcdefgh", false)
+            .expect("write blocked");
+        assert_eq!(blocked.accepted, 0);
+        assert!(blocked.blocked);
+        assert_eq!(client.send_window(), 8);
+        drive(&mut client, &mut server, 10);
+        let mut buf = [0u8; 8];
+        let (len, _) = server.read_stream(id, &mut buf).expect("read");
+        assert_eq!(&buf[..len], b"12345678");
+        drive(&mut client, &mut server, 10);
+        assert!(has_event(&mut client, |event| matches!(
+            event,
+            ConnectionEvent::StreamWritable(stream) if *stream == id
+        )));
+        let resumed = client
+            .write_stream(id, b"abcdefgh", false)
+            .expect("resumed");
+        assert_eq!(resumed.accepted, 8);
+        assert!(!resumed.blocked);
+        drive(&mut client, &mut server, 10);
+        let (len, _) = server.read_stream(id, &mut buf).expect("read");
+        assert_eq!(&buf[..len], b"abcdefgh");
+    }
+
+    #[test]
+    fn stream_limits_and_max_streams_credit() {
+        let parameters = TransportParameters {
+            max_udp_payload_size: Some(1200),
+            initial_max_data: Some(1024),
+            initial_max_stream_data_uni: Some(64),
+            initial_max_streams_uni: Some(2),
+            max_datagram_frame_size: Some(1200),
+            ..TransportParameters::default()
+        };
+        let (mut client, mut server) = new_pair_with_parameters(parameters.clone(), parameters);
+        drive(&mut client, &mut server, 20);
+        let first = client.open_uni().expect("first");
+        let second = client.open_uni().expect("second");
+        assert_eq!(client.open_uni(), Err(Error::StreamsExhausted));
+        for id in [first, second] {
+            client.write_stream(id, b"x", true).expect("write");
+        }
+        drive(&mut client, &mut server, 10);
+        for _ in 0..2 {
+            let id = server.accept_uni().expect("accept");
+            let mut buf = [0u8; 4];
+            let (len, fin) = server.read_stream(id, &mut buf).expect("read");
+            assert_eq!(len, 1);
+            assert!(fin);
+        }
+        drive(&mut client, &mut server, 10);
+        assert!(has_event(&mut client, |event| matches!(
+            event,
+            ConnectionEvent::StreamsAvailable {
+                direction: Direction::Uni
+            }
+        )));
+        let third = client.open_uni().expect("credit granted");
+        assert_eq!(third.index(), 2);
+    }
+
+    #[test]
+    fn connection_flow_control_blocks_across_streams() {
+        let (mut client, mut server) =
+            new_pair_with_parameters(small_parameters(), small_parameters());
+        drive(&mut client, &mut server, 20);
+        let first = client.open_bidi().expect("first");
+        let second = client.open_bidi().expect("second");
+        assert_eq!(
+            client
+                .write_stream(first, b"12345678", false)
+                .expect("first write")
+                .accepted,
+            8
+        );
+        assert_eq!(
+            client
+                .write_stream(second, b"12345678", false)
+                .expect("second write")
+                .accepted,
+            8
+        );
+        assert_eq!(client.send_window(), 0);
+        let blocked = client
+            .write_stream(first, b"x", false)
+            .expect("blocked write");
+        assert_eq!(blocked.accepted, 0);
+        assert!(blocked.blocked);
+        drive(&mut client, &mut server, 10);
+        let mut buf = [0u8; 8];
+        let (len, _) = server.read_stream(first, &mut buf).expect("read first");
+        assert_eq!(len, 8);
+        let (len, _) = server.read_stream(second, &mut buf).expect("read second");
+        assert_eq!(len, 8);
+        drive(&mut client, &mut server, 10);
+        assert!(has_event(&mut client, |event| matches!(
+            event,
+            ConnectionEvent::StreamWritable(_)
+        )));
+        let resumed = client
+            .write_stream(second, b"x", false)
+            .expect("resumed write");
+        assert_eq!(resumed.accepted, 1);
+    }
+
+    #[test]
+    fn receive_rejects_connection_flow_control_violation() {
+        let parameters = TransportParameters {
+            max_udp_payload_size: Some(1200),
+            initial_max_data: Some(1024),
+            initial_max_stream_data_bidi_local: Some(4096),
+            initial_max_stream_data_bidi_remote: Some(4096),
+            initial_max_streams_bidi: Some(8),
+            ..TransportParameters::default()
+        };
+        let (mut client, mut server) = new_pair_with_parameters(parameters.clone(), parameters);
+        drive(&mut client, &mut server, 20);
+        let id = client.open_bidi().expect("open");
+        let frame = StreamFrame {
+            stream_id: id.raw(),
+            offset: 2000,
+            data: Bytes::from_static(b"x"),
+            fin: false,
+            has_length: true,
+        };
+        assert!(matches!(
+            server.on_stream_frame(frame),
+            Err(Error::FlowControl(_))
+        ));
+    }
+
+    #[test]
+    fn many_streams_exchange_and_close() {
+        let (mut client, mut server) = pair(20);
+        let mut ids = Vec::new();
+        for _ in 0..120 {
+            let id = client.open_bidi().expect("open");
+            client.write_stream(id, b"x", true).expect("write");
+            ids.push(id);
+        }
+        drive(&mut client, &mut server, 50);
+        assert_eq!(server.stream_count(), 120);
+        let mut accepted = Vec::new();
+        while let Some(id) = server.accept_bidi() {
+            accepted.push(id);
+        }
+        assert_eq!(accepted, ids);
+        for id in &ids {
+            let mut buf = [0u8; 4];
+            let (len, fin) = server.read_stream(*id, &mut buf).expect("read");
+            assert_eq!(len, 1);
+            assert_eq!(&buf[..len], b"x");
+            assert!(fin);
+        }
+    }
+
+    #[test]
+    fn reset_stream_and_stop_sending() {
+        let (mut client, mut server) = pair(20);
+        let id = client.open_bidi().expect("open");
+        client.write_stream(id, b"hello", false).expect("write");
+        drive(&mut client, &mut server, 10);
+        client.reset_stream(id, 42).expect("reset");
+        drive(&mut client, &mut server, 10);
+        assert!(has_event(&mut server, |event| matches!(
+            event,
+            ConnectionEvent::StreamReset { id: stream, code: 42 } if *stream == id
+        )));
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            server.read_stream(id, &mut buf),
+            Err(Error::StreamReset(42))
+        );
+
+        let second = client.open_bidi().expect("open second");
+        client.write_stream(second, b"data", false).expect("write");
+        drive(&mut client, &mut server, 10);
+        server.stop_sending(second, 9).expect("stop");
+        drive(&mut client, &mut server, 10);
+        assert!(has_event(&mut client, |event| matches!(
+            event,
+            ConnectionEvent::StopSending { id: stream, code: 9 } if *stream == second
+        )));
+        assert_eq!(
+            client
+                .stream(second)
+                .expect("stream")
+                .send()
+                .expect("send")
+                .reset_code(),
+            Some(9)
+        );
+        assert!(has_event(&mut server, |event| matches!(
+            event,
+            ConnectionEvent::StreamReset { id: stream, code: 9 } if *stream == second
+        )));
+    }
+
+    #[cfg(feature = "datagram")]
+    #[test]
+    fn datagrams_roundtrip_and_limits() {
+        let (mut client, mut server) = pair(20);
+        client.send_datagram(b"hello").expect("send");
+        drive(&mut client, &mut server, 10);
+        let mut buf = [0u8; 32];
+        assert_eq!(server.recv_datagram(&mut buf).expect("recv"), Some(5));
+        assert_eq!(&buf[..5], b"hello");
+        assert!(has_event(&mut server, |event| matches!(
+            event,
+            ConnectionEvent::Datagram
+        )));
+        assert_eq!(
+            client.send_datagram(&[0u8; 2000]),
+            Err(Error::DatagramTooLarge)
+        );
+        let mut sent = 0u32;
+        while client.send_datagram(&sent.to_be_bytes()).is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, MAX_DATAGRAM_QUEUE as u32);
+    }
+
+    #[cfg(feature = "datagram")]
+    #[test]
+    fn datagram_receive_queue_drops_oldest() {
+        let (mut client, mut server) = pair(20);
+        for round in 0..2u8 {
+            for index in 0..MAX_DATAGRAM_QUEUE {
+                let value = (round as usize * MAX_DATAGRAM_QUEUE + index) as u8;
+                client.send_datagram(&[value]).expect("queue");
+            }
+            drive(&mut client, &mut server, 10);
+        }
+        assert_eq!(server.dropped_datagrams(), MAX_DATAGRAM_QUEUE as u64);
+        let mut buf = [0u8; 8];
+        let mut received = Vec::new();
+        while let Some(len) = server.recv_datagram(&mut buf).expect("recv") {
+            assert_eq!(len, 1);
+            received.push(buf[0]);
+        }
+        assert_eq!(received.len(), MAX_DATAGRAM_QUEUE);
+        assert_eq!(received[0], MAX_DATAGRAM_QUEUE as u8);
+    }
+
+    #[cfg(feature = "datagram")]
+    #[test]
+    fn datagram_requires_negotiation() {
+        let parameters = TransportParameters {
+            max_udp_payload_size: Some(1200),
+            initial_max_data: Some(1024),
+            initial_max_stream_data_bidi_local: Some(64),
+            initial_max_stream_data_bidi_remote: Some(64),
+            initial_max_streams_bidi: Some(8),
+            ..TransportParameters::default()
+        };
+        let (mut client, mut server) = new_pair_with_parameters(parameters.clone(), parameters);
+        drive(&mut client, &mut server, 20);
+        assert_eq!(client.send_datagram(b"x"), Err(Error::DatagramNotSupported));
+        let mut buf = [0u8; 8];
+        assert_eq!(server.recv_datagram(&mut buf).expect("empty"), None);
+    }
+
+    #[test]
+    fn unknown_stream_is_rejected() {
+        let (mut client, _server) = pair(20);
+        let missing = StreamId::from_raw(0);
+        assert_eq!(
+            client.write_stream(missing, b"x", false),
+            Err(Error::InvalidStream(0))
+        );
+        assert_eq!(
+            client.read_stream(missing, &mut [0u8; 1]),
+            Err(Error::InvalidStream(0))
+        );
+        assert!(client.open_bidi().is_ok());
+    }
+
+    #[test]
+    fn streams_are_unavailable_before_handshake() {
+        let (mut client, _server) = new_pair();
+        assert_eq!(
+            client.open_bidi(),
+            Err(Error::InvalidState("потоки доступны только в Established"))
+        );
+    }
+}

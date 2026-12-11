@@ -1,0 +1,589 @@
+use std::collections::HashMap;
+use std::io;
+
+use bytes::Bytes;
+use silent_hpack::{Decoder, Encoder, HeaderField};
+use silent_http::h2::{error_code, setting_id, Connection, Event, H2Limits, Role, Setting};
+use silent_http::{
+    BodyKind, HeaderName, HeaderValue, Headers, Limits, Method, RequestHead, StatusCode, Version,
+};
+
+use crate::service::{Request, Response, Service};
+use crate::transport::Transport;
+
+pub const H2_PROTOCOL: &[u8] = b"h2";
+pub const HTTP11_PROTOCOL: &[u8] = b"http/1.1";
+
+const READ_CHUNK: usize = 16 * 1024;
+const HEADER_TABLE_SIZE: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Http2,
+    Http11,
+}
+
+pub fn select_protocol(alpn: Option<&[u8]>) -> Protocol {
+    if alpn == Some(H2_PROTOCOL) {
+        Protocol::Http2
+    } else {
+        Protocol::Http11
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Continue,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestError {
+    Malformed,
+    TooLarge,
+}
+
+#[derive(Debug)]
+struct IncomingRequest {
+    head: Option<RequestHead>,
+    expected: Option<u64>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct PendingResponse {
+    body: Bytes,
+    offset: usize,
+}
+
+struct Session {
+    limits: Limits,
+    decoder: Decoder,
+    encoder: Encoder,
+    requests: HashMap<u32, IncomingRequest>,
+    responses: HashMap<u32, PendingResponse>,
+}
+
+pub async fn serve<T: Transport, S: Service>(
+    transport: &mut T,
+    service: &S,
+    limits: Limits,
+) -> io::Result<()> {
+    let h2_limits = h2_limits(limits);
+    let mut connection =
+        Connection::with_limits(Role::Server, h2_limits).map_err(io::Error::other)?;
+    connection.start().map_err(io::Error::other)?;
+    let mut session = Session::new(limits);
+    let mut buffer = vec![0_u8; READ_CHUNK];
+    loop {
+        session.flush(&mut connection, transport).await?;
+        let read = transport.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        let events = match connection.feed(&buffer[..read]) {
+            Ok(events) => events,
+            Err(error) => {
+                let code = error.code();
+                let last_stream_id = connection.last_peer_stream_id();
+                let _ = connection.send_goaway(last_stream_id, code, Bytes::new());
+                session.flush(&mut connection, transport).await?;
+                return Ok(());
+            }
+        };
+        for event in events {
+            if session.handle(&mut connection, event, service).await? == Control::Close {
+                session.flush(&mut connection, transport).await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Session {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            decoder: Decoder::with_limits(decoder_limits(limits)),
+            encoder: Encoder::new(HEADER_TABLE_SIZE),
+            requests: HashMap::new(),
+            responses: HashMap::new(),
+        }
+    }
+
+    async fn handle<S: Service>(
+        &mut self,
+        connection: &mut Connection,
+        event: Event,
+        service: &S,
+    ) -> io::Result<Control> {
+        match event {
+            Event::Settings { settings } => {
+                connection.send_settings_ack().map_err(io::Error::other)?;
+                apply_encoder_settings(&mut self.encoder, &settings)?;
+            }
+            Event::SettingsAck | Event::Priority { .. } => {}
+            Event::Headers {
+                stream_id,
+                end_stream,
+                header_block,
+            } => {
+                return self
+                    .handle_headers(connection, service, stream_id, end_stream, &header_block)
+                    .await;
+            }
+            Event::Data {
+                stream_id,
+                end_stream,
+                data,
+            } => {
+                return self
+                    .handle_data(connection, service, stream_id, end_stream, &data)
+                    .await;
+            }
+            Event::RstStream { stream_id, .. } => {
+                self.requests.remove(&stream_id);
+                self.responses.remove(&stream_id);
+            }
+            Event::Ping { ack: false, opaque } => {
+                connection.send_ping_ack(opaque).map_err(io::Error::other)?;
+            }
+            Event::Ping { ack: true, .. } => {}
+            Event::GoAway { .. } => {
+                self.requests.clear();
+                self.responses.clear();
+                return Ok(Control::Close);
+            }
+            Event::WindowUpdate { .. } => {
+                pump(connection, &mut self.responses)?;
+            }
+        }
+        Ok(Control::Continue)
+    }
+
+    async fn handle_headers<S: Service>(
+        &mut self,
+        connection: &mut Connection,
+        service: &S,
+        stream_id: u32,
+        end_stream: bool,
+        header_block: &[u8],
+    ) -> io::Result<Control> {
+        let fields = match self.decoder.decode(header_block) {
+            Ok((fields, _)) => fields,
+            Err(_) => {
+                self.requests.remove(&stream_id);
+                self.responses.remove(&stream_id);
+                let last_stream_id = connection.last_peer_stream_id();
+                connection
+                    .send_goaway(last_stream_id, error_code::COMPRESSION_ERROR, Bytes::new())
+                    .map_err(io::Error::other)?;
+                return Ok(Control::Close);
+            }
+        };
+        if self
+            .requests
+            .get(&stream_id)
+            .is_some_and(|request| request.head.is_some())
+        {
+            if !end_stream {
+                self.reset(connection, stream_id, error_code::PROTOCOL_ERROR)?;
+                return Ok(Control::Continue);
+            }
+            self.complete(connection, service, stream_id).await?;
+            return Ok(Control::Continue);
+        }
+        match decode_request(&fields, &self.limits) {
+            Ok((head, expected)) => {
+                self.requests.insert(
+                    stream_id,
+                    IncomingRequest {
+                        head: Some(head),
+                        expected,
+                        body: Vec::new(),
+                    },
+                );
+                if end_stream {
+                    self.complete(connection, service, stream_id).await?;
+                }
+                Ok(Control::Continue)
+            }
+            Err(RequestError::TooLarge) => {
+                self.reset(connection, stream_id, error_code::ENHANCE_YOUR_CALM)?;
+                Ok(Control::Continue)
+            }
+            Err(RequestError::Malformed) => {
+                self.reset(connection, stream_id, error_code::PROTOCOL_ERROR)?;
+                Ok(Control::Continue)
+            }
+        }
+    }
+
+    async fn handle_data<S: Service>(
+        &mut self,
+        connection: &mut Connection,
+        service: &S,
+        stream_id: u32,
+        end_stream: bool,
+        data: &Bytes,
+    ) -> io::Result<Control> {
+        if !data.is_empty() {
+            let increment =
+                u32::try_from(data.len()).map_err(|_| io::Error::other("HTTP/2: кадр DATA"))?;
+            connection
+                .send_window_update(0, increment)
+                .map_err(io::Error::other)?;
+            connection
+                .send_window_update(stream_id, increment)
+                .map_err(io::Error::other)?;
+        }
+        if !self.requests.contains_key(&stream_id) {
+            return Ok(Control::Continue);
+        }
+        let limit = usize::try_from(self.limits.max_body_bytes).unwrap_or(usize::MAX);
+        let fits = self
+            .requests
+            .get(&stream_id)
+            .is_some_and(|request| request.body.len().saturating_add(data.len()) <= limit);
+        if !fits {
+            self.reset(connection, stream_id, error_code::ENHANCE_YOUR_CALM)?;
+            return Ok(Control::Continue);
+        }
+        if let Some(request) = self.requests.get_mut(&stream_id) {
+            request.body.extend_from_slice(data);
+        }
+        if end_stream {
+            self.complete(connection, service, stream_id).await?;
+        }
+        Ok(Control::Continue)
+    }
+
+    async fn complete<S: Service>(
+        &mut self,
+        connection: &mut Connection,
+        service: &S,
+        stream_id: u32,
+    ) -> io::Result<()> {
+        let Some(request) = self.requests.remove(&stream_id) else {
+            return Ok(());
+        };
+        let Some(head) = request.head else {
+            return Ok(());
+        };
+        if let Some(expected) = request.expected {
+            let actual = u64::try_from(request.body.len()).unwrap_or(u64::MAX);
+            if expected != actual {
+                connection
+                    .send_rst_stream(stream_id, error_code::PROTOCOL_ERROR)
+                    .map_err(io::Error::other)?;
+                return Ok(());
+            }
+        }
+        let head_only = matches!(head.method, Method::Head);
+        let response = service
+            .call(Request::new(head, Bytes::from(request.body)))
+            .await;
+        let response = if response.is_websocket() {
+            Response::empty(StatusCode::NOT_IMPLEMENTED)
+        } else {
+            response
+        };
+        write_response(
+            connection,
+            &mut self.encoder,
+            &mut self.responses,
+            stream_id,
+            head_only,
+            response,
+        )?;
+        pump(connection, &mut self.responses)
+    }
+
+    fn reset(&mut self, connection: &mut Connection, stream_id: u32, code: u32) -> io::Result<()> {
+        self.requests.remove(&stream_id);
+        self.responses.remove(&stream_id);
+        connection
+            .send_rst_stream(stream_id, code)
+            .map_err(io::Error::other)
+    }
+
+    async fn flush<T: Transport>(
+        &mut self,
+        connection: &mut Connection,
+        transport: &mut T,
+    ) -> io::Result<()> {
+        let output = connection.take_output();
+        if output.is_empty() {
+            return Ok(());
+        }
+        transport.write_all(&output).await
+    }
+}
+
+fn h2_limits(limits: Limits) -> H2Limits {
+    H2Limits {
+        max_header_block_size: limits.max_header_bytes.max(16 * 1024),
+        ..H2Limits::default()
+    }
+}
+
+fn decoder_limits(limits: Limits) -> silent_hpack::Limits {
+    silent_hpack::Limits {
+        max_header_list_size: limits.max_header_bytes,
+        max_header_count: limits.max_header_count,
+        max_table_size: HEADER_TABLE_SIZE,
+        max_string_size: limits.max_header_bytes,
+        max_block_size: limits.max_header_bytes.max(16 * 1024),
+    }
+}
+
+fn apply_encoder_settings(encoder: &mut Encoder, settings: &[Setting]) -> io::Result<()> {
+    for setting in settings {
+        if setting.id == setting_id::HEADER_TABLE_SIZE {
+            let size = usize::try_from(setting.value)
+                .unwrap_or(usize::MAX)
+                .min(encoder.max_table_size());
+            encoder.set_max_table_size(size).map_err(io::Error::other)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_request(
+    fields: &[HeaderField],
+    limits: &Limits,
+) -> Result<(RequestHead, Option<u64>), RequestError> {
+    if fields.len() > limits.max_header_count {
+        return Err(RequestError::TooLarge);
+    }
+    let mut total = 0usize;
+    for field in fields {
+        total = total
+            .saturating_add(field.name.len())
+            .saturating_add(field.value.len());
+    }
+    if total > limits.max_header_bytes {
+        return Err(RequestError::TooLarge);
+    }
+
+    let mut method: Option<Method> = None;
+    let mut target: Option<Bytes> = None;
+    let mut scheme = false;
+    let mut authority: Option<HeaderValue> = None;
+    let mut headers = Headers::with_capacity(fields.len());
+    let mut content_length: Option<u64> = None;
+    let mut regular = false;
+
+    for field in fields {
+        let name = field.name.as_slice();
+        if name.is_empty() {
+            return Err(RequestError::Malformed);
+        }
+        if name.first() == Some(&b':') {
+            if regular {
+                return Err(RequestError::Malformed);
+            }
+            match name {
+                b":method" => {
+                    if method.is_some() {
+                        return Err(RequestError::Malformed);
+                    }
+                    method =
+                        Some(Method::parse(&field.value).map_err(|_| RequestError::Malformed)?);
+                }
+                b":path" => {
+                    if target.is_some() {
+                        return Err(RequestError::Malformed);
+                    }
+                    validate_target(&field.value)?;
+                    target = Some(Bytes::copy_from_slice(&field.value));
+                }
+                b":scheme" => {
+                    if scheme {
+                        return Err(RequestError::Malformed);
+                    }
+                    validate_target(&field.value)?;
+                    scheme = true;
+                }
+                b":authority" => {
+                    if authority.is_some() {
+                        return Err(RequestError::Malformed);
+                    }
+                    authority = Some(
+                        HeaderValue::parse(&field.value).map_err(|_| RequestError::Malformed)?,
+                    );
+                }
+                _ => return Err(RequestError::Malformed),
+            }
+            continue;
+        }
+        regular = true;
+        if name.iter().any(u8::is_ascii_uppercase) {
+            return Err(RequestError::Malformed);
+        }
+        if name.eq_ignore_ascii_case(b"te") {
+            continue;
+        }
+        if is_connection_specific(name) {
+            return Err(RequestError::Malformed);
+        }
+        let header_name = HeaderName::parse(name).map_err(|_| RequestError::Malformed)?;
+        let value = HeaderValue::parse(&field.value).map_err(|_| RequestError::Malformed)?;
+        if header_name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(RequestError::Malformed);
+            }
+            let parsed = std::str::from_utf8(value.as_bytes())
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                .ok_or(RequestError::Malformed)?;
+            if parsed > limits.max_body_bytes {
+                return Err(RequestError::TooLarge);
+            }
+            content_length = Some(parsed);
+        }
+        headers.append(header_name, value);
+    }
+
+    let method = method.ok_or(RequestError::Malformed)?;
+    let is_connect = matches!(method, Method::Connect);
+    let target = if is_connect {
+        if target.is_some() {
+            return Err(RequestError::Malformed);
+        }
+        let authority = authority.as_ref().ok_or(RequestError::Malformed)?;
+        validate_target(authority.as_bytes())?;
+        Bytes::copy_from_slice(authority.as_bytes())
+    } else {
+        if !scheme {
+            return Err(RequestError::Malformed);
+        }
+        target.ok_or(RequestError::Malformed)?
+    };
+    if let Some(authority) = authority {
+        if !headers.contains_str("host") {
+            let host = HeaderName::from_static("host").map_err(|_| RequestError::Malformed)?;
+            headers.append(host, authority);
+        }
+    }
+    let body = match content_length {
+        Some(length) => BodyKind::Fixed(length),
+        None => BodyKind::None,
+    };
+    Ok((
+        RequestHead {
+            method,
+            target,
+            version: Version::Http11,
+            headers,
+            body,
+        },
+        content_length,
+    ))
+}
+
+const CONNECTION_SPECIFIC: [&[u8]; 5] = [
+    b"connection",
+    b"keep-alive",
+    b"proxy-connection",
+    b"transfer-encoding",
+    b"upgrade",
+];
+
+pub(crate) fn is_connection_specific(name: &[u8]) -> bool {
+    CONNECTION_SPECIFIC
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+fn validate_target(target: &[u8]) -> Result<(), RequestError> {
+    if target.is_empty() || target.iter().any(|&byte| byte <= 0x20 || byte == 0x7f) {
+        return Err(RequestError::Malformed);
+    }
+    Ok(())
+}
+
+fn write_response(
+    connection: &mut Connection,
+    encoder: &mut Encoder,
+    pending: &mut HashMap<u32, PendingResponse>,
+    stream_id: u32,
+    head_only: bool,
+    response: Response,
+) -> io::Result<()> {
+    let Response {
+        status,
+        headers,
+        body,
+        ..
+    } = response;
+    let body_allowed = status.allows_body();
+    let mut fields: Vec<HeaderField> = Vec::with_capacity(headers.len() + 2);
+    fields.push(HeaderField::new(":status", status.as_u16().to_string()));
+    if body_allowed {
+        fields.push(HeaderField::new("content-length", body.len().to_string()));
+    }
+    for (name, value) in headers.iter() {
+        let name = name.as_bytes();
+        if is_connection_specific(name) || name.eq_ignore_ascii_case(b"content-length") {
+            continue;
+        }
+        fields.push(HeaderField::new(name, value.as_bytes()));
+    }
+    let block = encoder.encode(&fields).map_err(io::Error::other)?;
+    let has_body = body_allowed && !head_only && !body.is_empty();
+    connection
+        .send_headers(stream_id, Bytes::from(block), !has_body)
+        .map_err(io::Error::other)?;
+    if has_body {
+        pending.insert(stream_id, PendingResponse { body, offset: 0 });
+    }
+    Ok(())
+}
+
+fn pump(
+    connection: &mut Connection,
+    pending: &mut HashMap<u32, PendingResponse>,
+) -> io::Result<()> {
+    let mut finished = Vec::new();
+    for (&stream_id, response) in pending.iter_mut() {
+        loop {
+            let remaining = response.body.len().saturating_sub(response.offset);
+            if remaining == 0 {
+                finished.push(stream_id);
+                break;
+            }
+            let Some(stream) = connection.stream(stream_id) else {
+                finished.push(stream_id);
+                break;
+            };
+            if !stream.state().can_send() {
+                finished.push(stream_id);
+                break;
+            }
+            let window = stream
+                .send_window()
+                .min(connection.connection_send_window())
+                .max(0);
+            let available = usize::try_from(window).unwrap_or(usize::MAX);
+            if available == 0 {
+                break;
+            }
+            let take = remaining.min(available);
+            let end = response.offset + take;
+            let end_stream = end == response.body.len();
+            connection
+                .send_data(
+                    stream_id,
+                    response.body.slice(response.offset..end),
+                    end_stream,
+                )
+                .map_err(io::Error::other)?;
+            response.offset = end;
+        }
+    }
+    for stream_id in finished {
+        pending.remove(&stream_id);
+    }
+    Ok(())
+}
