@@ -31,6 +31,16 @@
 
 Вариант B даёт deployment-native, но не execution-native. Вариант A даёт оба. Вариант C — промежуточный: статика и часть динамики в Rust, сложные острова — в движке.
 
+### 1.1. Текущий статус (2026-12-12)
+
+Реализовано в `silent-ssr`:
+
+- native Rust HTML/component engine: `View`, `Element`, `Document`, `For`/`If`/`Match`, экранирование, лимиты байт/глубины/узлов, XSS-тесты;
+- feature `js-engine`: `JsRenderer`, `JsBundle` (script и in-memory ESM с allowlist), `precompile`, `StatePolicy`, `JsBundlePool` с очередью и poisoned-изолятами, `hydration_script` с безопасным JSON;
+- feature `tsx`: `TsxRenderer`/`TsxBundle` — end-to-end `TSX → silent-transform → JS → QuickJS → HTML` без Node.js; встроенный runtime-шим `@ivlev-dev/silent-core/jsx-runtime`, экранирование, списки, условия, вложенные компоненты, `spread`/`style`/динамические атрибуты.
+
+Ограничения текущего этапа: один TSX-файл без относительных импортов, синхронные компоненты, нет реального стриминга из движка, гидрация пока не связывает `hydration_script` с бандлом, нет шимов Node API. Следующие шаги — S2/S3: сборка реального entry, гидрационные маркеры, пул на worker, стриминг.
+
 ## 2. Инварианты SSR
 
 Любой выбранный вариант обязан соблюдать следующие правила.

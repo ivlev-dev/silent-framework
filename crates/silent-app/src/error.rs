@@ -1,5 +1,6 @@
 use std::fmt;
 
+use bytes::Bytes;
 use silent_http::{HttpError, StatusCode};
 
 use silent_httpd::Response;
@@ -15,6 +16,8 @@ pub enum AppError {
     NotFound(String),
     MethodNotAllowed(String),
     Conflict(String),
+    UnsupportedMediaType(String),
+    PayloadTooLarge(String),
     UnprocessableEntity(String),
     Validation(ValidationErrors),
     Internal(String),
@@ -50,6 +53,14 @@ impl AppError {
         Self::Conflict(message.into())
     }
 
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self::UnsupportedMediaType(message.into())
+    }
+
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::PayloadTooLarge(message.into())
+    }
+
     pub fn unprocessable(message: impl Into<String>) -> Self {
         Self::UnprocessableEntity(message.into())
     }
@@ -62,6 +73,26 @@ impl AppError {
         Self::Custom(Box::new(response))
     }
 
+    pub fn unauthorized_challenge(message: impl Into<String>, challenge: impl AsRef<str>) -> Self {
+        let status = StatusCode::UNAUTHORIZED;
+        let message = message.into();
+        let payload = serde_json::json!({
+            "error": {
+                "status": status.as_u16(),
+                "message": message,
+            }
+        });
+        let body = serde_json::to_vec(&payload).unwrap_or_default();
+        let mut response = Response::new(status, Bytes::from(body));
+        let _ = response
+            .headers
+            .append_static("content-type", "application/json");
+        let _ = response
+            .headers
+            .append_str("www-authenticate", challenge.as_ref());
+        Self::Custom(Box::new(response))
+    }
+
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::Status(status) => *status,
@@ -71,6 +102,8 @@ impl AppError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::PayloadTooLarge(_) => StatusCode::CONTENT_TOO_LARGE,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_CONTENT,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_CONTENT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -87,6 +120,8 @@ impl AppError {
             | Self::NotFound(message)
             | Self::MethodNotAllowed(message)
             | Self::Conflict(message)
+            | Self::UnsupportedMediaType(message)
+            | Self::PayloadTooLarge(message)
             | Self::UnprocessableEntity(message)
             | Self::Internal(message) => Some(message),
         }
@@ -112,6 +147,12 @@ impl From<HttpError> for AppError {
 
 impl From<serde_json::Error> for AppError {
     fn from(error: serde_json::Error) -> Self {
+        Self::BadRequest(error.to_string())
+    }
+}
+
+impl From<serde_urlencoded::de::Error> for AppError {
+    fn from(error: serde_urlencoded::de::Error) -> Self {
         Self::BadRequest(error.to_string())
     }
 }

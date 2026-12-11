@@ -10,11 +10,12 @@ use crate::postgres::error::{PgError, SqlState};
 use crate::postgres::message::{
     self, AuthenticationRequest, BackendMessage, PgValue, QueryResult, TxStatus,
 };
+use crate::postgres::transport::PgTransport;
 
 const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 pub struct PgClient {
-    stream: TcpStream,
+    transport: PgTransport,
     address: SocketAddr,
     config: PgConfig,
     read_buffer: Vec<u8>,
@@ -32,8 +33,9 @@ impl PgClient {
             None => TcpStream::connect(address).await,
         }
         .map_err(PgError::Io)?;
+        let transport = open_transport(stream, &config).await?;
         let mut client = Self {
-            stream,
+            transport,
             address,
             config,
             read_buffer: Vec::new(),
@@ -42,22 +44,11 @@ impl PgClient {
             backend_key: None,
             transaction: TxStatus::Idle,
         };
-        client.negotiate().await?;
+        client.startup().await?;
         Ok(client)
     }
 
-    async fn negotiate(&mut self) -> Result<(), PgError> {
-        if self.config.sslmode != SslMode::Disable {
-            self.send(&codec::ssl_request()).await?;
-            let response = self.read_byte().await?;
-            match response {
-                b'N' if self.config.sslmode == SslMode::Prefer => {}
-                b'N' => return Err(PgError::TlsUnsupported),
-                b'S' => return Err(PgError::TlsUnsupported),
-                _ => return Err(PgError::protocol("неожиданный ответ на SSLRequest")),
-            }
-        }
-
+    async fn startup(&mut self) -> Result<(), PgError> {
         let params = [
             ("user", self.config.user.as_str()),
             ("database", self.config.database.as_str()),
@@ -193,6 +184,10 @@ impl PgClient {
         self.collect_results().await
     }
 
+    /// Отправляет CancelRequest по отдельному незашифрованному соединению.
+    /// Протокол Postgres не предусматривает TLS для CancelRequest: libpq
+    /// также открывает для отмены обычное TCP-соединение, даже если основная
+    /// сессия защищена TLS.
     pub async fn cancel(&self) -> Result<(), PgError> {
         let (process_id, secret_key) = self
             .backend_key
@@ -208,9 +203,9 @@ impl PgClient {
         Ok(())
     }
 
-    pub async fn terminate(self) -> Result<(), PgError> {
+    pub async fn terminate(mut self) -> Result<(), PgError> {
         self.send(&message::terminate_message()).await?;
-        let _ = self.stream.shutdown(Shutdown::Both).await;
+        self.transport.close().await;
         Ok(())
     }
 
@@ -318,12 +313,6 @@ impl PgClient {
         BackendMessage::parse(tag, &body)
     }
 
-    async fn read_byte(&mut self) -> Result<u8, PgError> {
-        let mut value = [0u8; 1];
-        self.read_exact(&mut value).await?;
-        Ok(value[0])
-    }
-
     async fn read_exact(&mut self, output: &mut [u8]) -> Result<(), PgError> {
         let mut filled = 0usize;
         while filled < output.len() {
@@ -338,7 +327,7 @@ impl PgClient {
             self.read_buffer.clear();
             self.read_position = 0;
             let mut chunk = [0u8; 8192];
-            let read = self.stream.read(&mut chunk).await.map_err(PgError::Io)?;
+            let read = self.transport.read(&mut chunk).await?;
             if read == 0 {
                 return Err(PgError::Closed);
             }
@@ -347,8 +336,8 @@ impl PgClient {
         Ok(())
     }
 
-    async fn send(&self, data: &[u8]) -> Result<(), PgError> {
-        self.stream.write_all(data).await.map_err(PgError::Io)
+    async fn send(&mut self, data: &[u8]) -> Result<(), PgError> {
+        self.transport.write_all(data).await
     }
 
     fn password(&self) -> Result<&str, PgError> {
@@ -356,6 +345,34 @@ impl PgClient {
             .password
             .as_deref()
             .ok_or_else(|| PgError::Authentication("сервер требует пароль".to_owned()))
+    }
+}
+
+async fn open_transport(stream: TcpStream, config: &PgConfig) -> Result<PgTransport, PgError> {
+    if config.sslmode == SslMode::Disable {
+        return Ok(PgTransport::plain(stream));
+    }
+    stream
+        .write_all(&codec::ssl_request())
+        .await
+        .map_err(PgError::Io)?;
+    let mut response = [0u8; 1];
+    let mut filled = 0usize;
+    while filled < response.len() {
+        let read = stream
+            .read(&mut response[filled..])
+            .await
+            .map_err(PgError::Io)?;
+        if read == 0 {
+            return Err(PgError::Closed);
+        }
+        filled += read;
+    }
+    match response[0] {
+        b'N' if config.sslmode == SslMode::Prefer => Ok(PgTransport::plain(stream)),
+        b'N' => Err(PgError::TlsUnsupported),
+        b'S' => PgTransport::upgrade(stream, config).await,
+        _ => Err(PgError::protocol("неожиданный ответ на SSLRequest")),
     }
 }
 

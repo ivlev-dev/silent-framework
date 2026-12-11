@@ -8,6 +8,8 @@ mod escape;
 #[cfg(feature = "js-engine")]
 mod js;
 mod render;
+#[cfg(feature = "tsx")]
+pub mod tsx;
 mod view;
 
 pub use component::{Component, For, If, KeyedFor, Match};
@@ -16,8 +18,13 @@ pub use element::{AttrValue, Element, IntoClass, IntoStyle};
 pub use error::RenderError;
 pub use escape::{escape_html, escape_html_into};
 #[cfg(feature = "js-engine")]
-pub use js::{JsError, JsLimits, JsRenderer};
+pub use js::{
+    escape_json_for_script, hydration_script, JsBundle, JsBundlePool, JsBundlePoolConfig, JsError,
+    JsLimits, JsPoolLease, JsRenderer, RenderChunk, StatePolicy,
+};
 pub use render::{render_with_limits, render_with_limits_to_writer, RenderContext, RenderLimits};
+#[cfg(feature = "tsx")]
+pub use tsx::{TsxBundle, TsxError, TsxOptions, TsxRenderer, SILENT_SSR_RUNTIME};
 pub use view::{Fragment, Raw, Text, TrustedHtml, View, ViewExt};
 
 pub type Html = Element;

@@ -186,7 +186,7 @@ fn build_route(route: &RouteMethod, self_ty: &Type, prefix: &str) -> syn::Result
         let Some(expression) = pat_expression(&argument.pat) else {
             return Err(syn::Error::new(
                 argument.span,
-                "неподдерживаемый шаблон аргумента, используйте имя или Path(value)/Json(value)/Query(value)/State(value)",
+                "неподдерживаемый шаблон аргумента, используйте имя или Path(value)/Json(value)/Form(value)/Query(value)/Auth(value)/State(value)",
             ));
         };
         call_arguments.push(expression);
@@ -240,7 +240,7 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
     let head = type_head(ty).ok_or_else(|| {
         syn::Error::new(
             argument.span,
-            "тип аргумента должен быть Path<T>, Json<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T> или HeaderValue",
+            "тип аргумента должен быть Path<T>, Json<T>, Form<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, Cookies, Bearer, Basic, Auth<T>, Authenticated<T> или RequestContext",
         )
     })?;
 
@@ -289,6 +289,40 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
                 <::silent_app::Query<#inner> as ::silent_app::FromRequest>::from_request(&__ctx)?
             )
         }
+        "Form" => {
+            let inner = single_generic_type(ty)
+                .ok_or_else(|| syn::Error::new(argument.span, "Form должен иметь тип Form<T>"))?;
+            quote!(
+                <::silent_app::Form<#inner> as ::silent_app::FromRequest>::from_request(&__ctx)?
+            )
+        }
+        "Cookies" => {
+            quote!(<::silent_app::Cookies as ::silent_app::FromRequest>::from_request(&__ctx)?)
+        }
+        "Bearer" => {
+            quote!(<::silent_app::Bearer as ::silent_app::FromRequest>::from_request(&__ctx)?)
+        }
+        "Basic" => {
+            quote!(<::silent_app::Basic as ::silent_app::FromRequest>::from_request(&__ctx)?)
+        }
+        "Auth" => {
+            let inner = single_generic_type(ty)
+                .ok_or_else(|| syn::Error::new(argument.span, "Auth должен иметь тип Auth<T>"))?;
+            quote!(
+                <::silent_app::Auth<#inner> as ::silent_app::FromRequest>::from_request(&__ctx)?
+            )
+        }
+        "Authenticated" => {
+            let inner = single_generic_type(ty).ok_or_else(|| {
+                syn::Error::new(
+                    argument.span,
+                    "Authenticated должен иметь тип Authenticated<T>",
+                )
+            })?;
+            quote!(
+                <::silent_app::Authenticated<#inner> as ::silent_app::FromRequest>::from_request(&__ctx)?
+            )
+        }
         "State" => {
             let inner = single_generic_type(ty)
                 .ok_or_else(|| syn::Error::new(argument.span, "State должен иметь тип State<T>"))?;
@@ -328,7 +362,7 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
             return Err(syn::Error::new(
                 argument.span,
                 format!(
-                    "неизвестный экстрактор `{other}`: поддержаны Path<T>, Json<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, RequestContext"
+                    "неизвестный экстрактор `{other}`: поддержаны Path<T>, Json<T>, Form<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, Cookies, Bearer, Basic, Auth<T>, Authenticated<T>, RequestContext"
                 ),
             ));
         }

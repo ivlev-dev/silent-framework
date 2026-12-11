@@ -7,6 +7,7 @@ mod message;
 mod pool;
 mod repository;
 mod sql;
+mod transport;
 
 pub use client::PgClient;
 pub use config::{PgConfig, SslMode};

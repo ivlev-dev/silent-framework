@@ -62,6 +62,7 @@ pub enum PgError {
     Config(&'static str),
     Conversion(&'static str),
     Unsupported(&'static str),
+    Tls(silent_tls::TlsError),
     TlsUnsupported,
     Closed,
     PoolClosed,
@@ -104,6 +105,7 @@ impl fmt::Display for PgError {
             Self::Unsupported(feature) => {
                 write!(formatter, "функция не поддерживается: {feature}")
             }
+            Self::Tls(error) => write!(formatter, "ошибка TLS: {error}"),
             Self::TlsUnsupported => formatter.write_str("TLS не поддерживается"),
             Self::Closed => formatter.write_str("соединение закрыто"),
             Self::PoolClosed => formatter.write_str("пул соединений закрыт"),
@@ -115,6 +117,7 @@ impl Error for PgError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Tls(error) => Some(error),
             _ => None,
         }
     }

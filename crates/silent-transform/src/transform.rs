@@ -1952,7 +1952,7 @@ impl Visit for ExprValidator<'_> {
                         Expr::OptChain(inner) => opt_chain_root(inner),
                         _ => Some(member_root(&call.callee)),
                     };
-                    if root.map_or(true, |root| !root_is_allowed(root, &self.roots)) {
+                    if root.is_none_or(|root| !root_is_allowed(root, &self.roots)) {
                         self.error(
                             "вызов метода во view разрешён только на props, this.vm и локальных значениях отображения",
                         );

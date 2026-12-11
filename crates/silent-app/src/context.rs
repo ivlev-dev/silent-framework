@@ -17,6 +17,8 @@ pub struct RequestContext {
     params: HashMap<String, String>,
     query: HashMap<String, String>,
     state: StateMap,
+    extensions: StateMap,
+    request_id: Option<Arc<str>>,
 }
 
 impl RequestContext {
@@ -31,6 +33,8 @@ impl RequestContext {
             params,
             query,
             state,
+            extensions: StateMap::new(),
+            request_id: None,
         }
     }
 
@@ -162,5 +166,31 @@ impl RequestContext {
         T: Send + Sync + 'static,
     {
         self.state.get::<T>()
+    }
+
+    pub fn insert_extension<T>(&mut self, value: T)
+    where
+        T: Send + Sync + 'static,
+    {
+        self.extensions.insert(value);
+    }
+
+    pub fn extension<T>(&self) -> Option<Arc<T>>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.extensions.get::<T>()
+    }
+
+    pub fn extensions(&self) -> &StateMap {
+        &self.extensions
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
+    pub fn set_request_id(&mut self, id: impl Into<Arc<str>>) {
+        self.request_id = Some(id.into());
     }
 }

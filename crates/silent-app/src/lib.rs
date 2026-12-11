@@ -3,13 +3,17 @@
 extern crate self as silent_app;
 
 mod app;
+mod auth;
 mod context;
+mod cookies;
 mod di;
 mod error;
 mod extract;
+mod form;
 mod handler;
 mod middleware;
 mod query;
+mod request_id;
 mod response;
 mod router;
 mod state;
@@ -17,13 +21,20 @@ mod url;
 pub mod validation;
 
 pub use app::{App, Controller};
+pub use auth::{
+    Auth, AuthMiddleware, AuthState, AuthVerifier, AuthVerifyFn, Authenticated, Authenticator,
+    Basic, BasicAuth, Bearer, BearerAuth, BASIC_CHALLENGE, BEARER_CHALLENGE,
+};
 pub use context::RequestContext;
+pub use cookies::{Cookies, SameSite, SetCookie, SetCookies};
 pub use di::{AppContext, DiError, Injectable};
 pub use error::AppError;
 pub use extract::{FromRequest, Header, Path};
+pub use form::{BodyLimit, Form, DEFAULT_FORM_BODY_LIMIT};
 pub use handler::{BoxFuture, Handler};
 pub use middleware::{Middleware, Next};
 pub use query::Query;
+pub use request_id::{generate_request_id, RequestId, REQUEST_ID_HEADER};
 pub use response::{Html, IntoResponse, Json};
 pub use router::{RoutePattern, Segment};
 pub use silent_app_macros::{controller, delete, get, injectable, patch, post, put, Validate};

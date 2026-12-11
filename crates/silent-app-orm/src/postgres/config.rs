@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::postgres::error::PgError;
@@ -9,6 +10,8 @@ pub enum SslMode {
     Disable,
     Prefer,
     Require,
+    VerifyCa,
+    VerifyFull,
 }
 
 impl SslMode {
@@ -17,8 +20,14 @@ impl SslMode {
             "disable" => Ok(Self::Disable),
             "prefer" => Ok(Self::Prefer),
             "require" => Ok(Self::Require),
+            "verify-ca" | "verify_ca" => Ok(Self::VerifyCa),
+            "verify-full" | "verify_full" => Ok(Self::VerifyFull),
             _ => Err(PgError::Config("неизвестный sslmode")),
         }
+    }
+
+    pub(crate) fn verifies_certificate(self) -> bool {
+        matches!(self, Self::VerifyCa | Self::VerifyFull)
     }
 }
 
@@ -30,6 +39,9 @@ pub struct PgConfig {
     pub password: Option<String>,
     pub database: String,
     pub sslmode: SslMode,
+    pub ssl_root_cert: Option<PathBuf>,
+    pub ssl_client_cert: Option<(PathBuf, PathBuf)>,
+    pub ssl_server_name: Option<String>,
     pub connect_timeout: Option<Duration>,
     pub application_name: String,
 }
@@ -43,6 +55,9 @@ impl PgConfig {
             password: None,
             database: database.into(),
             sslmode: SslMode::Disable,
+            ssl_root_cert: None,
+            ssl_client_cert: None,
+            ssl_server_name: None,
             connect_timeout: None,
             application_name: "silent-app-orm".to_owned(),
         }
@@ -78,6 +93,24 @@ impl PgConfig {
         self
     }
 
+    pub fn ssl_root_cert(mut self, path: impl AsRef<Path>) -> Self {
+        self.ssl_root_cert = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn ssl_client_cert(mut self, certificate: impl AsRef<Path>, key: impl AsRef<Path>) -> Self {
+        self.ssl_client_cert = Some((
+            certificate.as_ref().to_path_buf(),
+            key.as_ref().to_path_buf(),
+        ));
+        self
+    }
+
+    pub fn ssl_server_name(mut self, name: impl Into<String>) -> Self {
+        self.ssl_server_name = Some(name.into());
+        self
+    }
+
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self
@@ -98,5 +131,45 @@ impl PgConfig {
         addresses
             .next()
             .ok_or(PgError::Config("хост не вернул ни одного адреса"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssl_mode_parses_libpq_names() {
+        assert!(matches!(SslMode::parse("disable"), Ok(SslMode::Disable)));
+        assert!(matches!(SslMode::parse("prefer"), Ok(SslMode::Prefer)));
+        assert!(matches!(SslMode::parse("require"), Ok(SslMode::Require)));
+        assert!(matches!(SslMode::parse("verify-ca"), Ok(SslMode::VerifyCa)));
+        assert!(matches!(
+            SslMode::parse("verify-full"),
+            Ok(SslMode::VerifyFull)
+        ));
+        assert!(SslMode::parse("on").is_err());
+    }
+
+    #[test]
+    fn tls_builders_store_options() {
+        let config = PgConfig::new("user", "db")
+            .sslmode(SslMode::VerifyFull)
+            .ssl_root_cert("/etc/ssl/root.pem")
+            .ssl_client_cert("/etc/ssl/client.pem", "/etc/ssl/client.key")
+            .ssl_server_name("db.internal");
+        assert_eq!(config.sslmode, SslMode::VerifyFull);
+        assert_eq!(
+            config.ssl_root_cert.as_deref(),
+            Some(Path::new("/etc/ssl/root.pem"))
+        );
+        assert_eq!(
+            config.ssl_client_cert,
+            Some((
+                PathBuf::from("/etc/ssl/client.pem"),
+                PathBuf::from("/etc/ssl/client.key")
+            ))
+        );
+        assert_eq!(config.ssl_server_name.as_deref(), Some("db.internal"));
     }
 }

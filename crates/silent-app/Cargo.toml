@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_urlencoded = "0.7"
 silent-http.workspace = true
 silent-httpd.workspace = true
 silent-ssr.workspace = true
@@ -15,3 +17,5 @@ silent-app-macros.workspace = true
 
 [dev-dependencies]
 silent-io.workspace = true
+silent-app-events.workspace = true
+silent-app-orm.workspace = true

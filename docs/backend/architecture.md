@@ -579,6 +579,22 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 - B8 требует работающего SSR-этапа S2 из `docs/backend/ssr.md`; до этого HTML-ответы могут быть статическими.
 - Каждый этап закрывается тестами и example-приложением; «почти готово» не считается выходом.
 
+### 9.1. Текущий статус (2026-12-12)
+
+| Этап | Статус | Реализовано | Осталось |
+| --- | --- | --- | --- |
+| B0 | готово | ADR, крейты `silent-app`, `silent-app-macros`, `silent-app-orm`, `silent-app-events`, `silent-ssr`, примеры, скрипты `test/check/fmt:backend` | — |
+| B1 | готово | `App`/`Service`, router, `Path`/`Query`/`Json`/`Header`/`Form`/`Cookies`, middleware, 404/405/OPTIONS/HEAD, лимиты тела, `RequestId` | — |
+| B2 | частично | compile-DI (`#[injectable]`, `AppContext`, `provide_injectable`), worker-shared `State` | конфигурация, lifecycle-хуки, фабрика worker-состояния |
+| B3 | готово | `#[derive(Validate)]`, `Validated`/`ValidatedQuery`, 422 JSON, `Bearer`/`Basic`/`Auth<T>` | content negotiation |
+| B4 | частично | MVC-контроллеры, application service в примере `examples/full.rs`, `MemoryRepository`/`UnitOfWork` | формальный каталог DDD-модулей, кэш, спека репозиториев |
+| B5 | частично | typed in-process `EventBus`, async handlers, unsubscribe, агрегация ошибок | outbox, внешний брокер, межворкерная доставка |
+| B6 | нет | — | observability, rate limit, graceful shutdown, health |
+| B7 | частично | Postgres wire v3: startup/SCRAM/MD5/cleartext, simple/extended query, TLS (`Prefer`/`Require`/`VerifyCa`/`VerifyFull`, mTLS), пул, `PgRepository` | COPY, LISTEN/NOTIFY, binary-формат, миграции, streaming rows |
+| B8 | частично | native Rust SSR, `js-engine` (`JsBundle`/пул/гидрация), TSX→JS→QuickJS pipeline, пример полного приложения | streaming response, production-бенчмарки SSR, гидрация реального бандла |
+
+Проверки: `cargo test` по backend-крейтам, `clippy -D warnings`, `fmt --check`; серверные conformance-наборы не затронуты.
+
 ## 10. Риски и открытые вопросы
 
 | Риск | Влияние | Смягчение |

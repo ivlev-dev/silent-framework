@@ -5,14 +5,22 @@ use std::time::{Duration, Instant};
 
 use rquickjs::{Context, Ctx, Error as EngineError, Function, Object, Runtime, Value};
 
-const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_MAX_PROPS_BYTES: usize = 1024 * 1024;
-const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+mod bundle;
+mod hydration;
+mod pool;
 
-const CONSOLE_SHIM: &str = r#"
+pub use bundle::{JsBundle, RenderChunk, StatePolicy};
+pub use hydration::{escape_json_for_script, hydration_script};
+pub use pool::{JsBundlePool, JsBundlePoolConfig, JsPoolLease};
+
+pub(crate) const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_PROPS_BYTES: usize = 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) const CONSOLE_SHIM: &str = r#"
 globalThis.console = Object.freeze({
     log() {},
     info() {},
@@ -95,12 +103,17 @@ pub enum JsError {
     PropsLimitExceeded { limit: usize, size: usize },
     OutputLimitExceeded { limit: usize, size: usize },
     InvalidProps { message: String },
+    InvalidBundle { message: String },
     Script { message: String },
     FunctionNotFound { name: String },
     Exception { message: String },
     TypeMismatch { message: String },
     Timeout { millis: u64 },
     MemoryLimit { limit: usize },
+    Pending,
+    PoolExhausted { capacity: usize },
+    InvalidPool { message: String },
+    Writer,
     Engine { message: String },
 }
 
@@ -123,6 +136,7 @@ impl fmt::Display for JsError {
                 )
             }
             Self::InvalidProps { message } => write!(formatter, "invalid props json: {message}"),
+            Self::InvalidBundle { message } => write!(formatter, "invalid js bundle: {message}"),
             Self::Script { message } => write!(formatter, "script evaluation failed: {message}"),
             Self::FunctionNotFound { name } => {
                 write!(formatter, "render function not found: {name}")
@@ -133,6 +147,17 @@ impl fmt::Display for JsError {
             Self::MemoryLimit { limit } => {
                 write!(formatter, "render exceeded memory limit of {limit} bytes")
             }
+            Self::Pending => write!(formatter, "module evaluation did not settle synchronously"),
+            Self::PoolExhausted { capacity } => {
+                write!(
+                    formatter,
+                    "js isolate pool exhausted (capacity: {capacity})"
+                )
+            }
+            Self::InvalidPool { message } => {
+                write!(formatter, "invalid js isolate pool: {message}")
+            }
+            Self::Writer => write!(formatter, "render output writer failed"),
             Self::Engine { message } => write!(formatter, "javascript engine error: {message}"),
         }
     }
@@ -140,12 +165,74 @@ impl fmt::Display for JsError {
 
 impl std::error::Error for JsError {}
 
+pub(crate) struct Interrupt {
+    deadline: Arc<Mutex<Option<Instant>>>,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl Interrupt {
+    pub(crate) fn new() -> Self {
+        Self {
+            deadline: Arc::new(Mutex::new(None)),
+            interrupted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn install(&self, runtime: &Runtime) {
+        let deadline = Arc::clone(&self.deadline);
+        let interrupted = Arc::clone(&self.interrupted);
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            let expired = deadline
+                .lock()
+                .map(|deadline| deadline.is_some_and(|deadline| Instant::now() >= deadline))
+                .unwrap_or(true);
+            if expired {
+                interrupted.store(true, Ordering::SeqCst);
+            }
+            expired
+        })));
+    }
+
+    pub(crate) fn begin(&self, timeout: Option<Duration>) {
+        self.interrupted.store(false, Ordering::SeqCst);
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline = timeout.map(|timeout| Instant::now() + timeout);
+        }
+    }
+
+    pub(crate) fn end(&self) {
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline = None;
+        }
+    }
+
+    pub(crate) fn fired(&self) -> bool {
+        self.interrupted.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) fn timeout_error(limits: &JsLimits) -> JsError {
+    let millis = limits
+        .timeout
+        .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    JsError::Timeout { millis }
+}
+
+pub(crate) fn is_fatal<T>(result: &Result<T, JsError>) -> bool {
+    matches!(
+        result,
+        Err(JsError::Timeout { .. })
+            | Err(JsError::MemoryLimit { .. })
+            | Err(JsError::Engine { .. })
+    )
+}
+
 pub struct JsRenderer {
     runtime: Runtime,
     context: Context,
     limits: JsLimits,
-    deadline: Arc<Mutex<Option<Instant>>>,
-    interrupted: Arc<AtomicBool>,
+    interrupt: Interrupt,
 }
 
 impl JsRenderer {
@@ -158,23 +245,8 @@ impl JsRenderer {
         runtime.set_memory_limit(limits.memory_bytes);
         runtime.set_max_stack_size(limits.stack_bytes.max(1));
 
-        let deadline = Arc::new(Mutex::new(None));
-        let interrupted = Arc::new(AtomicBool::new(false));
-
-        {
-            let deadline = Arc::clone(&deadline);
-            let interrupted = Arc::clone(&interrupted);
-            runtime.set_interrupt_handler(Some(Box::new(move || {
-                let expired = deadline
-                    .lock()
-                    .map(|deadline| deadline.is_some_and(|deadline| Instant::now() >= deadline))
-                    .unwrap_or(true);
-                if expired {
-                    interrupted.store(true, Ordering::SeqCst);
-                }
-                expired
-            })));
-        }
+        let interrupt = Interrupt::new();
+        interrupt.install(&runtime);
 
         let context = Context::full(&runtime).map_err(engine_error)?;
         context
@@ -185,8 +257,7 @@ impl JsRenderer {
             runtime,
             context,
             limits,
-            deadline,
-            interrupted,
+            interrupt,
         })
     }
 
@@ -222,40 +293,18 @@ impl JsRenderer {
             }
         })?;
 
-        self.begin();
+        self.interrupt.begin(self.limits.timeout);
         let result = self
             .context
             .with(|ctx| render_in_context(&ctx, source, function, props_json, &self.limits));
-        let timed_out = self.interrupted.load(Ordering::SeqCst);
-        self.end();
+        let timed_out = self.interrupt.fired();
+        self.interrupt.end();
 
         match result {
-            Err(_) if timed_out => Err(self.timeout_error()),
-            Ok(_) if timed_out => Err(self.timeout_error()),
+            Err(_) if timed_out => Err(timeout_error(&self.limits)),
+            Ok(_) if timed_out => Err(timeout_error(&self.limits)),
             other => other,
         }
-    }
-
-    fn begin(&self) {
-        self.interrupted.store(false, Ordering::SeqCst);
-        if let Ok(mut deadline) = self.deadline.lock() {
-            *deadline = self.limits.timeout.map(|timeout| Instant::now() + timeout);
-        }
-    }
-
-    fn end(&self) {
-        if let Ok(mut deadline) = self.deadline.lock() {
-            *deadline = None;
-        }
-    }
-
-    fn timeout_error(&self) -> JsError {
-        let millis = self
-            .limits
-            .timeout
-            .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        JsError::Timeout { millis }
     }
 }
 
@@ -298,13 +347,18 @@ fn render_in_context(
 }
 
 #[derive(Clone, Copy)]
-enum ErrorKind {
+pub(crate) enum ErrorKind {
     Script,
     Runtime,
     Props,
 }
 
-fn map_error(ctx: &Ctx<'_>, limits: &JsLimits, error: EngineError, kind: ErrorKind) -> JsError {
+pub(crate) fn map_error(
+    ctx: &Ctx<'_>,
+    limits: &JsLimits,
+    error: EngineError,
+    kind: ErrorKind,
+) -> JsError {
     let fallback = error.to_string();
     let message = match error {
         EngineError::Exception => exception_message(ctx),
@@ -316,6 +370,7 @@ fn map_error(ctx: &Ctx<'_>, limits: &JsLimits, error: EngineError, kind: ErrorKi
         EngineError::FromJs { .. } | EngineError::IntoJs { .. } => {
             return JsError::TypeMismatch { message: fallback };
         }
+        EngineError::WouldBlock => return JsError::Pending,
         _ => return JsError::Engine { message: fallback },
     };
 
@@ -356,7 +411,7 @@ fn describe_object_exception(object: &Object<'_>) -> String {
     }
 }
 
-fn engine_error(error: EngineError) -> JsError {
+pub(crate) fn engine_error(error: EngineError) -> JsError {
     JsError::Engine {
         message: error.to_string(),
     }
