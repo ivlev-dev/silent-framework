@@ -8,9 +8,9 @@ use base64::Engine;
 use ring::digest;
 use ring::hmac;
 use silent_app_orm::postgres::{
-    Migration, MigrationRunner, PgClient, PgConfig, PgEntity, PgError, PgParam, PgPool,
-    PgRepository, PgRow, PgType, PgValue, SqlState, SslMode, COPY_BINARY_SIGNATURE,
-    MAX_COPY_FIELDS, MAX_NOTIFICATION_PAYLOAD,
+    ListenerOptions, Migration, MigrationRunner, PgClient, PgConfig, PgEntity, PgError, PgListener,
+    PgParam, PgPool, PgRepository, PgRow, PgType, PgValue, SqlState, SslMode,
+    COPY_BINARY_SIGNATURE, MAX_COPY_FIELDS, MAX_NOTIFICATION_PAYLOAD,
 };
 use silent_app_orm::{Entity, Query};
 use silent_io::Runtime;
@@ -180,6 +180,28 @@ fn config(address: SocketAddr) -> PgConfig {
         .host(address.ip().to_string())
         .port(address.port())
         .password("secret")
+}
+
+fn spawn_server_sequence<F>(mut scenario: F) -> SocketAddr
+where
+    F: FnMut(usize, &mut StdStream) + Send + 'static,
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut index = 0usize;
+        while let Ok((mut stream, _)) = listener.accept() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            scenario(index, &mut stream);
+            index += 1;
+        }
+    });
+    address
 }
 
 fn row_description(columns: &[(&str, i32)]) -> Vec<u8> {
@@ -1663,6 +1685,228 @@ fn unlisten_and_unlisten_all_build_expected_sql() {
         .unwrap();
 }
 
+#[test]
+fn listener_receives_multiple_channels_after_timeout() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "LISTEN \"alpha\"");
+        send_command(stream, "LISTEN", b'I');
+        assert_eq!(expect_simple(stream), "LISTEN \"beta\"");
+        send_command(stream, "LISTEN", b'I');
+        thread::sleep(Duration::from_millis(80));
+        send(stream, b'A', &notification_body(1, "alpha", "first"));
+        send(stream, b'A', &notification_body(2, "beta", "second"));
+        assert_eq!(expect_simple(stream), "UNLISTEN \"alpha\"");
+        send_command(stream, "UNLISTEN", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut listener = PgListener::connect(config(address)).await?;
+            listener.listen_many(&["alpha", "beta"]).await?;
+            assert_eq!(
+                listener
+                    .channels()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["alpha", "beta"]
+            );
+            assert!(listener
+                .next(Some(Duration::from_millis(20)))
+                .await?
+                .is_none());
+            assert!(listener.is_connected());
+
+            let first = listener
+                .next(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первого уведомления"))?;
+            assert_eq!(
+                (first.channel.as_str(), first.payload.as_str()),
+                ("alpha", "first")
+            );
+            let second = listener
+                .next(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет второго уведомления"))?;
+            assert_eq!(
+                (second.channel.as_str(), second.payload.as_str()),
+                ("beta", "second")
+            );
+
+            listener.unlisten("alpha").await?;
+            assert_eq!(
+                listener
+                    .channels()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["beta"]
+            );
+            listener.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn listener_buffers_notifications_and_drops_oldest_beyond_queue_limit() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "LISTEN \"alpha\"");
+        send_command(stream, "LISTEN", b'I');
+        assert_eq!(expect_simple(stream), "LISTEN \"beta\"");
+        send(stream, b'A', &notification_body(1, "alpha", "one"));
+        send(stream, b'A', &notification_body(2, "beta", "two"));
+        send(stream, b'A', &notification_body(3, "alpha", "three"));
+        send(stream, b'A', &notification_body(4, "beta", "four"));
+        send_command(stream, "LISTEN", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let options = ListenerOptions::default()
+                .max_queued(2)
+                .auto_reconnect(false);
+            let mut listener = PgListener::connect_with_options(config(address), options).await?;
+            listener.listen_many(&["alpha", "beta"]).await?;
+            assert_eq!(listener.queued(), 0);
+
+            let first = listener
+                .next(None)
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первого уведомления"))?;
+            assert_eq!(first.payload, "one");
+            assert_eq!(listener.queued(), 2);
+            assert_eq!(listener.dropped(), 1);
+
+            let third = listener
+                .next(None)
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет третьего уведомления"))?;
+            let fourth = listener
+                .next(None)
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет четвёртого уведомления"))?;
+            assert_eq!(
+                (third.channel.as_str(), third.payload.as_str()),
+                ("alpha", "three")
+            );
+            assert_eq!(
+                (fourth.channel.as_str(), fourth.payload.as_str()),
+                ("beta", "four")
+            );
+            assert!(listener
+                .next(Some(Duration::from_millis(50)))
+                .await?
+                .is_none());
+            listener.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn listener_reconnects_and_restores_channels_after_disconnect() {
+    let address = spawn_server_sequence(|index, stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "LISTEN \"events\"");
+        send_command(stream, "LISTEN", b'I');
+        if index == 0 {
+            send(stream, b'A', &notification_body(1, "events", "first"));
+        } else {
+            send(stream, b'A', &notification_body(2, "events", "second"));
+            let _ = stream.read(&mut [0u8; 1]);
+        }
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let options = ListenerOptions::default()
+                .auto_reconnect(false)
+                .reconnect_attempts(3)
+                .reconnect_delay(Duration::from_millis(1), Duration::from_millis(5));
+            let mut listener = PgListener::connect_with_options(config(address), options).await?;
+            listener.listen("events").await?;
+            let first = listener
+                .next(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первого уведомления"))?;
+            assert_eq!(first.payload, "first");
+
+            let error = listener.next(Some(Duration::from_secs(2))).await;
+            assert!(matches!(error, Err(PgError::Closed) | Err(PgError::Io(_))));
+            assert!(!listener.is_connected());
+
+            listener.reconnect().await?;
+            assert!(listener.is_connected());
+            assert_eq!(
+                listener
+                    .channels()
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["events"]
+            );
+            let second = listener
+                .next(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет второго уведомления"))?;
+            assert_eq!(second.payload, "second");
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn listener_auto_reconnects_when_option_enabled() {
+    let address = spawn_server_sequence(|index, stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "LISTEN \"events\"");
+        send_command(stream, "LISTEN", b'I');
+        if index == 0 {
+            send(stream, b'A', &notification_body(1, "events", "first"));
+        } else {
+            send(stream, b'A', &notification_body(2, "events", "second"));
+            let _ = stream.read(&mut [0u8; 1]);
+        }
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let options = ListenerOptions::default()
+                .auto_reconnect(true)
+                .reconnect_attempts(2)
+                .reconnect_delay(Duration::from_millis(1), Duration::from_millis(2));
+            let mut listener = PgListener::connect_with_options(config(address), options).await?;
+            listener.listen("events").await?;
+            let first = listener
+                .next(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первого уведомления"))?;
+            assert_eq!(first.payload, "first");
+            let second = listener
+                .next(Some(Duration::from_secs(2)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("автопереподключение не сработало"))?;
+            assert_eq!(second.payload, "second");
+            assert!(listener.is_connected());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
 struct ExtendedRequest {
     sql: String,
     parameter_oids: Vec<i32>,
@@ -1982,6 +2226,199 @@ fn binary_params_encode_integer_bounds_and_null_bytea() {
                 )
                 .await?;
             assert!(result.rows.is_empty());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_array_and_json_params_round_trip() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9");
+        assert_eq!(
+            request.parameter_oids,
+            vec![1007, 1016, 1009, 1022, 1000, 114, 3802, 1007, 1007]
+        );
+        assert_eq!(request.parameter_formats, vec![1]);
+
+        let ints = array_payload(
+            23,
+            &[(3, 1)],
+            &[
+                Some(&1i32.to_be_bytes()),
+                None,
+                Some(&(-7i32).to_be_bytes()),
+            ],
+        );
+        let longs = array_payload(20, &[(1, 1)], &[Some(&5i64.to_be_bytes())]);
+        let texts = array_payload(25, &[(3, 1)], &[Some("a".as_bytes()), None, Some(b"")]);
+        let floats = array_payload(701, &[(1, 1)], &[Some(&1.5f64.to_be_bytes())]);
+        let bools = array_payload(16, &[(2, 1)], &[Some(&[1]), Some(&[0])]);
+        let empty = array_payload(23, &[], &[]);
+        let nested = array_payload(
+            23,
+            &[(2, 1), (2, 1)],
+            &[
+                Some(&1i32.to_be_bytes()),
+                Some(&2i32.to_be_bytes()),
+                Some(&3i32.to_be_bytes()),
+                Some(&4i32.to_be_bytes()),
+            ],
+        );
+
+        assert_eq!(request.parameters[0], Some(ints.clone()));
+        assert_eq!(request.parameters[1], Some(longs.clone()));
+        assert_eq!(request.parameters[2], Some(texts.clone()));
+        assert_eq!(request.parameters[3], Some(floats.clone()));
+        assert_eq!(request.parameters[4], Some(bools.clone()));
+        assert_eq!(request.parameters[5], Some(b"{\"x\":1}".to_vec()));
+        let mut jsonb = vec![1u8];
+        jsonb.extend_from_slice(b"[1,2]");
+        assert_eq!(request.parameters[6], Some(jsonb.clone()));
+        assert_eq!(request.parameters[7], Some(empty.clone()));
+        assert_eq!(request.parameters[8], Some(nested.clone()));
+
+        send_binary_result(
+            stream,
+            &[
+                ("a", 1007),
+                ("b", 1016),
+                ("c", 1009),
+                ("d", 1022),
+                ("e", 1000),
+                ("f", 114),
+                ("g", 3802),
+                ("h", 1007),
+                ("i", 1007),
+            ],
+            &[vec![
+                Some(ints),
+                Some(longs),
+                Some(texts),
+                Some(floats),
+                Some(bools),
+                Some(b"{\"x\":1}".to_vec()),
+                Some(jsonb),
+                Some(empty),
+                Some(nested),
+            ]],
+            "SELECT 1",
+            b'I',
+        );
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .query_params_binary(
+                    "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9",
+                    &[
+                        PgParam::int4_array(&[Some(1), None, Some(-7)]),
+                        PgParam::int8_array(&[Some(5)]),
+                        PgParam::text_array(&[Some("a"), None, Some("")]),
+                        PgParam::float8_array(&[Some(1.5)]),
+                        PgParam::bool_array(&[Some(true), Some(false)]),
+                        PgParam::json(&serde_json::json!({"x": 1})),
+                        PgParam::jsonb(&serde_json::json!([1, 2])),
+                        PgParam::int4_array(&[]),
+                        PgParam::array_nd(
+                            1007,
+                            23,
+                            &[2, 2],
+                            &[
+                                Some(1i32.to_be_bytes().to_vec()),
+                                Some(2i32.to_be_bytes().to_vec()),
+                                Some(3i32.to_be_bytes().to_vec()),
+                                Some(4i32.to_be_bytes().to_vec()),
+                            ],
+                        )?,
+                    ],
+                )
+                .await?;
+            let row = result
+                .first()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(
+                row.get_binary_array_i32(0)?,
+                Some(vec![Some(1), None, Some(-7)])
+            );
+            assert_eq!(row.get_binary_array_i64(1)?, Some(vec![Some(5)]));
+            assert_eq!(
+                row.get_binary_array_text(2)?,
+                Some(vec![Some("a"), None, Some("")])
+            );
+            assert_eq!(row.get_binary_array_f64(3)?, Some(vec![Some(1.5)]));
+            assert_eq!(
+                row.get_binary_array_bool(4)?,
+                Some(vec![Some(true), Some(false)])
+            );
+            assert_eq!(row.get_json(5)?, Some(serde_json::json!({"x": 1})));
+            assert_eq!(row.get_jsonb(6)?, Some(serde_json::json!([1, 2])));
+            assert_eq!(
+                row.get_binary_array_i32(7)?,
+                Some(Vec::<Option<i32>>::new())
+            );
+            assert_eq!(
+                row.get_binary_array_i32(8)?,
+                Some(vec![Some(1), Some(2), Some(3), Some(4)])
+            );
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_array_decode_rejects_wrong_oid_and_truncated_payload() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        let wrong_oid = array_payload(20, &[(1, 1)], &[Some(&1i64.to_be_bytes())]);
+        let mut truncated = array_payload(23, &[(2, 1)], &[Some(&1i32.to_be_bytes())]);
+        truncated.truncate(truncated.len() - 2);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(
+            stream,
+            b'T',
+            &row_description_format(&[("a", 1007), ("b", 1007)], 1),
+        );
+        send(
+            stream,
+            b'D',
+            &data_row_binary(&[Some(&wrong_oid), Some(&truncated)]),
+        );
+        send_command(stream, "SELECT 1", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .query_params_binary("SELECT a, b FROM arrays", &[])
+                .await?;
+            let row = result
+                .first()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert!(matches!(
+                row.get_binary_array_i32(0),
+                Err(PgError::Conversion(_))
+            ));
+            assert!(matches!(
+                row.get_binary_array_i32(1),
+                Err(PgError::Protocol(_)) | Err(PgError::Conversion(_))
+            ));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
             Ok::<_, PgError>(())
         })
         .unwrap();
@@ -3200,7 +3637,7 @@ fn advisory_unlock_reports_false_and_errors_keep_connection_usable() {
 fn array_payload(element_oid: i32, dims: &[(i32, i32)], elements: &[Option<&[u8]>]) -> Vec<u8> {
     let mut body = Vec::new();
     put_i32(&mut body, dims.len() as i32);
-    put_i32(&mut body, 1);
+    put_i32(&mut body, i32::from(elements.iter().any(Option::is_none)));
     put_i32(&mut body, element_oid);
     for (length, lower) in dims {
         put_i32(&mut body, *length);
@@ -3473,6 +3910,86 @@ fn integration_binary_arrays_and_json() {
                 Some(vec![Some(1), Some(2), Some(3), Some(4)])
             );
             client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_binary_array_params() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let mut client = PgClient::connect(real_pg_config()).await?;
+            let result = client
+                .query_params_binary(
+                    "SELECT $1::int4[], $2::int8[], $3::text[], $4::float8[], \
+                     $5::bool[], $6::jsonb, $7::json",
+                    &[
+                        PgParam::int4_array(&[Some(1), None, Some(-7)]),
+                        PgParam::int8_array(&[Some(5), Some(-5)]),
+                        PgParam::text_array(&[Some("a"), None, Some("")]),
+                        PgParam::float8_array(&[Some(1.5), None]),
+                        PgParam::bool_array(&[Some(true), Some(false), None]),
+                        PgParam::jsonb(&serde_json::json!({"a": [1, 2]})),
+                        PgParam::json(&serde_json::json!({"b": true})),
+                    ],
+                )
+                .await?;
+            let row = result
+                .first()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(
+                row.get_binary_array_i32(0)?,
+                Some(vec![Some(1), None, Some(-7)])
+            );
+            assert_eq!(row.get_binary_array_i64(1)?, Some(vec![Some(5), Some(-5)]));
+            assert_eq!(
+                row.get_binary_array_text(2)?,
+                Some(vec![Some("a"), None, Some("")])
+            );
+            assert_eq!(row.get_binary_array_f64(3)?, Some(vec![Some(1.5), None]));
+            assert_eq!(
+                row.get_binary_array_bool(4)?,
+                Some(vec![Some(true), Some(false), None])
+            );
+            assert_eq!(row.get_jsonb(5)?, Some(serde_json::json!({"a": [1, 2]})));
+            assert_eq!(row.get_json(6)?, Some(serde_json::json!({"b": true})));
+
+            let empty = client
+                .query_params_binary("SELECT $1::int4[]", &[PgParam::int4_array(&[])])
+                .await?
+                .rows
+                .into_iter()
+                .next()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(empty.get_binary_array_i32(0)?, Some(Vec::new()));
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_listener_receives_notify() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let mut listener = PgListener::connect(real_pg_config()).await?;
+            listener.listen("silent_events").await?;
+            let mut notifier = PgClient::connect(real_pg_config()).await?;
+            notifier.notify("silent_events", "payload").await?;
+            let notification = listener
+                .next(Some(Duration::from_secs(5)))
+                .await?
+                .ok_or_else(|| PgError::Conversion("уведомление не получено"))?;
+            assert_eq!(notification.channel, "silent_events");
+            assert_eq!(notification.payload, "payload");
+            listener.unlisten_all().await?;
+            listener.terminate().await?;
+            notifier.terminate().await?;
             Ok::<_, PgError>(())
         })
         .unwrap();

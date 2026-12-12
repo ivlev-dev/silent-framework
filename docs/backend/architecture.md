@@ -590,8 +590,8 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 | B4 | частично | MVC-контроллеры, application service в примере `examples/full.rs`, `MemoryRepository`/`UnitOfWork` | формальный каталог DDD-модулей, кэш, спека репозиториев |
 | B5 | частично | typed `EventBus`, envelope/meta, изоляция паник, `MemoryOutbox` + `PersistentBus` (at-least-once, backoff) | внешний брокер, межпроцессная доставка, таймеры handler'ов |
 | B6 | частично | metrics, rate limit, health, access log, graceful shutdown (SIGINT/SIGTERM, drain, `ServerStats`) | Prometheus/OTLP-экспорт, распределённый rate limit |
-| B7 | частично | wire v3, TLS, пул, `PgRepository`, COPY IN/OUT (text), LISTEN/NOTIFY (polling), binary-результаты и параметры, streaming rows, миграции; проверено на `postgres:16` | binary COPY, portal suspend, binary arrays/json, advisory locks/checksums |
-| B8 | частично | native Rust SSR, `js-engine`/`TsxProject`, TSX→QuickJS→HTTP, `ResponseBody`/chunked/SSE streaming, пример полного приложения | progressive SSR, production-бенчмарки SSR, гидрация реального бандла |
+| B7 | частично | wire v3, TLS, пул, `PgRepository`, COPY IN/OUT (text и binary), LISTEN/NOTIFY + `PgListener` с reconnect, binary-результаты/параметры (arrays/json), portal suspend, advisory locks, streaming rows, миграции; проверено на `postgres:16` | внешний ticket store, LISTEN в нескольких воркерах, checksums миграций |
+| B8 | частично | native Rust SSR, `SsrEngine` (worker-affine), TSX→QuickJS→HTTP, streaming HTML, `HydrationManifest` с nonce/modulepreload, пример полного приложения | progressive SSR, production-бенчмарки SSR, Vite-манифест/импорт-карты |
 
 Проверки: `cargo test` по backend-крейтам, `clippy -D warnings`, `fmt --check`; серверные conformance-наборы не затронуты.
 

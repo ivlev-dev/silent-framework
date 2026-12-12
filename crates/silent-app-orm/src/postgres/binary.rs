@@ -255,6 +255,72 @@ pub fn decode_array_header(bytes: &[u8]) -> Result<PgArrayHeader, PgError> {
     parse_array_header(bytes).map(|(header, _)| header)
 }
 
+pub fn encode_array(
+    element_oid: i32,
+    dimensions: &[i32],
+    elements: &[Option<Vec<u8>>],
+) -> Result<Vec<u8>, PgError> {
+    if dimensions.len() > MAX_ARRAY_DIMENSIONS {
+        return Err(PgError::Unsupported(
+            "массив с более чем шестью измерениями",
+        ));
+    }
+    let expected = if dimensions.is_empty() {
+        0
+    } else {
+        let mut product = 1usize;
+        for dimension in dimensions {
+            let dimension = usize::try_from(*dimension)
+                .map_err(|_| PgError::Conversion("отрицательная размерность массива"))?;
+            product = product
+                .checked_mul(dimension)
+                .ok_or(PgError::Conversion("переполнение размера массива"))?;
+        }
+        product
+    };
+    if expected != elements.len() {
+        return Err(PgError::Conversion(
+            "число элементов не соответствует размерностям массива",
+        ));
+    }
+    let mut capacity = 12usize + dimensions.len() * 8;
+    for element in elements {
+        capacity = capacity.saturating_add(4 + element.as_ref().map_or(0, Vec::len));
+    }
+    let mut body = Vec::with_capacity(capacity);
+    let dimension_count = i32::try_from(dimensions.len())
+        .map_err(|_| PgError::Config("слишком много измерений массива"))?;
+    body.extend_from_slice(&dimension_count.to_be_bytes());
+    let flags = i32::from(elements.iter().any(Option::is_none));
+    body.extend_from_slice(&flags.to_be_bytes());
+    body.extend_from_slice(&element_oid.to_be_bytes());
+    for dimension in dimensions {
+        body.extend_from_slice(&dimension.to_be_bytes());
+        body.extend_from_slice(&1i32.to_be_bytes());
+    }
+    for element in elements {
+        match element {
+            Some(value) => {
+                let length = i32::try_from(value.len())
+                    .map_err(|_| PgError::Config("элемент массива превышает лимит протокола"))?;
+                body.extend_from_slice(&length.to_be_bytes());
+                body.extend_from_slice(value);
+            }
+            None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
+    }
+    Ok(body)
+}
+
+pub fn encode_array_1d(element_oid: i32, elements: &[Option<Vec<u8>>]) -> Result<Vec<u8>, PgError> {
+    if elements.is_empty() {
+        return encode_array(element_oid, &[], elements);
+    }
+    let length = i32::try_from(elements.len())
+        .map_err(|_| PgError::Config("массив превышает лимит протокола"))?;
+    encode_array(element_oid, &[length], elements)
+}
+
 fn check_array_element_oid(header: &PgArrayHeader, expected: i32) -> Result<(), PgError> {
     if header.element_oid == expected || header.element_oid == 0 {
         Ok(())
@@ -667,6 +733,36 @@ mod tests {
         assert!(decode_array_i32(&overflow).is_err());
 
         assert!(decode_array_i32(&[0]).is_err());
+    }
+
+    #[test]
+    fn encodes_arrays_and_rejects_bad_shape() {
+        let encoded =
+            encode_array_1d(OID_INT4, &[Some(1i32.to_be_bytes().to_vec()), None]).unwrap();
+        assert_eq!(decode_array_i32(&encoded).unwrap(), vec![Some(1), None]);
+
+        let empty = encode_array_1d(OID_INT4, &[]).unwrap();
+        assert_eq!(decode_array_i32(&empty).unwrap(), Vec::<Option<i32>>::new());
+
+        let nested = encode_array(
+            OID_INT4,
+            &[2, 2],
+            &[
+                Some(1i32.to_be_bytes().to_vec()),
+                Some(2i32.to_be_bytes().to_vec()),
+                Some(3i32.to_be_bytes().to_vec()),
+                Some(4i32.to_be_bytes().to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            decode_array_header(&nested).unwrap().shape(),
+            vec![(2, 1), (2, 1)]
+        );
+
+        assert!(encode_array(OID_INT4, &[2], &[Some(vec![1])]).is_err());
+        assert!(encode_array(OID_INT4, &[-1], &[]).is_err());
+        assert!(encode_array(OID_INT4, &[1; MAX_ARRAY_DIMENSIONS + 1], &[]).is_err());
     }
 
     #[test]

@@ -499,6 +499,16 @@ impl PgClient {
         }
     }
 
+    /// Забирает уведомление, уже разобранное во время предыдущей команды, без
+    /// чтения из сокета.
+    pub fn poll_notification(&mut self) -> Option<Notification> {
+        self.pending_notifications.pop_front()
+    }
+
+    pub fn pending_notification_count(&self) -> usize {
+        self.pending_notifications.len()
+    }
+
     /// Отправляет CancelRequest по отдельному незашифрованному соединению.
     /// Протокол Postgres не предусматривает TLS для CancelRequest: libpq
     /// также открывает для отмены обычное TCP-соединение, даже если основная
