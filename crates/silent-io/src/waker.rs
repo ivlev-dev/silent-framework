@@ -9,6 +9,11 @@ use std::thread::{self, ThreadId};
 
 thread_local! {
     static LOCAL_WAKES: RefCell<Vec<(usize, WakeKey)>> = const { RefCell::new(Vec::new()) };
+    static THREAD_ID: ThreadId = thread::current().id();
+}
+
+fn current_thread_id() -> ThreadId {
+    THREAD_ID.with(|id| *id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +49,7 @@ impl WakeQueue {
     }
 
     pub(crate) fn is_local(&self) -> bool {
-        self.in_loop.load(Ordering::Acquire) && thread::current().id() == self.owner
+        self.in_loop.load(Ordering::Acquire) && current_thread_id() == self.owner
     }
 
     pub(crate) fn identity(&self) -> usize {
@@ -64,7 +69,7 @@ impl WakeQueue {
             queue.push_back(key);
         }
         self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.in_loop.load(Ordering::Acquire) && thread::current().id() == self.owner {
+        if self.in_loop.load(Ordering::Acquire) && current_thread_id() == self.owner {
             return;
         }
         signal(self.fd.as_raw_fd());

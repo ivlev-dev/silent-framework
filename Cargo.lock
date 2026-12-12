@@ -2313,6 +2313,10 @@ dependencies = [
 [[package]]
 name = "silent-app-events"
 version = "0.14.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "silent-app-macros"

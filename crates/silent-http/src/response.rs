@@ -252,6 +252,33 @@ impl ResponseEncoder {
         self.write(Bytes::copy_from_slice(data))
     }
 
+    /// Дописывает тело фиксированной длины прямо после заголовков, чтобы
+    /// отправить ответ одним буфером без `writev`.
+    pub fn write_inline(&mut self, data: &[u8]) -> Result<(), HttpError> {
+        self.ensure_open()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        if !self.send_body {
+            return Err(HttpError::BodyNotAllowed);
+        }
+        match self.plan {
+            BodyKind::Fixed(length) => {
+                let next = self
+                    .written
+                    .checked_add(data.len() as u64)
+                    .ok_or(HttpError::BodyLengthMismatch)?;
+                if next > length {
+                    return Err(HttpError::BodyLengthMismatch);
+                }
+                self.written = next;
+                self.scratch.extend_from_slice(data);
+                Ok(())
+            }
+            _ => Err(HttpError::BodyNotAllowed),
+        }
+    }
+
     pub fn finish(&mut self, trailers: &Headers) -> Result<(), HttpError> {
         self.ensure_open()?;
         if !self.send_body && !trailers.is_empty() {

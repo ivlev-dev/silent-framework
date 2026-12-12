@@ -41,6 +41,30 @@ fn fixed_response() {
 }
 
 #[test]
+fn inline_fixed_body_is_single_segment() {
+    let mut encoder = ResponseEncoder::new(context(Method::Get, Version::Http11, true));
+    encoder
+        .start(ResponseHead::new(StatusCode::OK), BodyKind::Fixed(5))
+        .expect("start");
+    encoder.write_inline(b"hello").expect("body");
+    encoder.finish(&Headers::new()).expect("finish");
+
+    let (head, body) = encoder.fixed_output().expect("fixed output");
+    assert_eq!(head, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello");
+    assert!(body.is_empty());
+    assert!(encoder.keep_alive());
+}
+
+#[test]
+fn inline_body_is_rejected_for_chunked() {
+    let mut encoder = ResponseEncoder::new(context(Method::Get, Version::Http11, true));
+    encoder
+        .start(ResponseHead::new(StatusCode::OK), BodyKind::Chunked)
+        .expect("start");
+    assert!(encoder.write_inline(b"hello").is_err());
+}
+
+#[test]
 fn fixed_segments_keep_head_first() {
     let mut encoder = ResponseEncoder::new(context(Method::Get, Version::Http11, true));
     encoder

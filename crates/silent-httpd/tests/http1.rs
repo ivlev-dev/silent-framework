@@ -109,6 +109,23 @@ fn serves_get_and_keep_alive() {
 }
 
 #[test]
+fn serves_repeated_identical_keep_alive_requests() {
+    let address = start_server();
+    let mut client = Client::connect(address);
+    for _ in 0..3 {
+        client.send(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n");
+        let (status, headers, body) = client.response(true);
+        assert_eq!(status, 200);
+        assert_eq!(headers.get("content-length").unwrap(), "5");
+        assert_eq!(body, b"hello");
+    }
+    client.send(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    let (status, _, body) = client.response(true);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello");
+}
+
+#[test]
 fn supports_post_body_and_pipelining() {
     let address = start_server();
     let mut client = Client::connect(address);

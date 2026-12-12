@@ -316,13 +316,14 @@ impl Scheduler {
             return None;
         }
         let future = entry.future.take()?;
-        let waker = entry.waker.clone()?;
+        let waker = entry.waker.take()?;
         Some((future, waker, Arc::clone(&entry.queued)))
     }
 
-    fn put(&mut self, index: usize, future: Pin<Box<dyn Future<Output = ()>>>) {
+    fn put(&mut self, index: usize, future: Pin<Box<dyn Future<Output = ()>>>, waker: Waker) {
         if let Some(entry) = self.tasks.get_mut(index) {
             entry.future = Some(future);
+            entry.waker = Some(waker);
         }
     }
 
@@ -571,12 +572,12 @@ impl Core {
         queued.store(false, Ordering::Release);
         let mut context = Context::from_waker(&waker);
         let done = future.as_mut().poll(&mut context).is_ready();
-        drop(waker);
         if done {
             self.sched.borrow_mut().remove(index);
             drop(future);
+            drop(waker);
         } else {
-            self.sched.borrow_mut().put(index, future);
+            self.sched.borrow_mut().put(index, future, waker);
         }
     }
 }

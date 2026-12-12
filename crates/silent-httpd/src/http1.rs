@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use silent_http::{
-    BodyKind, Headers, Method, RequestContext, RequestDecoder, RequestHead, ResponseEncoder,
-    ResponseHead, StatusCode, Version,
+    BodyKind, Headers, Method, Progress, RequestContext, RequestDecoder, RequestHead,
+    ResponseEncoder, ResponseHead, StatusCode, Version,
 };
 use silent_ws::{
     HandshakeOptions, HandshakeRejection, HandshakeRequest, HandshakeResponse, Role, WsCodec,
@@ -18,6 +18,7 @@ use crate::transport::Transport;
 
 const READ_CHUNK: usize = 16 * 1024;
 const MAX_WRITE_PARTS: usize = 8;
+const INLINE_BODY_MAX: usize = 512;
 
 pub(crate) async fn serve<T: Transport, S: Service>(
     transport: &mut T,
@@ -163,7 +164,11 @@ async fn serve_inner<T: Transport, S: Service>(
             if !keep_alive || upgrade_requested || draining {
                 return Ok(());
             }
-            progress = decoder.poll().map_err(io::Error::other)?;
+            if decoder.buffered() == 0 {
+                progress = Progress::default();
+            } else {
+                progress = decoder.poll().map_err(io::Error::other)?;
+            }
             continue;
         }
 
@@ -348,7 +353,11 @@ async fn write_response<T: Transport>(
         .start(head, BodyKind::Fixed(length))
         .map_err(io::Error::other)?;
     if send_body && !body.is_empty() {
-        encoder.write(body).map_err(io::Error::other)?;
+        if body.len() <= INLINE_BODY_MAX {
+            encoder.write_inline(&body).map_err(io::Error::other)?;
+        } else {
+            encoder.write(body).map_err(io::Error::other)?;
+        }
     }
     encoder.finish(&Headers::new()).map_err(io::Error::other)?;
     let keep_alive = encoder.keep_alive();
