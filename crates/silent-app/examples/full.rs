@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use silent_app::{
-    controller, injectable, App, AppError, Bearer, Html, Json, Path, RequestId, StatusCode,
-    Validate, Validated, BEARER_CHALLENGE,
+    controller, injectable, App, AppError, Bearer, Config, Html, Json, Path, RequestId, Sse,
+    SseEvent, StatusCode, Validate, Validated, BEARER_CHALLENGE,
 };
 use silent_app_events::{EventBus, EventError};
 use silent_app_orm::{Entity, MemoryRepository, Repository};
@@ -115,12 +115,17 @@ impl UserService {
 struct UserController {
     service: UserService,
     stats: Arc<Stats>,
+    config: Config,
 }
 
 #[controller("/api/users")]
 impl UserController {
-    fn new(service: UserService, stats: Arc<Stats>) -> Self {
-        Self { service, stats }
+    fn new(service: UserService, stats: Arc<Stats>, config: Config) -> Self {
+        Self {
+            service,
+            stats,
+            config,
+        }
     }
 
     #[get("/")]
@@ -133,6 +138,14 @@ impl UserController {
         Json(StatsView {
             created: self.stats.created.load(Ordering::Relaxed),
         })
+    }
+
+    #[get("/events")]
+    async fn events(&self) -> Sse {
+        Sse::from_events([
+            SseEvent::new().event("tick").data("1"),
+            SseEvent::new().event("tick").data("2"),
+        ])
     }
 
     #[get("/{id}")]
@@ -151,7 +164,8 @@ impl UserController {
 
     #[delete("/{id}")]
     async fn delete(&self, Path(id): Path<u64>, bearer: Bearer) -> Result<StatusCode, AppError> {
-        if bearer.as_str() != "secret-token" {
+        let expected = self.config.get::<String>("auth.token").ok().flatten();
+        if expected.as_deref() != Some(bearer.as_str()) {
             return Err(AppError::unauthorized_challenge(
                 "invalid token",
                 BEARER_CHALLENGE,
@@ -214,7 +228,13 @@ impl PageController {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let address = "127.0.0.1:18083".parse()?;
+    let config = Config::from_env("")
+        .with_default("host", "127.0.0.1")
+        .with_default("port", 18083u16)
+        .with_default("auth.token", "secret-token");
+    let host = config.require::<String>("host")?;
+    let port = config.require::<u16>("port")?;
+    let address = format!("{host}:{port}").parse()?;
     let runtime = Runtime::new()?;
     let server = HttpServer::bind(address)?;
 
@@ -230,7 +250,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let startup_config = config.clone();
+    let startup_address = address.to_string();
     let app = App::new()
+        .config(config)
         .with_metrics()
         .health("/health")
         .ws("/ws", Some)
@@ -240,9 +263,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .provide(stats)
         .provide_injectable::<UserService>()?
         .inject_controller::<UserController>()?
-        .inject_controller::<PageController>()?;
+        .inject_controller::<PageController>()?
+        .on_startup(move || {
+            let config = startup_config.clone();
+            let address = startup_address.clone();
+            async move {
+                let token = config.redacted().get::<String>("auth.token").ok().flatten();
+                println!("startup hook: serving http://{address}, auth token {token:?}");
+                Ok(())
+            }
+        })
+        .on_shutdown(|| async {
+            println!("shutdown hook: releasing resources");
+            Ok(())
+        });
 
-    println!("silent backend demo: http://{address}");
-    runtime.block_on(server.serve(app))??;
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(4);
+
+    runtime.block_on(app.startup())??;
+    println!("silent backend demo: http://{address} ({workers} workers)");
+
+    let served = runtime.block_on(server.serve_workers_signals(app.clone(), workers));
+    let shutdown = runtime.block_on(app.shutdown());
+    served??;
+    shutdown??;
     Ok(())
 }

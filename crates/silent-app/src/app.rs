@@ -1,13 +1,18 @@
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use serde::de::DeserializeOwned;
 use silent_http::{Method, StatusCode};
 use silent_httpd::{Message, Request, Response, Service, WebSocketConfig, WebSocketService};
 
+use crate::config::{Config, ConfigError};
 use crate::context::RequestContext;
 use crate::di::{AppContext, DiError, Injectable};
+use crate::error::AppError;
 use crate::handler::{BoxFuture, Handler, StaticHandler};
+use crate::lifecycle::{Lifecycle, LifecycleErrors};
 use crate::metrics::{Metrics, MetricsMiddleware};
 use crate::middleware::{run_chain, Middleware};
 use crate::router::RoutePattern;
@@ -43,6 +48,7 @@ pub struct App {
     state: StateMap,
     routes: Vec<Route>,
     middleware: Vec<Arc<dyn Middleware>>,
+    lifecycle: Lifecycle,
     prefix: String,
 }
 
@@ -58,6 +64,7 @@ impl App {
             state: StateMap::new(),
             routes: Vec::new(),
             middleware: Vec::new(),
+            lifecycle: Lifecycle::default(),
             prefix: "/".to_owned(),
         }
     }
@@ -86,6 +93,54 @@ impl App {
         T: Send + Sync + 'static,
     {
         self.state.contains::<T>()
+    }
+
+    pub fn config(mut self, config: Config) -> Self {
+        self.state.insert(config);
+        self
+    }
+
+    pub fn config_opt<T>(&self, key: &str) -> Option<T>
+    where
+        T: DeserializeOwned,
+    {
+        self.state::<Config>()?.get::<T>(key).ok().flatten()
+    }
+
+    pub fn config_require<T>(&self, key: &str) -> Result<T, ConfigError>
+    where
+        T: DeserializeOwned,
+    {
+        match self.state::<Config>() {
+            Some(config) => config.require(key),
+            None => Err(ConfigError::invalid(key, "configuration is not registered")),
+        }
+    }
+
+    pub fn on_startup<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), AppError>> + 'static,
+    {
+        self.lifecycle.on_startup(hook);
+        self
+    }
+
+    pub fn on_shutdown<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), AppError>> + 'static,
+    {
+        self.lifecycle.on_shutdown(hook);
+        self
+    }
+
+    pub async fn startup(&self) -> Result<(), AppError> {
+        self.lifecycle.startup().await
+    }
+
+    pub async fn shutdown(&self) -> Result<(), LifecycleErrors> {
+        self.lifecycle.shutdown().await
     }
 
     pub fn provide<T>(mut self, value: T) -> Self
@@ -285,11 +340,13 @@ impl App {
             state: self.state.clone(),
             routes: Vec::new(),
             middleware: Vec::new(),
+            lifecycle: Lifecycle::default(),
             prefix: join_paths(&self.prefix, prefix),
         };
         let child = build(child);
         self.routes.extend(child.routes);
         self.middleware.extend(child.middleware);
+        self.lifecycle.extend(child.lifecycle);
         self.state.merge(&child.state);
         self
     }
@@ -300,6 +357,7 @@ impl App {
             self.routes.push(route.with_prefix(&base));
         }
         self.middleware.extend(other.middleware);
+        self.lifecycle.extend(other.lifecycle);
         self.state.merge(&other.state);
         self
     }

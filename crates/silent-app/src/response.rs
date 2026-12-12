@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut};
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use silent_http::StatusCode;
+use silent_http::{sse_body, BodyStream, SseEvent, StatusCode, StreamHandle};
 use silent_httpd::Response;
 
 use crate::error::AppError;
@@ -198,5 +198,31 @@ where
 {
     fn into_response(self) -> Response {
         Response::html(self.0.render_to_string())
+    }
+}
+
+#[derive(Debug)]
+pub struct Sse(pub StreamHandle);
+
+impl Sse {
+    pub fn new(body: impl BodyStream + Send + 'static) -> Self {
+        Self(StreamHandle::new(body))
+    }
+
+    pub fn from_events<I>(events: I) -> Self
+    where
+        I: IntoIterator<Item = SseEvent>,
+    {
+        Self::new(sse_body(events))
+    }
+
+    pub fn into_inner(self) -> StreamHandle {
+        self.0
+    }
+}
+
+impl IntoResponse for Sse {
+    fn into_response(self) -> Response {
+        Response::sse(self.0)
     }
 }

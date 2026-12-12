@@ -4,6 +4,7 @@ extern crate self as silent_app;
 
 mod app;
 mod auth;
+mod config;
 mod context;
 mod cookies;
 mod di;
@@ -12,6 +13,7 @@ mod extract;
 mod form;
 mod handler;
 mod health;
+mod lifecycle;
 mod logging;
 mod metrics;
 mod middleware;
@@ -30,6 +32,7 @@ pub use auth::{
     Auth, AuthMiddleware, AuthState, AuthVerifier, AuthVerifyFn, Authenticated, Authenticator,
     Basic, BasicAuth, Bearer, BearerAuth, BASIC_CHALLENGE, BEARER_CHALLENGE,
 };
+pub use config::{Config, ConfigError};
 pub use context::RequestContext;
 pub use cookies::{Cookies, SameSite, SetCookie, SetCookies};
 pub use di::{AppContext, DiError, Injectable};
@@ -38,6 +41,7 @@ pub use extract::{FromRequest, Header, Path};
 pub use form::{BodyLimit, Form, DEFAULT_FORM_BODY_LIMIT};
 pub use handler::{BoxFuture, Handler};
 pub use health::Health;
+pub use lifecycle::LifecycleErrors;
 pub use logging::{AccessLog, CapturingSink, LogEntry, LogRecord, LogSink, NoopSink};
 pub use metrics::{
     LatencyBucket, Metrics, MetricsMiddleware, MetricsSnapshot, StatusClassCounts,
@@ -49,11 +53,13 @@ pub use ratelimit::{
     Clock, MissingKey, RateLimitConfig, RateLimitDecision, RateLimitMiddleware, SystemClock,
 };
 pub use request_id::{generate_request_id, RequestId, REQUEST_ID_HEADER};
-pub use response::{Html, IntoResponse, Json};
+pub use response::{Html, IntoResponse, Json, Sse};
 pub use router::{RoutePattern, Segment};
 pub use silent_app_macros::{controller, delete, get, injectable, patch, post, put, ws, Validate};
 pub use silent_http::{
-    BodyKind, HeaderName, HeaderValue, Headers, Method, RequestHead, StatusCode, Version,
+    sse_body, BodyKind, BodySender, BodyStream, ChannelBody, HeaderName, HeaderValue, Headers,
+    Method, RequestHead, SseEvent, StatusCode, StreamBody, StreamHandle, Version,
+    DEFAULT_CHANNEL_CAPACITY, MAX_STREAM_CHUNK,
 };
 pub use silent_httpd::{
     EchoService, Request, Response, Service, WebSocketConfig, WebSocketService, WebSocketUpgrade,
