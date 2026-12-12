@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["tsx"]
+tsx = ["silent-ssr/tsx"]
+
 [dependencies]
 base64 = "0.22"
 bytes.workspace = true
@@ -15,6 +19,14 @@ silent-httpd.workspace = true
 silent-ssr.workspace = true
 silent-app-macros.workspace = true
 silent-ws.workspace = true
+
+[[example]]
+name = "ssr_app"
+required-features = ["tsx"]
+
+[[test]]
+name = "ssr"
+required-features = ["tsx"]
 
 [dev-dependencies]
 silent-io.workspace = true

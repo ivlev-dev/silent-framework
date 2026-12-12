@@ -3,6 +3,8 @@
 mod component;
 mod document;
 mod element;
+#[cfg(feature = "tsx")]
+mod engine;
 mod error;
 mod escape;
 #[cfg(feature = "js-engine")]
@@ -15,6 +17,8 @@ mod view;
 pub use component::{Component, For, If, KeyedFor, Match};
 pub use document::{Document, Head};
 pub use element::{AttrValue, Element, IntoClass, IntoStyle};
+#[cfg(feature = "tsx")]
+pub use engine::{SsrEngine, SsrError, SsrErrorKind};
 pub use error::RenderError;
 pub use escape::{escape_html, escape_html_into};
 #[cfg(feature = "js-engine")]

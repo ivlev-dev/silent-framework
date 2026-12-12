@@ -1,0 +1,284 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+use silent_http::{Headers, Method, StatusCode, StreamBody};
+use silent_httpd::Response;
+use silent_ssr::{escape_html, SsrEngine, SsrError, SsrErrorKind};
+
+use crate::app::App;
+use crate::context::RequestContext;
+use crate::error::AppError;
+use crate::handler::{BoxFuture, Handler};
+use crate::response::IntoResponse;
+
+const CONTENT_TYPE: &str = "text/html; charset=utf-8";
+const SCRIPT_PREFIX: &str = "<script>";
+
+type PropsFn =
+    dyn Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsrOptions {
+    csp_nonce: Option<String>,
+}
+
+impl SsrOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_csp_nonce(mut self, nonce: impl Into<String>) -> Self {
+        self.csp_nonce = Some(nonce.into());
+        self
+    }
+
+    pub fn csp_nonce(&self) -> Option<&str> {
+        self.csp_nonce.as_deref()
+    }
+
+    fn apply_nonce(&self, script: &str) -> String {
+        match self.csp_nonce.as_deref() {
+            Some(nonce) if !nonce.is_empty() => match script.strip_prefix(SCRIPT_PREFIX) {
+                Some(rest) => format!("<script nonce=\"{}\">{rest}", escape_html(nonce)),
+                None => script.to_owned(),
+            },
+            _ => script.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsrPage {
+    html: String,
+    hydration_script: String,
+}
+
+impl SsrPage {
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+
+    pub fn hydration_script(&self) -> &str {
+        &self.hydration_script
+    }
+
+    pub fn into_parts(self) -> (String, String) {
+        (self.html, self.hydration_script)
+    }
+
+    pub fn into_html(self) -> String {
+        let mut output = String::with_capacity(self.html.len() + self.hydration_script.len());
+        output.push_str(&self.html);
+        output.push_str(&self.hydration_script);
+        output
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SsrMode {
+    Buffered,
+    Streaming,
+}
+
+#[derive(Clone)]
+pub struct Ssr {
+    engine: SsrEngine,
+    props: Arc<PropsFn>,
+    options: SsrOptions,
+    mode: SsrMode,
+}
+
+impl Ssr {
+    pub fn new<P>(engine: SsrEngine, props: P) -> Self
+    where
+        P: Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static,
+    {
+        Self {
+            engine,
+            props: Arc::new(props),
+            options: SsrOptions::new(),
+            mode: SsrMode::Buffered,
+        }
+    }
+
+    pub fn stream<P>(engine: SsrEngine, props: P) -> Self
+    where
+        P: Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static,
+    {
+        Self {
+            mode: SsrMode::Streaming,
+            ..Self::new(engine, props)
+        }
+    }
+
+    pub fn with_options(mut self, options: SsrOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn engine(&self) -> &SsrEngine {
+        &self.engine
+    }
+
+    pub fn render_page(&self, ctx: &RequestContext) -> Result<SsrPage, AppError> {
+        let (props_json, state_json) = (self.props)(ctx)?;
+        let page = self
+            .engine
+            .render_export(&props_json, &state_json)
+            .map_err(ssr_error)?;
+        Ok(SsrPage {
+            html: page.html().to_owned(),
+            hydration_script: self.options.apply_nonce(page.hydration_script()),
+        })
+    }
+
+    pub fn render_chunks(&self, ctx: &RequestContext) -> Result<Vec<Bytes>, AppError> {
+        let (props_json, state_json) = (self.props)(ctx)?;
+        let mut chunks = Vec::new();
+        let mut script = String::new();
+        self.engine
+            .render_export_to_chunks(&props_json, &state_json, |chunk| {
+                if chunk.is_last() {
+                    script.push_str(chunk.html());
+                } else if !chunk.is_empty() {
+                    chunks.push(Bytes::copy_from_slice(chunk.html().as_bytes()));
+                }
+                Ok(())
+            })
+            .map_err(ssr_error)?;
+        chunks.push(Bytes::from(self.options.apply_nonce(&script)));
+        Ok(chunks)
+    }
+
+    pub fn respond(&self, ctx: &RequestContext) -> Response {
+        if ctx.method() == &Method::Head {
+            return Response::empty(StatusCode::OK).header("content-type", CONTENT_TYPE);
+        }
+        match self.mode {
+            SsrMode::Buffered => match self.render_page(ctx) {
+                Ok(page) => Response::html(page.into_html()),
+                Err(error) => error.into_response(),
+            },
+            SsrMode::Streaming => match self.render_chunks(ctx) {
+                Ok(chunks) => {
+                    let mut headers = Headers::new();
+                    let _ = headers.append_static("content-type", CONTENT_TYPE);
+                    Response::stream(StatusCode::OK, headers, StreamBody::from_iter(chunks))
+                }
+                Err(error) => error.into_response(),
+            },
+        }
+    }
+}
+
+impl Handler for Ssr {
+    fn call(&self, ctx: RequestContext) -> BoxFuture {
+        let ssr = self.clone();
+        Box::pin(async move { ssr.respond(&ctx) })
+    }
+}
+
+impl std::fmt::Debug for Ssr {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Ssr")
+            .field("engine", &self.engine)
+            .field("options", &self.options)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+impl App {
+    pub fn with_ssr(self, engine: SsrEngine) -> Self {
+        self.with_state(engine)
+    }
+
+    pub fn ssr<P>(self, path: &str, engine: SsrEngine, props: P) -> Self
+    where
+        P: Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static,
+    {
+        self.ssr_with_options(path, engine, SsrOptions::new(), props)
+    }
+
+    pub fn ssr_with_options<P>(
+        self,
+        path: &str,
+        engine: SsrEngine,
+        options: SsrOptions,
+        props: P,
+    ) -> Self
+    where
+        P: Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static,
+    {
+        self.with_ssr(engine.clone())
+            .get(path, Ssr::new(engine, props).with_options(options))
+    }
+
+    pub fn ssr_stream<P>(self, path: &str, engine: SsrEngine, props: P) -> Self
+    where
+        P: Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static,
+    {
+        self.ssr_stream_with_options(path, engine, SsrOptions::new(), props)
+    }
+
+    pub fn ssr_stream_with_options<P>(
+        self,
+        path: &str,
+        engine: SsrEngine,
+        options: SsrOptions,
+        props: P,
+    ) -> Self
+    where
+        P: Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static,
+    {
+        self.with_ssr(engine.clone())
+            .get(path, Ssr::stream(engine, props).with_options(options))
+    }
+}
+
+fn ssr_error(error: SsrError) -> AppError {
+    match error.kind() {
+        SsrErrorKind::BadRequest => AppError::bad_request(error.message().to_owned()),
+        SsrErrorKind::Timeout => status_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            error.message(),
+            "ssr render timed out",
+        ),
+        SsrErrorKind::Unavailable => status_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error.message(),
+            "ssr engine is unavailable",
+        ),
+        SsrErrorKind::Engine => status_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.message(),
+            "ssr render failed",
+        ),
+    }
+}
+
+fn status_error(status: StatusCode, message: &str, fallback: &str) -> AppError {
+    let body = serde_json::json!({
+        "error": {
+            "status": status.as_u16(),
+            "message": message,
+        }
+    });
+    match serde_json::to_vec(&body) {
+        Ok(body) => {
+            let mut response = Response::new(status, Bytes::from(body));
+            let _ = response
+                .headers
+                .append_static("content-type", "application/json");
+            AppError::custom(response)
+        }
+        Err(_) => {
+            let mut response = Response::text(fallback.to_owned()).status(status);
+            let _ = response
+                .headers
+                .append_static("content-type", "text/plain; charset=utf-8");
+            AppError::custom(response)
+        }
+    }
+}

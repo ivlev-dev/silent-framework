@@ -827,6 +827,10 @@ pub struct RenderChunk<'a> {
 }
 
 impl<'a> RenderChunk<'a> {
+    pub(crate) fn new(html: &'a str, last: bool) -> Self {
+        Self { html, last }
+    }
+
     pub fn html(&self) -> &'a str {
         self.html
     }

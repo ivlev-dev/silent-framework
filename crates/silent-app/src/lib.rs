@@ -22,6 +22,8 @@ mod ratelimit;
 mod request_id;
 mod response;
 mod router;
+#[cfg(feature = "tsx")]
+mod ssr;
 mod state;
 mod url;
 pub mod validation;
@@ -67,6 +69,8 @@ pub use silent_httpd::{
 pub use silent_ws::{
     CloseCode, CloseFrame, Extensions, Message, MessageKind, PerMessageDeflateConfig, WsConfig,
 };
+#[cfg(feature = "tsx")]
+pub use ssr::{Ssr, SsrOptions, SsrPage};
 pub use state::{State, StateMap};
 pub use validation::{Validate, Validated, ValidatedQuery, ValidationError, ValidationErrors};
 pub use websocket::{WebSocket, Ws, WsContextHandler, WsMessageHandler};
