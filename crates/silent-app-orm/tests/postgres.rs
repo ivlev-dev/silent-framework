@@ -8,8 +8,8 @@ use base64::Engine;
 use ring::digest;
 use ring::hmac;
 use silent_app_orm::postgres::{
-    Migration, MigrationRunner, PgClient, PgConfig, PgEntity, PgError, PgPool, PgRepository, PgRow,
-    PgType, PgValue, SqlState, SslMode, MAX_NOTIFICATION_PAYLOAD,
+    Migration, MigrationRunner, PgClient, PgConfig, PgEntity, PgError, PgParam, PgPool,
+    PgRepository, PgRow, PgType, PgValue, SqlState, SslMode, MAX_NOTIFICATION_PAYLOAD,
 };
 use silent_app_orm::{Entity, Query};
 use silent_io::Runtime;
@@ -1657,6 +1657,841 @@ fn unlisten_and_unlisten_all_build_expected_sql() {
             let mut client = PgClient::connect(config(address)).await?;
             client.unlisten("events").await?;
             client.unlisten_all().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+struct ExtendedRequest {
+    sql: String,
+    parameter_oids: Vec<i32>,
+    parameter_formats: Vec<i16>,
+    parameters: Vec<Option<Vec<u8>>>,
+    result_formats: Vec<i16>,
+}
+
+fn read_extended_request(stream: &mut StdStream) -> ExtendedRequest {
+    let (tag, body) = read_frontend(stream);
+    assert_eq!(tag, b'P');
+    let mut reader = BodyReader::new(&body);
+    let _name = reader.cstr();
+    let sql = reader.cstr();
+    let oid_count = reader.i16();
+    let mut parameter_oids = Vec::new();
+    for _ in 0..oid_count {
+        parameter_oids.push(reader.i32());
+    }
+    let mut request = ExtendedRequest {
+        sql,
+        parameter_oids,
+        parameter_formats: Vec::new(),
+        parameters: Vec::new(),
+        result_formats: Vec::new(),
+    };
+    loop {
+        let (tag, body) = read_frontend(stream);
+        match tag {
+            b'S' => break,
+            b'B' => {
+                let mut reader = BodyReader::new(&body);
+                let _portal = reader.cstr();
+                let _statement = reader.cstr();
+                let format_count = reader.i16();
+                for _ in 0..format_count {
+                    request.parameter_formats.push(reader.i16());
+                }
+                let count = reader.i16();
+                for _ in 0..count {
+                    let length = reader.i32();
+                    if length < 0 {
+                        request.parameters.push(None);
+                    } else {
+                        request
+                            .parameters
+                            .push(Some(reader.take(length as usize).to_vec()));
+                    }
+                }
+                let result_count = reader.i16();
+                for _ in 0..result_count {
+                    request.result_formats.push(reader.i16());
+                }
+            }
+            _ => {}
+        }
+    }
+    request
+}
+
+fn send_binary_result(
+    stream: &mut StdStream,
+    columns: &[(&str, i32)],
+    rows: &[Vec<Option<Vec<u8>>>],
+    tag: &str,
+    status: u8,
+) {
+    send(stream, b'1', &[]);
+    send(stream, b'2', &[]);
+    send(stream, b'T', &row_description_format(columns, 1));
+    for row in rows {
+        let values: Vec<Option<&[u8]>> = row.iter().map(|value| value.as_deref()).collect();
+        send(stream, b'D', &data_row_binary(&values));
+    }
+    send_command(stream, tag, status);
+}
+
+#[test]
+fn binary_params_round_trip_all_supported_types() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9");
+        assert_eq!(
+            request.parameter_oids,
+            vec![21, 23, 20, 700, 701, 16, 25, 17, 23]
+        );
+        assert_eq!(request.parameter_formats, vec![1, 1, 1, 1, 1, 1, 0, 1, 0]);
+        assert_eq!(request.parameters[0], Some((-2i16).to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[1], Some(7i32.to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[2], Some((-3i64).to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[3], Some(1.5f32.to_be_bytes().to_vec()));
+        assert_eq!(
+            request.parameters[4],
+            Some((-2.25f64).to_be_bytes().to_vec())
+        );
+        assert_eq!(request.parameters[5], Some(vec![1]));
+        assert_eq!(request.parameters[6], Some(b"hi".to_vec()));
+        assert_eq!(request.parameters[7], Some(vec![0xde, 0xad]));
+        assert_eq!(request.parameters[8], None);
+        assert_eq!(request.result_formats, vec![1]);
+
+        send_binary_result(
+            stream,
+            &[
+                ("a", 21),
+                ("b", 23),
+                ("c", 20),
+                ("d", 700),
+                ("e", 701),
+                ("f", 16),
+                ("g", 25),
+                ("h", 17),
+                ("i", 23),
+            ],
+            &[vec![
+                Some(5i16.to_be_bytes().to_vec()),
+                Some(7i32.to_be_bytes().to_vec()),
+                Some((-9i64).to_be_bytes().to_vec()),
+                Some(1.5f32.to_be_bytes().to_vec()),
+                Some((-2.25f64).to_be_bytes().to_vec()),
+                Some(vec![1]),
+                Some(b"hi".to_vec()),
+                Some(vec![0xaa, 0xbb]),
+                None,
+            ]],
+            "SELECT 1",
+            b'I',
+        );
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .query_params_binary(
+                    "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9",
+                    &[
+                        PgParam::i16(-2),
+                        PgParam::i32(7),
+                        PgParam::i64(-3),
+                        PgParam::f32(1.5),
+                        PgParam::f64(-2.25),
+                        PgParam::bool(true),
+                        PgParam::text("hi"),
+                        PgParam::bytea([0xde, 0xad]),
+                        PgParam::null(23),
+                    ],
+                )
+                .await?;
+            let row = result
+                .first()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(row.get_binary_i16(0)?, Some(5));
+            assert_eq!(row.get_binary_i32(1)?, Some(7));
+            assert_eq!(row.get_binary_i64(2)?, Some(-9));
+            assert_eq!(row.get_binary_f32(3)?, Some(1.5));
+            assert_eq!(row.get_binary_f64(4)?, Some(-2.25));
+            assert_eq!(row.get_binary_bool(5)?, Some(true));
+            assert_eq!(row.get_binary_text(6)?, Some("hi"));
+            assert_eq!(row.get_binary_bytes(7)?, Some(&[0xaa, 0xbb][..]));
+            assert_eq!(row.get_binary(8, PgType::Int4)?, None);
+            assert_eq!(result.command_tag, "SELECT 1");
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn mixed_text_and_binary_params_use_per_parameter_formats() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT $1, $2, $3");
+        assert_eq!(request.parameter_oids, vec![25, 23, 25]);
+        assert_eq!(request.parameter_formats, vec![0, 1, 0]);
+        assert_eq!(request.parameters[0], Some(b"hello".to_vec()));
+        assert_eq!(request.parameters[1], Some((-7i32).to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[2], None);
+        send_binary_result(
+            stream,
+            &[("a", 25), ("b", 23), ("c", 25)],
+            &[vec![
+                Some(b"hello".to_vec()),
+                Some((-7i32).to_be_bytes().to_vec()),
+                None,
+            ]],
+            "SELECT 1",
+            b'I',
+        );
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .query_params_binary(
+                    "SELECT $1, $2, $3",
+                    &[PgParam::text("hello"), PgParam::i32(-7), PgParam::null(25)],
+                )
+                .await?;
+            let row = result
+                .first()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(row.get_binary_text(0)?, Some("hello"));
+            assert_eq!(row.get_binary_i32(1)?, Some(-7));
+            assert_eq!(row.get_binary_text(2)?, None);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_params_server_error_keeps_connection_usable() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(
+            stream,
+            b'E',
+            &server_error("23505", "duplicate key value violates unique constraint"),
+        );
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client
+                .query_params_binary("INSERT INTO users VALUES ($1)", &[PgParam::i32(1)])
+                .await;
+            match error {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::UNIQUE_VIOLATION);
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn execute_binary_returns_affected_rows() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'n', &[]);
+        send_command(stream, "UPDATE 3", b'I');
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let affected = client
+                .execute_binary("UPDATE users SET name = $1", &[PgParam::text("x")])
+                .await?;
+            assert_eq!(affected, 3);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_params_encode_integer_bounds_and_null_bytea() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let request = read_extended_request(stream);
+        assert_eq!(request.parameter_oids, vec![23, 23, 20, 20, 17]);
+        assert_eq!(request.parameter_formats, vec![1, 1, 1, 1, 0]);
+        assert_eq!(request.parameters[0], Some(i32::MIN.to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[1], Some(i32::MAX.to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[2], Some(i64::MIN.to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[3], Some(i64::MAX.to_be_bytes().to_vec()));
+        assert_eq!(request.parameters[4], None);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'n', &[]);
+        send_command(stream, "SELECT 0", b'I');
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .query_params_binary(
+                    "SELECT $1, $2, $3, $4, $5",
+                    &[
+                        PgParam::i32(i32::MIN),
+                        PgParam::i32(i32::MAX),
+                        PgParam::i64(i64::MIN),
+                        PgParam::i64(i64::MAX),
+                        PgParam::null(17),
+                    ],
+                )
+                .await?;
+            assert!(result.rows.is_empty());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_reads_thousand_rows_one_by_one() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT value FROM numbers");
+        assert_eq!(request.result_formats, vec![1]);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 23)], 1));
+        for index in 0..1000i32 {
+            send(
+                stream,
+                b'D',
+                &data_row_binary(&[Some(&index.to_be_bytes())]),
+            );
+        }
+        send_command(stream, "SELECT 1000", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_stream("SELECT value FROM numbers", &[])
+                .await?;
+            assert_eq!(stream.columns().len(), 1);
+            assert_eq!(stream.column_types(), vec![Some(PgType::Int4)]);
+            let mut count = 0i32;
+            let mut last = None;
+            while let Some(row) = stream.next_row().await? {
+                assert_eq!(row.get_binary_i32(0)?, Some(count));
+                last = row.get_binary_i32(0)?;
+                count += 1;
+            }
+            assert_eq!(count, 1000);
+            assert_eq!(last, Some(999));
+            assert_eq!(stream.command_tag(), Some("SELECT 1000"));
+            assert_eq!(stream.affected(), 1000);
+            assert!(stream.is_finished());
+            assert!(stream.next_row().await?.is_none());
+            drop(stream);
+            assert!(!client.is_stream_active());
+            let result = client.simple_query("SELECT 1").await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(1));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_early_exit_close_drains_and_reuses_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 23)], 1));
+        for index in 0..5i32 {
+            send(
+                stream,
+                b'D',
+                &data_row_binary(&[Some(&index.to_be_bytes())]),
+            );
+        }
+        send_command(stream, "SELECT 5", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("7")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_stream("SELECT value FROM numbers", &[])
+                .await?;
+            let first = stream
+                .next_row()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(first.get_binary_i32(0)?, Some(0));
+            let second = stream
+                .next_row()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(second.get_binary_i32(0)?, Some(1));
+            stream.close().await?;
+            assert!(!client.is_stream_active());
+            let result = client.simple_query("SELECT 1").await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(7));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_drop_requires_recover_before_next_query() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 23)], 1));
+        for index in 0..3i32 {
+            send(
+                stream,
+                b'D',
+                &data_row_binary(&[Some(&index.to_be_bytes())]),
+            );
+        }
+        send_command(stream, "SELECT 3", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            {
+                let mut stream = client
+                    .query_stream("SELECT value FROM numbers", &[])
+                    .await?;
+                assert!(stream.next_row().await?.is_some());
+            }
+            assert!(client.is_stream_active());
+            assert!(matches!(
+                client.simple_query("SELECT 1").await,
+                Err(PgError::Protocol(_))
+            ));
+            client.recover().await?;
+            assert!(!client.is_stream_active());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_server_error_mid_result_keeps_connection_usable() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 23)], 1));
+        for index in 0..2i32 {
+            send(
+                stream,
+                b'D',
+                &data_row_binary(&[Some(&index.to_be_bytes())]),
+            );
+        }
+        send(stream, b'E', &server_error("57014", "canceling statement"));
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_stream("SELECT value FROM numbers", &[])
+                .await?;
+            assert!(stream.next_row().await?.is_some());
+            assert!(stream.next_row().await?.is_some());
+            match stream.next_row().await {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::parse(b"57014").unwrap_or_default());
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_empty_result_reports_command_tag() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(
+            stream,
+            b'T',
+            &row_description_format(&[("id", 23), ("name", 25)], 1),
+        );
+        send_command(stream, "SELECT 0", b'I');
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_stream("SELECT id, name FROM users WHERE false", &[])
+                .await?;
+            assert_eq!(
+                stream.column_types(),
+                vec![Some(PgType::Int4), Some(PgType::Text)]
+            );
+            assert!(stream.next_row().await?.is_none());
+            assert_eq!(stream.command_tag(), Some("SELECT 0"));
+            assert_eq!(stream.affected(), 0);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_text_format_uses_text_decoder() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let request = read_extended_request(stream);
+        assert_eq!(request.result_formats, vec![0]);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description(&[("value", 23)]));
+        send(stream, b'D', &data_row(&[Some("42")]));
+        send_command(stream, "SELECT 1", b'I');
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client.query_stream_text("SELECT 42", &[]).await?;
+            let row = stream
+                .next_row()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(row.get_i32(0)?, Some(42));
+            assert!(stream.next_row().await?.is_none());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_reports_broken_data_row_and_reuses_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 25)], 1));
+        let mut broken = Vec::new();
+        put_i16(&mut broken, 1);
+        put_i32(&mut broken, 5);
+        broken.push(b'x');
+        send(stream, b'D', &broken);
+        send_command(stream, "SELECT 1", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client.query_stream("SELECT value FROM broken", &[]).await?;
+            assert!(matches!(stream.next_row().await, Err(PgError::Protocol(_))));
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_row_limit_stops_oversized_row() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 25)], 1));
+        send(stream, b'D', &data_row_binary(&[Some(&1i32.to_be_bytes())]));
+        let large = vec![b'x'; 64];
+        send(stream, b'D', &data_row_binary(&[Some(&large)]));
+        send_command(stream, "SELECT 2", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_stream("SELECT value FROM numbers", &[])
+                .await?
+                .with_max_row_bytes(16);
+            assert!(stream.next_row().await?.is_some());
+            assert!(matches!(
+                stream.next_row().await,
+                Err(PgError::Conversion(_))
+            ));
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_total_limit_stops_long_result() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 23)], 1));
+        for index in 0..10i32 {
+            send(
+                stream,
+                b'D',
+                &data_row_binary(&[Some(&index.to_be_bytes())]),
+            );
+        }
+        send_command(stream, "SELECT 10", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_stream("SELECT value FROM numbers", &[])
+                .await?
+                .with_max_total_bytes(20);
+            assert!(stream.next_row().await?.is_some());
+            assert!(matches!(
+                stream.next_row().await,
+                Err(PgError::Conversion(_))
+            ));
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_rejects_portal_suspend() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(stream, b'T', &row_description_format(&[("value", 23)], 1));
+        send(stream, b's', &[]);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_stream("SELECT value FROM numbers", &[])
+                .await?;
+            assert!(matches!(
+                stream.next_row().await,
+                Err(PgError::Unsupported(_))
+            ));
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn stream_rejects_copy_out() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_extended_request(stream);
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send_copy(stream, b'H', 0, 1);
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 0", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            match client.query_stream("COPY users TO STDOUT", &[]).await {
+                Err(PgError::Unsupported(_)) => {}
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_binary_params_and_stream() {
+    let host = std::env::var("SILENT_PG_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let port = std::env::var("SILENT_PG_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(5432);
+    let user = std::env::var("SILENT_PG_USER").unwrap_or_else(|_| "postgres".to_owned());
+    let password = std::env::var("SILENT_PG_PASSWORD").unwrap_or_default();
+    let database = std::env::var("SILENT_PG_DATABASE").unwrap_or_else(|_| "postgres".to_owned());
+    let config = PgConfig::new(user, database)
+        .host(host)
+        .port(port)
+        .password(password);
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config).await?;
+            let result = client
+                .query_params_binary(
+                    "SELECT $1::int4, $2::int8, $3::float8, $4::bool, $5::text, $6::bytea, $7::int4",
+                    &[
+                        PgParam::i32(-7),
+                        PgParam::i64(9_007_199_254_740_993),
+                        PgParam::f64(-2.25),
+                        PgParam::bool(true),
+                        PgParam::text("привет"),
+                        PgParam::bytea([0xde, 0xad, 0xbe, 0xef]),
+                        PgParam::null(23),
+                    ],
+                )
+                .await?;
+            let row = result
+                .first()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(row.get_binary_i32(0)?, Some(-7));
+            assert_eq!(row.get_binary_i64(1)?, Some(9_007_199_254_740_993));
+            assert_eq!(row.get_binary_f64(2)?, Some(-2.25));
+            assert_eq!(row.get_binary_bool(3)?, Some(true));
+            assert_eq!(row.get_binary_text(4)?, Some("привет"));
+            assert_eq!(
+                row.get_binary_bytes(5)?,
+                Some(&[0xde, 0xad, 0xbe, 0xef][..])
+            );
+            assert_eq!(row.get_binary(6, PgType::Int4)?, None);
+
+            let affected = client
+                .execute_binary("SELECT $1::int4", &[PgParam::i32(1)])
+                .await?;
+            assert_eq!(affected, 1);
+
+            let mut stream = client
+                .query_stream("SELECT generate_series(1, $1::int4)", &[PgParam::i32(1000)])
+                .await?;
+            let mut count = 0i32;
+            while let Some(row) = stream.next_row().await? {
+                count += 1;
+                assert_eq!(row.get_binary_i32(0)?, Some(count));
+            }
+            assert_eq!(count, 1000);
+            assert_eq!(stream.command_tag(), Some("SELECT 1000"));
+            drop(stream);
+
+            let mut stream = client
+                .query_stream("SELECT generate_series(1, $1::int4)", &[PgParam::i32(10)])
+                .await?;
+            assert!(stream.next_row().await?.is_some());
+            stream.close().await?;
+            assert_eq!(client.simple_query("SELECT 1").await?.rows.len(), 1);
+            client.terminate().await?;
             Ok::<_, PgError>(())
         })
         .unwrap();

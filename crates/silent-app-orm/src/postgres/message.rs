@@ -1,5 +1,6 @@
 use crate::postgres::codec::{self, Reader, Writer};
 use crate::postgres::error::{PgError, PgServerError, SqlState};
+use crate::postgres::param::PgParam;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TxStatus {
@@ -442,14 +443,67 @@ pub(crate) fn parse_statement(
     sql: &str,
     parameter_oids: &[u32],
 ) -> Result<Vec<u8>, PgError> {
+    let count = i16::try_from(parameter_oids.len())
+        .map_err(|_| PgError::Config("слишком много типов параметров"))?;
     let mut writer = Writer::new();
     writer.cstr(name)?;
     writer.cstr(sql)?;
-    writer.i16(parameter_oids.len() as i16);
+    writer.i16(count);
     for oid in parameter_oids {
         writer.u32(*oid);
     }
     Ok(codec::tagged(b'P', &writer.into_inner()))
+}
+
+pub(crate) fn parameter_oids(parameters: &[PgParam]) -> Vec<u32> {
+    parameters.iter().map(PgParam::oid).collect()
+}
+
+pub(crate) fn bind_params(
+    portal: &str,
+    statement: &str,
+    parameters: &[PgParam],
+    result_formats: &[i16],
+) -> Result<Vec<u8>, PgError> {
+    let parameter_count =
+        i16::try_from(parameters.len()).map_err(|_| PgError::Config("слишком много параметров"))?;
+    let result_count = i16::try_from(result_formats.len())
+        .map_err(|_| PgError::Config("слишком много форматов результата"))?;
+    let formats = parameter_format_codes(parameters);
+    let mut writer = Writer::new();
+    writer.cstr(portal)?;
+    writer.cstr(statement)?;
+    writer.i16(formats.len() as i16);
+    for format in &formats {
+        writer.i16(*format);
+    }
+    writer.i16(parameter_count);
+    for parameter in parameters {
+        match parameter.value() {
+            Some(value) => {
+                let length = i32::try_from(value.len())
+                    .map_err(|_| PgError::Config("параметр превышает лимит протокола"))?;
+                writer.i32(length);
+                writer.bytes(value);
+            }
+            None => writer.i32(-1),
+        }
+    }
+    writer.i16(result_count);
+    for format in result_formats {
+        writer.i16(*format);
+    }
+    Ok(codec::tagged(b'B', &writer.into_inner()))
+}
+
+fn parameter_format_codes(parameters: &[PgParam]) -> Vec<i16> {
+    if parameters.is_empty() || parameters.iter().all(|param| param.format() == 0) {
+        Vec::new()
+    } else if parameters.iter().all(|param| param.format() == 1) {
+        vec![1]
+    } else {
+        parameters.iter().map(PgParam::format).collect()
+    }
 }
 
 pub(crate) fn bind(
@@ -671,5 +725,60 @@ mod tests {
             }
             other => panic!("неожиданное сообщение: {other:?}"),
         }
+    }
+
+    #[test]
+    fn bind_params_encodes_mixed_formats_and_null() {
+        let message = bind_params(
+            "",
+            "",
+            &[PgParam::i32(-5), PgParam::text("hi"), PgParam::null(23)],
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(message[0], b'B');
+        let mut reader = Reader::new(&message[5..]);
+        assert_eq!(reader.string().unwrap(), "");
+        assert_eq!(reader.string().unwrap(), "");
+        assert_eq!(reader.i16().unwrap(), 3);
+        assert_eq!(reader.i16().unwrap(), 1);
+        assert_eq!(reader.i16().unwrap(), 0);
+        assert_eq!(reader.i16().unwrap(), 0);
+        assert_eq!(reader.i16().unwrap(), 3);
+        assert_eq!(reader.i32().unwrap(), 4);
+        assert_eq!(reader.take(4).unwrap(), &(-5i32).to_be_bytes());
+        assert_eq!(reader.i32().unwrap(), 2);
+        assert_eq!(reader.take(2).unwrap(), b"hi");
+        assert_eq!(reader.i32().unwrap(), -1);
+        assert_eq!(reader.i16().unwrap(), 1);
+        assert_eq!(reader.i16().unwrap(), 1);
+    }
+
+    #[test]
+    fn bind_params_uses_compact_format_codes() {
+        let all_binary = bind_params("", "", &[PgParam::i16(1), PgParam::i64(2)], &[]).unwrap();
+        let mut reader = Reader::new(&all_binary[5..]);
+        let _ = reader.string().unwrap();
+        let _ = reader.string().unwrap();
+        assert_eq!(reader.i16().unwrap(), 1);
+        assert_eq!(reader.i16().unwrap(), 1);
+
+        let all_text = bind_params("", "", &[PgParam::text("a"), PgParam::text("b")], &[]).unwrap();
+        let mut reader = Reader::new(&all_text[5..]);
+        let _ = reader.string().unwrap();
+        let _ = reader.string().unwrap();
+        assert_eq!(reader.i16().unwrap(), 0);
+        assert_eq!(reader.i16().unwrap(), 2);
+    }
+
+    #[test]
+    fn parse_statement_writes_parameter_oids() {
+        let message = parse_statement("stmt", "SELECT $1", &[23, 0]).unwrap();
+        let mut reader = Reader::new(&message[5..]);
+        assert_eq!(reader.string().unwrap(), "stmt");
+        assert_eq!(reader.string().unwrap(), "SELECT $1");
+        assert_eq!(reader.i16().unwrap(), 2);
+        assert_eq!(reader.i32().unwrap(), 23);
+        assert_eq!(reader.i32().unwrap(), 0);
     }
 }

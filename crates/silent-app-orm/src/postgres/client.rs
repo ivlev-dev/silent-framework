@@ -13,6 +13,8 @@ use crate::postgres::message::{
     self, AuthenticationRequest, BackendMessage, CopyDirection, Notification, PgValue, QueryResult,
     TxStatus, MAX_CHANNEL_NAME, MAX_NOTIFICATION_PAYLOAD,
 };
+use crate::postgres::param::PgParam;
+use crate::postgres::stream::PgRowStream;
 use crate::postgres::transport::PgTransport;
 
 const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
@@ -37,6 +39,8 @@ pub struct PgClient {
     transaction: TxStatus,
     copy_state: CopyState,
     pending_notifications: VecDeque<Notification>,
+    stream_active: bool,
+    broken: bool,
 }
 
 impl PgClient {
@@ -59,6 +63,8 @@ impl PgClient {
             transaction: TxStatus::Idle,
             copy_state: CopyState::None,
             pending_notifications: VecDeque::new(),
+            stream_active: false,
+            broken: false,
         };
         client.startup().await?;
         Ok(client)
@@ -191,9 +197,7 @@ impl PgClient {
         result_formats: &[i16],
     ) -> Result<QueryResult, PgError> {
         self.ensure_ready()?;
-        if result_formats.iter().any(|format| !matches!(format, 0 | 1)) {
-            return Err(PgError::Config("формат результата должен быть 0 или 1"));
-        }
+        validate_result_formats(result_formats)?;
         let mut buffer = Vec::new();
         let oids = vec![0u32; parameters.len()];
         buffer.extend_from_slice(&message::parse_statement("", sql, &oids)?);
@@ -209,6 +213,82 @@ impl PgClient {
         buffer.extend_from_slice(&message::sync_message());
         self.send(&buffer).await?;
         self.collect_results().await
+    }
+
+    /// Выполняет запрос с параметрами в text или binary формате и бинарными
+    /// результатами. OID параметра задаётся в `PgParam`.
+    pub async fn query_params_binary(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+    ) -> Result<QueryResult, PgError> {
+        self.query_params_with_formats(sql, parameters, &[1]).await
+    }
+
+    /// `result_formats` управляет форматом колонок результата.
+    pub async fn query_params_with_formats(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+        result_formats: &[i16],
+    ) -> Result<QueryResult, PgError> {
+        self.ensure_ready()?;
+        validate_result_formats(result_formats)?;
+        let oids = message::parameter_oids(parameters);
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&message::parse_statement("", sql, &oids)?);
+        buffer.extend_from_slice(&message::bind_params("", "", parameters, result_formats)?);
+        buffer.extend_from_slice(&message::describe_portal("")?);
+        buffer.extend_from_slice(&message::execute("", 0)?);
+        buffer.extend_from_slice(&message::sync_message());
+        self.send(&buffer).await?;
+        self.collect_results().await
+    }
+
+    pub async fn execute_binary(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+    ) -> Result<u64, PgError> {
+        Ok(self.query_params_binary(sql, parameters).await?.affected)
+    }
+
+    /// Запускает поток строк в бинарном формате. Строки читаются по одной,
+    /// весь результат в память не собирается.
+    pub async fn query_stream(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+    ) -> Result<PgRowStream<'_>, PgError> {
+        self.query_stream_with_formats(sql, parameters, &[1]).await
+    }
+
+    pub async fn query_stream_text(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+    ) -> Result<PgRowStream<'_>, PgError> {
+        self.query_stream_with_formats(sql, parameters, &[0]).await
+    }
+
+    pub async fn query_stream_with_formats(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+        result_formats: &[i16],
+    ) -> Result<PgRowStream<'_>, PgError> {
+        self.ensure_ready()?;
+        validate_result_formats(result_formats)?;
+        let oids = message::parameter_oids(parameters);
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&message::parse_statement("", sql, &oids)?);
+        buffer.extend_from_slice(&message::bind_params("", "", parameters, result_formats)?);
+        buffer.extend_from_slice(&message::describe_portal("")?);
+        buffer.extend_from_slice(&message::execute("", 0)?);
+        buffer.extend_from_slice(&message::sync_message());
+        self.send(&buffer).await?;
+        self.stream_active = true;
+        PgRowStream::start(self).await
     }
 
     pub async fn execute(&mut self, sql: &str, parameters: &[PgValue]) -> Result<u64, PgError> {
@@ -273,6 +353,27 @@ impl PgClient {
         }
     }
 
+    /// Возвращает соединение в рабочее состояние после прерванного stream.
+    /// Помечает поток как неактивный, если он был оставлен без завершения.
+    pub async fn recover(&mut self) -> Result<(), PgError> {
+        if self.broken {
+            return Err(PgError::protocol("соединение помечено как повреждённое"));
+        }
+        if !self.stream_active {
+            return Ok(());
+        }
+        let result = self.drain_until_ready().await;
+        self.stream_active = false;
+        match result {
+            Ok(Some(server)) => Err(PgError::Server(server)),
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.broken = true;
+                Err(error)
+            }
+        }
+    }
+
     pub async fn listen(&mut self, channel: &str) -> Result<(), PgError> {
         validate_channel(channel)?;
         let sql = format!("LISTEN \"{channel}\"");
@@ -325,18 +426,21 @@ impl PgClient {
     /// также открывает для отмены обычное TCP-соединение, даже если основная
     /// сессия защищена TLS.
     pub async fn cancel(&self) -> Result<(), PgError> {
-        let (process_id, secret_key) = self
-            .backend_key
+        let token = self
+            .cancel_token()
             .ok_or(PgError::Unsupported("CancelRequest без BackendKeyData"))?;
-        let stream = TcpStream::connect(self.address)
-            .await
-            .map_err(PgError::Io)?;
-        stream
-            .write_all(&codec::cancel_request(process_id, secret_key))
-            .await
-            .map_err(PgError::Io)?;
-        let _ = stream.shutdown(Shutdown::Both).await;
-        Ok(())
+        token.cancel().await
+    }
+
+    /// Токен отмены можно сохранить до запуска stream и вызвать из другого
+    /// соединения или задачи, пока основной клиент занят чтением строк.
+    pub fn cancel_token(&self) -> Option<CancelToken> {
+        let (process_id, secret_key) = self.backend_key?;
+        Some(CancelToken {
+            address: self.address,
+            process_id,
+            secret_key,
+        })
     }
 
     pub async fn terminate(mut self) -> Result<(), PgError> {
@@ -374,6 +478,14 @@ impl PgClient {
     }
 
     fn ensure_ready(&self) -> Result<(), PgError> {
+        if self.broken {
+            return Err(PgError::protocol("соединение помечено как повреждённое"));
+        }
+        if self.stream_active {
+            return Err(PgError::protocol(
+                "соединение занято активным stream: закройте поток или вызовите recover()",
+            ));
+        }
         if self.copy_state == CopyState::None {
             Ok(())
         } else {
@@ -655,7 +767,7 @@ impl PgClient {
         }
     }
 
-    async fn drain_until_ready(&mut self) -> Result<Option<PgServerError>, PgError> {
+    pub(crate) async fn drain_until_ready(&mut self) -> Result<Option<PgServerError>, PgError> {
         let mut error = None;
         loop {
             match self.read_message().await? {
@@ -754,7 +866,13 @@ impl PgClient {
         }
     }
 
-    async fn read_message(&mut self) -> Result<BackendMessage, PgError> {
+    pub(crate) async fn read_message(&mut self) -> Result<BackendMessage, PgError> {
+        let (tag, body_length) = self.read_message_header().await?;
+        let body = self.read_message_body(body_length).await?;
+        BackendMessage::parse(tag, &body)
+    }
+
+    pub(crate) async fn read_message_header(&mut self) -> Result<(u8, usize), PgError> {
         let mut header = [0u8; 5];
         self.read_exact(&mut header).await?;
         let tag = header[0];
@@ -766,9 +884,76 @@ impl PgClient {
         if body_length > MAX_MESSAGE_SIZE {
             return Err(PgError::protocol("сообщение сервера слишком велико"));
         }
+        Ok((tag, body_length))
+    }
+
+    pub(crate) async fn read_message_body(
+        &mut self,
+        body_length: usize,
+    ) -> Result<Vec<u8>, PgError> {
+        if body_length > MAX_MESSAGE_SIZE {
+            return Err(PgError::protocol("сообщение сервера слишком велико"));
+        }
         let mut body = vec![0u8; body_length];
         self.read_exact(&mut body).await?;
-        BackendMessage::parse(tag, &body)
+        Ok(body)
+    }
+
+    pub(crate) async fn discard_message_body(&mut self, body_length: usize) -> Result<(), PgError> {
+        if body_length > MAX_MESSAGE_SIZE {
+            return Err(PgError::protocol("сообщение сервера слишком велико"));
+        }
+        let mut remaining = body_length;
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            let take = remaining.min(chunk.len());
+            self.read_exact(&mut chunk[..take]).await?;
+            remaining -= take;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send(&mut self, data: &[u8]) -> Result<(), PgError> {
+        self.transport.write_all(data).await
+    }
+
+    pub(crate) fn absorb_async(&mut self, message: &BackendMessage) {
+        match message {
+            BackendMessage::ParameterStatus { name, value } => {
+                self.parameters.insert(name.clone(), value.clone());
+            }
+            BackendMessage::Notification {
+                process_id,
+                channel,
+                payload,
+            } => self.pending_notifications.push_back(Notification {
+                process_id: *process_id,
+                channel: channel.clone(),
+                payload: payload.clone(),
+            }),
+            BackendMessage::BackendKeyData {
+                process_id,
+                secret_key,
+            } => self.backend_key = Some((*process_id, *secret_key)),
+            BackendMessage::ReadyForQuery(status) => self.transaction = *status,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_stream_active(&mut self, active: bool) {
+        self.stream_active = active;
+    }
+
+    pub(crate) fn set_broken(&mut self, broken: bool) {
+        self.broken = broken;
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub fn is_stream_active(&self) -> bool {
+        self.stream_active
     }
 
     async fn read_message_retained(&mut self) -> Result<BackendMessage, PgError> {
@@ -842,15 +1027,34 @@ impl PgClient {
         Ok(())
     }
 
-    async fn send(&mut self, data: &[u8]) -> Result<(), PgError> {
-        self.transport.write_all(data).await
-    }
-
     fn password(&self) -> Result<&str, PgError> {
         self.config
             .password
             .as_deref()
             .ok_or_else(|| PgError::Authentication("сервер требует пароль".to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelToken {
+    address: SocketAddr,
+    process_id: i32,
+    secret_key: i32,
+}
+
+impl CancelToken {
+    /// Отменяет выполняющийся запрос на сервере. Токен можно использовать из
+    /// другого соединения или задачи, пока исходный клиент читает stream.
+    pub async fn cancel(self) -> Result<(), PgError> {
+        let stream = TcpStream::connect(self.address)
+            .await
+            .map_err(PgError::Io)?;
+        stream
+            .write_all(&codec::cancel_request(self.process_id, self.secret_key))
+            .await
+            .map_err(PgError::Io)?;
+        let _ = stream.shutdown(Shutdown::Both).await;
+        Ok(())
     }
 }
 
@@ -900,6 +1104,14 @@ fn copy_direction_error(direction: &CopyDirection) -> PgError {
         CopyDirection::In => PgError::Unsupported("COPY FROM STDIN"),
         CopyDirection::Out => PgError::Unsupported("COPY TO STDOUT"),
         CopyDirection::Both => PgError::Unsupported("COPY BOTH"),
+    }
+}
+
+fn validate_result_formats(result_formats: &[i16]) -> Result<(), PgError> {
+    if result_formats.iter().any(|format| !matches!(format, 0 | 1)) {
+        Err(PgError::Config("формат результата должен быть 0 или 1"))
+    } else {
+        Ok(())
     }
 }
 

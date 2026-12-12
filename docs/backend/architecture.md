@@ -590,7 +590,7 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 | B4 | частично | MVC-контроллеры, application service в примере `examples/full.rs`, `MemoryRepository`/`UnitOfWork` | формальный каталог DDD-модулей, кэш, спека репозиториев |
 | B5 | частично | typed in-process `EventBus`, async handlers, unsubscribe, агрегация ошибок | outbox, внешний брокер, межворкерная доставка |
 | B6 | частично | metrics, rate limit, health, access log; graceful shutdown в сервере | Prometheus/OTLP-экспорт, распределённый rate limit |
-| B7 | частично | wire v3, TLS, пул, `PgRepository`, COPY IN/OUT (text), LISTEN/NOTIFY (polling), binary-результаты, миграции; проверено на `postgres:16` | binary COPY, binary-параметры, streaming rows, advisory locks/checksums |
+| B7 | частично | wire v3, TLS, пул, `PgRepository`, COPY IN/OUT (text), LISTEN/NOTIFY (polling), binary-результаты и параметры, streaming rows, миграции; проверено на `postgres:16` | binary COPY, portal suspend, binary arrays/json, advisory locks/checksums |
 | B8 | частично | native Rust SSR, `js-engine` (`JsBundle`/пул/гидрация), TSX→JS→QuickJS pipeline, пример полного приложения | streaming response, production-бенчмарки SSR, гидрация реального бандла |
 
 Проверки: `cargo test` по backend-крейтам, `clippy -D warnings`, `fmt --check`; серверные conformance-наборы не затронуты.
