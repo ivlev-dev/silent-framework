@@ -23,6 +23,7 @@ pub use service::{Request, Response, Service, WebSocketConfig, WebSocketUpgrade}
 pub use shutdown::{
     ServerStats, ServerStatsSnapshot, Shutdown, ShutdownConfig, ShutdownSignal, SignalGuard,
 };
+pub use silent_quic::EcnConfig;
 pub use silent_ws::{CloseFrame, Message, WsConfig};
 pub use transport::{TcpTransport, TlsStream, Transport};
 pub use websocket::{EchoService, WebSocketService};

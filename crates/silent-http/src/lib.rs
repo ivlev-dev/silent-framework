@@ -10,6 +10,7 @@ mod method;
 mod request;
 mod response;
 mod status;
+mod stream;
 mod util;
 mod version;
 
@@ -22,6 +23,10 @@ pub use method::Method;
 pub use request::{Progress, RequestDecoder, RequestHead};
 pub use response::{RequestContext, ResponseEncoder, ResponseHead};
 pub use status::StatusCode;
+pub use stream::{
+    sse_body, BodySendError, BodySender, BodyStream, ChannelBody, SseEvent, StreamBody,
+    StreamHandle, DEFAULT_CHANNEL_CAPACITY, MAX_STREAM_CHUNK,
+};
 pub use version::Version;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

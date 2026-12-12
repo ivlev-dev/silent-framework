@@ -344,8 +344,8 @@ impl Http3Session {
         if u64::try_from(body.len()).unwrap_or(u64::MAX) > self.limits.max_body_bytes {
             return Err(SessionError::BodyTooLarge);
         }
-        let body_len = if body_allowed { response.body.len() } else { 0 };
-        let fields = response_fields(response, body_len, body_allowed);
+        let content_length = body_allowed.then_some(response.body.len());
+        let fields = response_fields(response, content_length);
         let block = self
             .h3
             .qpack_mut()
@@ -371,6 +371,80 @@ impl Http3Session {
             data: outbound,
             fin: true,
         });
+        self.flush_streams();
+        Ok(())
+    }
+
+    pub fn respond_stream(
+        &mut self,
+        stream_id: u64,
+        status: StatusCode,
+        headers: &Headers,
+    ) -> Result<(), SessionError> {
+        if !self.started {
+            return Err(SessionError::NotStarted);
+        }
+        if self.h3.request(stream_id).is_none() {
+            return Err(SessionError::UnknownStream(stream_id));
+        }
+        let head_only = matches!(self.methods.get(&stream_id), Some(Method::Head));
+        let body_allowed = status.allows_body() && !head_only;
+        let fields = fields_for(status, headers, None);
+        let block = self
+            .h3
+            .qpack_mut()
+            .encoder_mut()
+            .encode_field_section(stream_id, &fields)?;
+        if block.len() > self.h3.limits().max_header_block {
+            return Err(SessionError::HeadersTooLarge);
+        }
+        let outbound = {
+            let stream = self
+                .h3
+                .request_mut(stream_id)
+                .ok_or(SessionError::UnknownStream(stream_id))?;
+            stream.send_frame(&Frame::new(FrameType::Headers, block))?;
+            stream.take_outbound()
+        };
+        self.methods.remove(&stream_id);
+        self.outbound.push_back(OutboundFrame {
+            stream_id,
+            data: outbound,
+            fin: !body_allowed,
+        });
+        self.flush_streams();
+        Ok(())
+    }
+
+    pub fn send_stream_data(
+        &mut self,
+        stream_id: u64,
+        data: &[u8],
+        fin: bool,
+    ) -> Result<(), SessionError> {
+        if !self.started {
+            return Err(SessionError::NotStarted);
+        }
+        if self.h3.request(stream_id).is_none() {
+            return Err(SessionError::UnknownStream(stream_id));
+        }
+        let outbound = if data.is_empty() {
+            Vec::new()
+        } else {
+            let stream = self
+                .h3
+                .request_mut(stream_id)
+                .ok_or(SessionError::UnknownStream(stream_id))?;
+            stream.send_frame(&Frame::new(FrameType::Data, data.to_vec()))?;
+            stream.take_outbound()
+        };
+        if !outbound.is_empty() || fin {
+            self.outbound.push_back(OutboundFrame {
+                stream_id,
+                data: outbound,
+                fin,
+            });
+        }
         self.flush_streams();
         Ok(())
     }
@@ -722,14 +796,18 @@ fn validate_target(target: &[u8]) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn response_fields(response: &Response, body_len: usize, body_allowed: bool) -> Vec<Field> {
-    let mut fields = Vec::with_capacity(response.headers.len() + 3);
-    fields.push(Field::new(":status", response.status.as_u16().to_string()));
-    if body_allowed {
-        fields.push(Field::new("content-length", body_len.to_string()));
+fn response_fields(response: &Response, content_length: Option<usize>) -> Vec<Field> {
+    fields_for(response.status, &response.headers, content_length)
+}
+
+fn fields_for(status: StatusCode, headers: &Headers, content_length: Option<usize>) -> Vec<Field> {
+    let mut fields = Vec::with_capacity(headers.len() + 3);
+    fields.push(Field::new(":status", status.as_u16().to_string()));
+    if let Some(content_length) = content_length {
+        fields.push(Field::new("content-length", content_length.to_string()));
     }
     let mut has_content_type = false;
-    for (name, value) in response.headers.iter() {
+    for (name, value) in headers.iter() {
         let name = name.as_bytes();
         if name.first() == Some(&b':')
             || is_connection_specific(name)
@@ -917,6 +995,65 @@ mod tests {
             Some(b"text/plain; charset=utf-8".as_slice())
         );
         assert_eq!(body, b"hello");
+    }
+
+    #[test]
+    fn stream_response_sends_headers_then_data() {
+        let mut session = session(Limits::default());
+        while session.poll_outbound().is_some() {}
+        let mut encoder = Encoder::new(0);
+        let fields = request_fields("GET", "/stream");
+        session
+            .feed_stream(0, &headers_bytes(&mut encoder, 0, &fields), true)
+            .expect("feed");
+        let mut headers = Headers::new();
+        headers
+            .append_static("content-type", "text/event-stream")
+            .expect("header");
+        session
+            .respond_stream(0, StatusCode::OK, &headers)
+            .expect("respond");
+        let head = std::iter::from_fn(|| session.poll_outbound())
+            .find(|frame| frame.stream_id == 0)
+            .expect("headers frame");
+        assert!(!head.fin);
+
+        let mut decoder = Decoder::new(0, 0);
+        let (frame, consumed) = Frame::decode(&head.data, 1 << 20).expect("decode");
+        assert_eq!(consumed, head.data.len());
+        assert_eq!(frame.frame_type, FrameType::Headers);
+        let section = decoder
+            .decode_field_section(0, &frame.payload)
+            .expect("fields");
+        assert!(section
+            .fields
+            .iter()
+            .any(|field| field.name.as_slice() == b":status" && field.value == b"200"));
+        assert!(section
+            .fields
+            .iter()
+            .any(|field| field.name.as_slice() == b"content-type"
+                && field.value == b"text/event-stream"));
+        assert!(!section
+            .fields
+            .iter()
+            .any(|field| field.name.as_slice() == b"content-length"));
+
+        session.send_stream_data(0, b"hello", false).expect("data");
+        let data = std::iter::from_fn(|| session.poll_outbound())
+            .find(|frame| frame.stream_id == 0)
+            .expect("data frame");
+        assert!(!data.fin);
+        let (frame, _) = Frame::decode(&data.data, 1 << 20).expect("decode data");
+        assert_eq!(frame.frame_type, FrameType::Data);
+        assert_eq!(frame.payload, b"hello");
+
+        session.send_stream_data(0, &[], true).expect("finish");
+        let fin = std::iter::from_fn(|| session.poll_outbound())
+            .find(|frame| frame.stream_id == 0)
+            .expect("fin frame");
+        assert!(fin.fin);
+        assert!(fin.data.is_empty());
     }
 
     #[test]

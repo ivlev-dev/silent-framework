@@ -1,15 +1,18 @@
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::io;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use bytes::Bytes;
 use silent_hpack::{Decoder, Encoder, HeaderField};
 use silent_http::h2::{error_code, setting_id, Connection, Event, H2Limits, Role, Setting};
 use silent_http::{
-    BodyKind, HeaderName, HeaderValue, Headers, Limits, Method, RequestHead, StatusCode, Version,
+    BodyKind, HeaderName, HeaderValue, Headers, Limits, Method, RequestHead, StatusCode,
+    StreamHandle, Version, MAX_STREAM_CHUNK,
 };
 
-use crate::drain::{read_or_deadline, read_or_shutdown};
 use crate::service::{Request, Response, Service};
 use crate::shutdown::{Shutdown, ShutdownConfig};
 use crate::transport::Transport;
@@ -54,9 +57,21 @@ struct IncomingRequest {
 }
 
 #[derive(Debug)]
+enum PendingBody {
+    Fixed {
+        body: Bytes,
+        offset: usize,
+    },
+    Stream {
+        stream: StreamHandle,
+        pending: Option<Bytes>,
+        ended: bool,
+    },
+}
+
+#[derive(Debug)]
 struct PendingResponse {
-    body: Bytes,
-    offset: usize,
+    body: PendingBody,
 }
 
 struct Session {
@@ -65,6 +80,7 @@ struct Session {
     encoder: Encoder,
     requests: HashMap<u32, IncomingRequest>,
     responses: HashMap<u32, PendingResponse>,
+    stream_waker: Option<Waker>,
 }
 
 pub async fn serve<T: Transport, S: Service>(
@@ -120,19 +136,45 @@ async fn serve_inner<T: Transport, S: Service>(
         session.flush(&mut connection, transport).await?;
         let read = match (shutdown, goaway_sent) {
             (Some(shutdown), false) => {
-                match read_or_shutdown(transport, &mut buffer, shutdown).await? {
-                    Some(read) => read,
-                    None => continue,
+                match read_or_streams_or_shutdown(
+                    transport,
+                    &mut buffer,
+                    &mut session,
+                    &mut connection,
+                    shutdown,
+                )
+                .await?
+                {
+                    Wait::Read(read) => read,
+                    Wait::Stream => continue,
+                    Wait::Shutdown => continue,
+                    Wait::Deadline => return Ok(()),
                 }
             }
             (_, true) => {
                 let deadline = drain_deadline.unwrap_or_else(Instant::now);
-                match read_or_deadline(transport, &mut buffer, deadline).await? {
-                    Some(read) => read,
-                    None => return Ok(()),
+                match read_or_streams_or_deadline(
+                    transport,
+                    &mut buffer,
+                    &mut session,
+                    &mut connection,
+                    deadline,
+                )
+                .await?
+                {
+                    Wait::Read(read) => read,
+                    Wait::Stream => continue,
+                    Wait::Shutdown => continue,
+                    Wait::Deadline => return Ok(()),
                 }
             }
-            (None, false) => transport.read(&mut buffer).await?,
+            (None, false) => {
+                match read_or_streams(transport, &mut buffer, &mut session, &mut connection).await?
+                {
+                    Some(read) => read,
+                    None => continue,
+                }
+            }
         };
         if read == 0 {
             return Ok(());
@@ -175,6 +217,7 @@ impl Session {
             encoder: Encoder::new(HEADER_TABLE_SIZE),
             requests: HashMap::new(),
             responses: HashMap::new(),
+            stream_waker: None,
         }
     }
 
@@ -193,7 +236,7 @@ impl Session {
             Event::Settings { settings } => {
                 connection.send_settings_ack().map_err(io::Error::other)?;
                 apply_encoder_settings(&mut self.encoder, &settings)?;
-                pump(connection, &mut self.responses)?;
+                self.pump(connection)?;
             }
             Event::SettingsAck | Event::Priority { .. } => {}
             Event::Headers {
@@ -235,7 +278,7 @@ impl Session {
                 return Ok(Control::Close);
             }
             Event::WindowUpdate { .. } => {
-                pump(connection, &mut self.responses)?;
+                self.pump(connection)?;
             }
         }
         Ok(Control::Continue)
@@ -382,7 +425,7 @@ impl Session {
             head_only,
             response,
         )?;
-        pump(connection, &mut self.responses)
+        self.pump(connection).map(|_| ())
     }
 
     fn reset(&mut self, connection: &mut Connection, stream_id: u32, code: u32) -> io::Result<()> {
@@ -403,6 +446,114 @@ impl Session {
             return Ok(());
         }
         transport.write_all(&output).await
+    }
+
+    fn pump(&mut self, connection: &mut Connection) -> io::Result<bool> {
+        let waker = self
+            .stream_waker
+            .clone()
+            .unwrap_or_else(|| Waker::noop().clone());
+        let mut context = Context::from_waker(&waker);
+        let mut produced = false;
+        let mut finished = Vec::new();
+        for (&stream_id, response) in self.responses.iter_mut() {
+            let mut stream_budget = MAX_STREAM_CHUNK.saturating_mul(4);
+            loop {
+                let (can_send, window) = match connection.stream(stream_id) {
+                    Some(stream) => (
+                        stream.state().can_send(),
+                        stream
+                            .send_window()
+                            .min(connection.connection_send_window()),
+                    ),
+                    None => (false, 0),
+                };
+                if !can_send {
+                    finished.push(stream_id);
+                    break;
+                }
+                let available = usize::try_from(window.max(0)).unwrap_or(usize::MAX);
+                if available == 0 {
+                    break;
+                }
+                match &mut response.body {
+                    PendingBody::Fixed { body, offset } => {
+                        let remaining = body.len().saturating_sub(*offset);
+                        if remaining == 0 {
+                            finished.push(stream_id);
+                            break;
+                        }
+                        let take = remaining.min(available);
+                        let end = *offset + take;
+                        let end_stream = end == body.len();
+                        connection
+                            .send_data(stream_id, body.slice(*offset..end), end_stream)
+                            .map_err(io::Error::other)?;
+                        *offset = end;
+                        produced = true;
+                        if end_stream {
+                            finished.push(stream_id);
+                            break;
+                        }
+                    }
+                    PendingBody::Stream {
+                        stream,
+                        pending,
+                        ended,
+                    } => {
+                        if *ended {
+                            finished.push(stream_id);
+                            break;
+                        }
+                        let chunk = match pending.take() {
+                            Some(chunk) => chunk,
+                            None => match stream.poll_next(&mut context) {
+                                Poll::Ready(Some(Ok(chunk))) => chunk,
+                                Poll::Ready(Some(Err(_))) => {
+                                    connection
+                                        .send_rst_stream(stream_id, error_code::INTERNAL_ERROR)
+                                        .map_err(io::Error::other)?;
+                                    finished.push(stream_id);
+                                    produced = true;
+                                    break;
+                                }
+                                Poll::Ready(None) => {
+                                    connection
+                                        .send_data(stream_id, Bytes::new(), true)
+                                        .map_err(io::Error::other)?;
+                                    *ended = true;
+                                    finished.push(stream_id);
+                                    produced = true;
+                                    break;
+                                }
+                                Poll::Pending => break,
+                            },
+                        };
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let take = chunk.len().min(available).min(stream_budget);
+                        let rest = chunk.len() - take;
+                        connection
+                            .send_data(stream_id, chunk.slice(..take), false)
+                            .map_err(io::Error::other)?;
+                        stream_budget -= take;
+                        produced = true;
+                        if rest > 0 {
+                            *pending = Some(chunk.slice(take..));
+                            break;
+                        }
+                        if stream_budget == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for stream_id in finished {
+            self.responses.remove(&stream_id);
+        }
+        Ok(produced)
     }
 }
 
@@ -604,12 +755,15 @@ fn write_response(
         status,
         headers,
         body,
+        stream,
         ..
     } = response;
     let body_allowed = status.allows_body();
+    let streaming = stream.is_some();
+    let has_body = body_allowed && !head_only && (streaming || !body.is_empty());
     let mut fields: Vec<HeaderField> = Vec::with_capacity(headers.len() + 2);
     fields.push(HeaderField::new(":status", status.as_u16().to_string()));
-    if body_allowed {
+    if body_allowed && !streaming {
         fields.push(HeaderField::new("content-length", body.len().to_string()));
     }
     for (name, value) in headers.iter() {
@@ -620,59 +774,99 @@ fn write_response(
         fields.push(HeaderField::new(name, value.as_bytes()));
     }
     let block = encoder.encode(&fields).map_err(io::Error::other)?;
-    let has_body = body_allowed && !head_only && !body.is_empty();
     connection
         .send_headers(stream_id, Bytes::from(block), !has_body)
         .map_err(io::Error::other)?;
     if has_body {
-        pending.insert(stream_id, PendingResponse { body, offset: 0 });
+        let body = match stream {
+            Some(stream) => PendingBody::Stream {
+                stream,
+                pending: None,
+                ended: false,
+            },
+            None => PendingBody::Fixed { body, offset: 0 },
+        };
+        pending.insert(stream_id, PendingResponse { body });
     }
     Ok(())
 }
 
-fn pump(
+enum Wait {
+    Read(usize),
+    Stream,
+    Shutdown,
+    Deadline,
+}
+
+async fn read_or_streams<T: Transport>(
+    transport: &mut T,
+    buffer: &mut [u8],
+    session: &mut Session,
     connection: &mut Connection,
-    pending: &mut HashMap<u32, PendingResponse>,
-) -> io::Result<()> {
-    let mut finished = Vec::new();
-    for (&stream_id, response) in pending.iter_mut() {
-        loop {
-            let remaining = response.body.len().saturating_sub(response.offset);
-            if remaining == 0 {
-                finished.push(stream_id);
-                break;
-            }
-            let Some(stream) = connection.stream(stream_id) else {
-                finished.push(stream_id);
-                break;
-            };
-            if !stream.state().can_send() {
-                finished.push(stream_id);
-                break;
-            }
-            let window = stream
-                .send_window()
-                .min(connection.connection_send_window())
-                .max(0);
-            let available = usize::try_from(window).unwrap_or(usize::MAX);
-            if available == 0 {
-                break;
-            }
-            let take = remaining.min(available);
-            let end = response.offset + take;
-            let end_stream = end == response.body.len();
-            connection
-                .send_data(
-                    stream_id,
-                    response.body.slice(response.offset..end),
-                    end_stream,
-                )
-                .map_err(io::Error::other)?;
-            response.offset = end;
+) -> io::Result<Option<usize>> {
+    let mut read = pin!(transport.read(buffer));
+    poll_fn(|cx| {
+        match read.as_mut().poll(cx) {
+            Poll::Ready(result) => return Poll::Ready(result.map(Some)),
+            Poll::Pending => {}
         }
+        session.stream_waker = Some(cx.waker().clone());
+        match session.pump(connection) {
+            Ok(true) => Poll::Ready(Ok(None)),
+            Ok(false) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    })
+    .await
+}
+
+async fn read_or_streams_or_shutdown<T: Transport>(
+    transport: &mut T,
+    buffer: &mut [u8],
+    session: &mut Session,
+    connection: &mut Connection,
+    shutdown: &Shutdown,
+) -> io::Result<Wait> {
+    let mut read = pin!(read_or_streams(transport, buffer, session, connection));
+    let mut wait = pin!(shutdown.wait());
+    poll_fn(|cx| {
+        if wait.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(Wait::Shutdown));
+        }
+        match read.as_mut().poll(cx) {
+            Poll::Ready(Ok(Some(read))) => Poll::Ready(Ok(Wait::Read(read))),
+            Poll::Ready(Ok(None)) => Poll::Ready(Ok(Wait::Stream)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+async fn read_or_streams_or_deadline<T: Transport>(
+    transport: &mut T,
+    buffer: &mut [u8],
+    session: &mut Session,
+    connection: &mut Connection,
+    deadline: Instant,
+) -> io::Result<Wait> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Ok(Wait::Deadline);
     }
-    for stream_id in finished {
-        pending.remove(&stream_id);
-    }
-    Ok(())
+    let remaining = deadline.saturating_duration_since(now);
+    let mut read = pin!(read_or_streams(transport, buffer, session, connection));
+    let mut timer = pin!(silent_io::sleep(remaining));
+    poll_fn(|cx| {
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(Wait::Deadline));
+        }
+        match read.as_mut().poll(cx) {
+            Poll::Ready(Ok(Some(read))) => Poll::Ready(Ok(Wait::Read(read))),
+            Poll::Ready(Ok(None)) => Poll::Ready(Ok(Wait::Stream)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }

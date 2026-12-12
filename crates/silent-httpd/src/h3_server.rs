@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use silent_http::StatusCode;
-use silent_io::UdpSocket;
+use silent_http::{Method, StatusCode, StreamHandle};
+use silent_io::{EcnCodepoint as IoEcnCodepoint, UdpSocket};
 use silent_quic::{
-    Connection, ConnectionEvent, ConnectionId, ConnectionIdGenerator, EarlyDataPolicy,
+    AddressedTransmit, Connection, ConnectionConfig, ConnectionEvent, ConnectionId,
+    ConnectionIdGenerator, EarlyDataPolicy, EcnCodepoint as QuicEcnCodepoint, EcnConfig,
     Error as QuicError, Header, PacketType, RetryConfig, ServerOptions, State, StreamId,
     TransportParameters,
 };
@@ -41,6 +43,7 @@ pub struct Http3Server {
     webtransport: Option<WebTransportSetup>,
     early_data: EarlyDataPolicy,
     retry: Option<RetryConfig>,
+    ecn: EcnConfig,
     shutdown_config: ShutdownConfig,
 }
 
@@ -53,6 +56,7 @@ impl fmt::Debug for Http3Server {
             .field("idle_timeout", &self.idle_timeout)
             .field("webtransport", &self.webtransport)
             .field("early_data", &self.early_data)
+            .field("ecn", &self.ecn)
             .finish()
     }
 }
@@ -68,8 +72,27 @@ impl Http3Server {
             webtransport: None,
             early_data: EarlyDataPolicy::Disabled,
             retry: None,
+            ecn: EcnConfig::Disabled,
             shutdown_config: ShutdownConfig::default(),
         })
+    }
+
+    pub fn with_ecn(mut self, enabled: bool) -> Self {
+        self.ecn = if enabled {
+            EcnConfig::Enabled
+        } else {
+            EcnConfig::Disabled
+        };
+        self
+    }
+
+    pub fn ecn(mut self, config: EcnConfig) -> Self {
+        self.ecn = config;
+        self
+    }
+
+    pub fn ecn_enabled(&self) -> bool {
+        self.ecn.enabled()
     }
 
     pub fn early_data(mut self, policy: EarlyDataPolicy) -> Self {
@@ -159,6 +182,7 @@ impl Http3Server {
             webtransport,
             early_data,
             retry,
+            ecn,
             shutdown_config,
         } = self;
         let tls = tls.with_alpn(&[H3_PROTOCOL]);
@@ -170,6 +194,7 @@ impl Http3Server {
             webtransport,
             early_data,
             retry,
+            ecn,
         )?;
         let mut buffer = vec![0_u8; MAX_DATAGRAM];
         let mut draining = false;
@@ -194,8 +219,10 @@ impl Http3Server {
                     .min(deadline.saturating_duration_since(now))
                     .max(Duration::from_millis(1));
             }
-            match silent_io::timeout(wait, socket.recv_from(&mut buffer)).await {
-                Ok(Ok((len, peer))) => table.receive(&buffer[..len], peer),
+            match silent_io::timeout(wait, socket.recv_from_ecn(&mut buffer)).await {
+                Ok(Ok((len, peer, codepoint))) => {
+                    table.receive(&buffer[..len], peer, codepoint.map(to_quic_ecn))
+                }
                 Ok(Err(error)) => return Err(ServerError::Io(error)),
                 Err(silent_io::Error::TimedOut) => {}
                 Err(error) => return Err(ServerError::Io(error)),
@@ -212,6 +239,28 @@ impl Http3Server {
     }
 }
 
+fn to_quic_ecn(codepoint: IoEcnCodepoint) -> QuicEcnCodepoint {
+    QuicEcnCodepoint::from_bits(codepoint.bits())
+}
+
+fn to_io_ecn(codepoint: QuicEcnCodepoint) -> IoEcnCodepoint {
+    IoEcnCodepoint::from_bits(codepoint.bits())
+}
+
+fn next_transmit(
+    connection: &mut Connection,
+    peer: SocketAddr,
+    ecn: EcnConfig,
+) -> Result<Option<AddressedTransmit>, QuicError> {
+    if ecn.enabled() {
+        connection.poll_transmit_to_ecn_at(Instant::now())
+    } else {
+        Ok(connection
+            .poll_transmit()?
+            .map(|datagram| (datagram, None, peer)))
+    }
+}
+
 struct PendingWrite {
     data: Vec<u8>,
     fin: bool,
@@ -223,6 +272,7 @@ struct Entry {
     peer: SocketAddr,
     routes: Vec<Vec<u8>>,
     pending: BTreeMap<u64, PendingWrite>,
+    streams: BTreeMap<u64, StreamHandle>,
     ended: BTreeSet<u64>,
     last_activity: Instant,
     failed: bool,
@@ -250,6 +300,7 @@ impl Entry {
             peer,
             routes: Vec::new(),
             pending: BTreeMap::new(),
+            streams: BTreeMap::new(),
             ended: BTreeSet::new(),
             last_activity: Instant::now(),
             failed: false,
@@ -278,14 +329,30 @@ impl Entry {
                     .respond(request.stream_id, &Response::empty(StatusCode::TOO_EARLY));
                 continue;
             }
-            let response = service.call(request.request).await;
-            if let Err(error) = self.session.respond(request.stream_id, &response) {
+            let is_head = matches!(request.request.method(), Method::Head);
+            let mut response = service.call(request.request).await;
+            let stream = response.stream.take();
+            if let Some(stream) = stream.filter(|_| !is_head && response.status.allows_body()) {
+                if let Err(error) = self.session.respond_stream(
+                    request.stream_id,
+                    response.status,
+                    &response.headers,
+                ) {
+                    let status = session_error_status(&error);
+                    let _ = self
+                        .session
+                        .respond(request.stream_id, &Response::empty(status));
+                } else {
+                    self.streams.insert(request.stream_id, stream);
+                }
+            } else if let Err(error) = self.session.respond(request.stream_id, &response) {
                 let status = session_error_status(&error);
                 let _ = self
                     .session
                     .respond(request.stream_id, &Response::empty(status));
             }
         }
+        self.pump_streams()?;
         self.flush_outbound()?;
         self.flush_resets();
         self.flush_datagrams();
@@ -294,6 +361,7 @@ impl Entry {
             if !self.goaway_sent
                 && since.elapsed() >= GOAWAY_GRACE
                 && self.pending.is_empty()
+                && self.streams.is_empty()
                 && !self.session.has_outbound()
                 && !self.session.has_pending_requests()
             {
@@ -330,12 +398,14 @@ impl Entry {
                 ConnectionEvent::StreamReset { id, .. } => {
                     self.session.abort(id.raw());
                     self.pending.remove(&id.raw());
+                    self.streams.remove(&id.raw());
                     self.ended.insert(id.raw());
                 }
                 ConnectionEvent::StopSending { id, .. } => {
                     let _ = self.connection.reset_stream(id, 0x010c);
                     self.session.abort(id.raw());
                     self.pending.remove(&id.raw());
+                    self.streams.remove(&id.raw());
                     self.ended.insert(id.raw());
                 }
                 ConnectionEvent::Datagram => self.drain_datagrams(),
@@ -428,6 +498,58 @@ impl Entry {
         Ok(())
     }
 
+    fn pump_streams(&mut self) -> Result<(), DriveError> {
+        if self.streams.is_empty() {
+            return Ok(());
+        }
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let ids: Vec<u64> = self.streams.keys().copied().collect();
+        for id in ids {
+            let mut produced = 0usize;
+            loop {
+                let buffered = self
+                    .pending
+                    .get(&id)
+                    .map_or(0, |pending| pending.data.len())
+                    .saturating_add(produced);
+                if buffered >= READ_CHUNK * 4 {
+                    break;
+                }
+                let Some(stream) = self.streams.get_mut(&id) else {
+                    break;
+                };
+                match stream.poll_next(&mut context) {
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let length = chunk.len();
+                        if self.session.send_stream_data(id, &chunk, false).is_err() {
+                            self.streams.remove(&id);
+                            break;
+                        }
+                        produced = produced.saturating_add(length);
+                    }
+                    Poll::Ready(Some(Err(_))) => {
+                        let _ = self.connection.reset_stream(StreamId::from_raw(id), 0x010c);
+                        self.session.abort(id);
+                        self.pending.remove(&id);
+                        self.streams.remove(&id);
+                        break;
+                    }
+                    Poll::Ready(None) => {
+                        let _ = self.session.send_stream_data(id, &[], true);
+                        self.streams.remove(&id);
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn flush_stream(&mut self, raw: u64) -> Result<(), DriveError> {
         while let Some(mut pending) = self.pending.remove(&raw) {
             if pending.data.is_empty() && !pending.fin {
@@ -504,6 +626,7 @@ impl Entry {
 
     fn is_drain_complete(&self) -> bool {
         self.pending.is_empty()
+            && self.streams.is_empty()
             && !self.session.has_outbound()
             && !self.session.has_pending_requests()
     }
@@ -563,10 +686,12 @@ struct ConnectionTable {
     webtransport: Option<WebTransportSetup>,
     early_data: EarlyDataPolicy,
     retry: Option<RetryConfig>,
+    ecn: EcnConfig,
     draining: bool,
 }
 
 impl ConnectionTable {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tls: TlsAcceptor,
         limits: silent_http::Limits,
@@ -575,6 +700,7 @@ impl ConnectionTable {
         webtransport: Option<WebTransportSetup>,
         early_data: EarlyDataPolicy,
         retry: Option<RetryConfig>,
+        ecn: EcnConfig,
     ) -> Result<Self, ServerError> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -612,11 +738,12 @@ impl ConnectionTable {
             webtransport,
             early_data,
             retry,
+            ecn,
             draining: false,
         })
     }
 
-    fn receive(&mut self, datagram: &[u8], peer: SocketAddr) {
+    fn receive(&mut self, datagram: &[u8], peer: SocketAddr, ecn: Option<QuicEcnCodepoint>) {
         let Ok(decoded) = Header::decode(datagram, LOCAL_CID_LEN) else {
             return;
         };
@@ -639,8 +766,17 @@ impl ConnectionTable {
         let Some(entry) = self.entries.get_mut(&id) else {
             return;
         };
-        entry.last_activity = Instant::now();
-        if let Err(error) = entry.connection.receive_from(datagram, peer) {
+        let now = Instant::now();
+        entry.last_activity = now;
+        let received = match ecn {
+            Some(ecn) => {
+                entry
+                    .connection
+                    .on_datagram_from_at_with_ecn(now, peer, datagram, Some(ecn))
+            }
+            None => entry.connection.receive_from_at(now, datagram, peer),
+        };
+        if let Err(error) = received {
             entry.close_quic(&error);
         }
     }
@@ -659,18 +795,34 @@ impl ConnectionTable {
             }
         }
         let local = local?;
-        let connection = Connection::new_server_with_options(
-            Arc::clone(self.tls.config()),
-            local,
-            initial,
-            self.parameters.clone(),
-            ServerOptions {
-                early_data: self.early_data,
-                retry: self.retry.clone(),
-                peer_address: Some(peer),
-            },
-        )
-        .ok()?;
+        let options = ServerOptions {
+            early_data: self.early_data,
+            retry: self.retry.clone(),
+            peer_address: Some(peer),
+        };
+        let connection = if self.ecn.enabled() {
+            Connection::new_server_with_config(
+                Arc::clone(self.tls.config()),
+                local,
+                initial,
+                self.parameters.clone(),
+                options,
+                ConnectionConfig {
+                    ecn: EcnConfig::Enabled,
+                    ..ConnectionConfig::default()
+                },
+            )
+            .ok()?
+        } else {
+            Connection::new_server_with_options(
+                Arc::clone(self.tls.config()),
+                local,
+                initial,
+                self.parameters.clone(),
+                options,
+            )
+            .ok()?
+        };
         let id = self.next_id;
         self.next_id += 1;
         let mut entry = Entry::new(
@@ -725,11 +877,21 @@ impl ConnectionTable {
     }
 
     async fn transmit(&mut self, socket: &UdpSocket) -> Result<(), ServerError> {
+        let ecn = self.ecn;
         for entry in self.entries.values_mut() {
+            let peer = entry.peer;
             for _ in 0..MAX_TRANSMITS_PER_ROUND {
-                match entry.connection.poll_transmit() {
-                    Ok(Some(datagram)) => {
-                        if socket.send_to(&datagram, entry.peer).await.is_err() {
+                match next_transmit(&mut entry.connection, peer, ecn) {
+                    Ok(Some((datagram, codepoint, address))) => {
+                        let sent = match codepoint {
+                            Some(codepoint) => {
+                                socket
+                                    .send_to_ecn(&datagram, address, to_io_ecn(codepoint))
+                                    .await
+                            }
+                            None => socket.send_to(&datagram, address).await,
+                        };
+                        if sent.is_err() {
                             entry.failed = true;
                             break;
                         }
@@ -799,5 +961,47 @@ impl fmt::Debug for ConnectionTable {
             .field("connections", &self.entries.len())
             .field("max_connections", &self.max_connections)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use silent_quic::EcnState;
+
+    #[test]
+    fn ecn_codepoints_roundtrip_between_crates() {
+        let cases = [
+            (0b00, IoEcnCodepoint::NotEct, QuicEcnCodepoint::NotEct),
+            (0b01, IoEcnCodepoint::Ect1, QuicEcnCodepoint::Ect1),
+            (0b10, IoEcnCodepoint::Ect0, QuicEcnCodepoint::Ect0),
+            (0b11, IoEcnCodepoint::Ce, QuicEcnCodepoint::Ce),
+        ];
+        for (bits, io, quic) in cases {
+            assert_eq!(io.bits(), bits);
+            assert_eq!(quic.bits(), bits);
+            assert_eq!(to_quic_ecn(io), quic);
+            assert_eq!(to_io_ecn(quic), io);
+        }
+    }
+
+    #[test]
+    fn ecn_codepoints_ignore_upper_bits() {
+        assert_eq!(
+            to_quic_ecn(IoEcnCodepoint::from_bits(0b1111_0110)),
+            QuicEcnCodepoint::Ect0
+        );
+        assert_eq!(
+            to_io_ecn(QuicEcnCodepoint::from_bits(0b1111_1011)),
+            IoEcnCodepoint::Ce
+        );
+    }
+
+    #[test]
+    fn disabled_ecn_config_marks_nothing() {
+        let config = EcnConfig::Disabled;
+        assert!(!config.enabled());
+        let validation = silent_quic::EcnValidation::new(config);
+        assert_eq!(validation.state(), EcnState::Disabled);
     }
 }

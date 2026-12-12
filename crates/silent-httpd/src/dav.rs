@@ -230,6 +230,7 @@ fn to_http_response(response: DavResponse) -> Response {
         status,
         headers,
         body: Bytes::from(response.body),
+        stream: None,
         upgrade: None,
     }
 }

@@ -299,16 +299,56 @@ async fn write_response<T: Transport>(
     response: Response,
 ) -> io::Result<bool> {
     encoder.reset(context);
-    let mut head = ResponseHead::new(response.status);
-    head.headers = response.headers;
-    let length = response.body.len() as u64;
+    let Response {
+        status,
+        headers,
+        body,
+        stream,
+        ..
+    } = response;
+    let mut head = ResponseHead::new(status);
+    head.headers = headers;
+    let send_body = status.allows_body() && !is_head && !(is_connect && status.is_success());
+    if let Some(mut stream) = stream {
+        let plan = if send_body {
+            BodyKind::Chunked
+        } else {
+            BodyKind::None
+        };
+        encoder.start(head, plan).map_err(io::Error::other)?;
+        output.clear();
+        encoder.take_output_into(output);
+        write_parts(transport, &[], output).await?;
+        if send_body {
+            loop {
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        encoder.write(chunk).map_err(io::Error::other)?;
+                        output.clear();
+                        encoder.take_output_into(output);
+                        write_parts(transport, &[], output).await?;
+                    }
+                    Some(Err(error)) => return Err(io::Error::new(error.kind(), error)),
+                    None => break,
+                }
+            }
+        }
+        encoder.finish(&Headers::new()).map_err(io::Error::other)?;
+        let keep_alive = encoder.keep_alive();
+        output.clear();
+        encoder.take_output_into(output);
+        write_parts(transport, &[], output).await?;
+        return Ok(keep_alive);
+    }
+    let length = body.len() as u64;
     encoder
         .start(head, BodyKind::Fixed(length))
         .map_err(io::Error::other)?;
-    let send_body =
-        response.status.allows_body() && !is_head && !(is_connect && response.status.is_success());
-    if send_body && !response.body.is_empty() {
-        encoder.write(response.body).map_err(io::Error::other)?;
+    if send_body && !body.is_empty() {
+        encoder.write(body).map_err(io::Error::other)?;
     }
     encoder.finish(&Headers::new()).map_err(io::Error::other)?;
     let keep_alive = encoder.keep_alive();
