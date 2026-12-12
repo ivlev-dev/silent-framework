@@ -573,8 +573,19 @@ pub(crate) fn execute(portal: &str, max_rows: i32) -> Result<Vec<u8>, PgError> {
     Ok(codec::tagged(b'E', &writer.into_inner()))
 }
 
+pub(crate) fn close_portal(portal: &str) -> Result<Vec<u8>, PgError> {
+    let mut writer = Writer::new();
+    writer.u8(b'P');
+    writer.cstr(portal)?;
+    Ok(codec::tagged(b'C', &writer.into_inner()))
+}
+
 pub(crate) fn sync_message() -> Vec<u8> {
     codec::tagged(b'S', &[])
+}
+
+pub(crate) fn flush_message() -> Vec<u8> {
+    codec::tagged(b'H', &[])
 }
 
 pub(crate) fn terminate_message() -> Vec<u8> {

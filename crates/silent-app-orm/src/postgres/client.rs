@@ -14,6 +14,7 @@ use crate::postgres::message::{
     TxStatus, MAX_CHANNEL_NAME, MAX_NOTIFICATION_PAYLOAD,
 };
 use crate::postgres::param::PgParam;
+use crate::postgres::portal::PgPortalStream;
 use crate::postgres::stream::PgRowStream;
 use crate::postgres::transport::PgTransport;
 
@@ -39,7 +40,9 @@ pub struct PgClient {
     transaction: TxStatus,
     copy_state: CopyState,
     pending_notifications: VecDeque<Notification>,
+    pub(crate) pending_advisory_unlocks: VecDeque<i64>,
     stream_active: bool,
+    portal_active: bool,
     broken: bool,
 }
 
@@ -63,7 +66,9 @@ impl PgClient {
             transaction: TxStatus::Idle,
             copy_state: CopyState::None,
             pending_notifications: VecDeque::new(),
+            pending_advisory_unlocks: VecDeque::new(),
             stream_active: false,
+            portal_active: false,
             broken: false,
         };
         client.startup().await?;
@@ -155,7 +160,7 @@ impl PgClient {
     }
 
     pub async fn simple_query(&mut self, sql: &str) -> Result<QueryResult, PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         self.send(&message::simple_query(sql)?).await?;
         self.collect_results().await
     }
@@ -165,7 +170,7 @@ impl PgClient {
         sql: &str,
         parameters: &[PgValue],
     ) -> Result<QueryResult, PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         let mut buffer = Vec::new();
         let oids = vec![0u32; parameters.len()];
         buffer.extend_from_slice(&message::parse_statement("", sql, &oids)?);
@@ -196,7 +201,7 @@ impl PgClient {
         parameters: &[PgValue],
         result_formats: &[i16],
     ) -> Result<QueryResult, PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         validate_result_formats(result_formats)?;
         let mut buffer = Vec::new();
         let oids = vec![0u32; parameters.len()];
@@ -232,7 +237,7 @@ impl PgClient {
         parameters: &[PgParam],
         result_formats: &[i16],
     ) -> Result<QueryResult, PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         validate_result_formats(result_formats)?;
         let oids = message::parameter_oids(parameters);
         let mut buffer = Vec::new();
@@ -277,7 +282,7 @@ impl PgClient {
         parameters: &[PgParam],
         result_formats: &[i16],
     ) -> Result<PgRowStream<'_>, PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         validate_result_formats(result_formats)?;
         let oids = message::parameter_oids(parameters);
         let mut buffer = Vec::new();
@@ -295,13 +300,62 @@ impl PgClient {
         Ok(self.query_params(sql, parameters).await?.affected)
     }
 
+    /// Запускает portal с ограничением `batch_size` строк на один `Execute`.
+    /// Результат приходит в бинарном формате.
+    pub async fn query_portal(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+        batch_size: usize,
+    ) -> Result<PgPortalStream<'_>, PgError> {
+        self.query_portal_with_formats(sql, parameters, batch_size, &[1])
+            .await
+    }
+
+    pub async fn query_portal_text(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+        batch_size: usize,
+    ) -> Result<PgPortalStream<'_>, PgError> {
+        self.query_portal_with_formats(sql, parameters, batch_size, &[0])
+            .await
+    }
+
+    pub async fn query_portal_with_formats(
+        &mut self,
+        sql: &str,
+        parameters: &[PgParam],
+        batch_size: usize,
+        result_formats: &[i16],
+    ) -> Result<PgPortalStream<'_>, PgError> {
+        if batch_size == 0 {
+            return Err(PgError::Config("размер батча должен быть больше нуля"));
+        }
+        let batch =
+            i32::try_from(batch_size).map_err(|_| PgError::Config("размер батча превышает i32"))?;
+        self.ready_for_command().await?;
+        validate_result_formats(result_formats)?;
+        let oids = message::parameter_oids(parameters);
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&message::parse_statement("", sql, &oids)?);
+        buffer.extend_from_slice(&message::bind_params("", "", parameters, result_formats)?);
+        buffer.extend_from_slice(&message::describe_portal("")?);
+        buffer.extend_from_slice(&message::execute("", batch)?);
+        buffer.extend_from_slice(&message::flush_message());
+        self.send(&buffer).await?;
+        self.stream_active = true;
+        self.portal_active = true;
+        PgPortalStream::start(self, batch).await
+    }
+
     pub async fn prepare(
         &mut self,
         name: &str,
         sql: &str,
         parameter_oids: &[u32],
     ) -> Result<(), PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         let mut buffer = Vec::new();
         buffer.extend_from_slice(&message::parse_statement(name, sql, parameter_oids)?);
         buffer.extend_from_slice(&message::sync_message());
@@ -314,7 +368,7 @@ impl PgClient {
         name: &str,
         parameters: &[PgValue],
     ) -> Result<QueryResult, PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         let mut buffer = Vec::new();
         buffer.extend_from_slice(&message::bind("", name, parameters)?);
         buffer.extend_from_slice(&message::describe_portal("")?);
@@ -353,14 +407,25 @@ impl PgClient {
         }
     }
 
-    /// Возвращает соединение в рабочее состояние после прерванного stream.
-    /// Помечает поток как неактивный, если он был оставлен без завершения.
+    /// Возвращает соединение в рабочее состояние после прерванного stream или
+    /// portal. Для приостановленного portal сначала отправляется `Sync`, чтобы
+    /// сервер завершил неявную транзакцию и прислал `ReadyForQuery`.
     pub async fn recover(&mut self) -> Result<(), PgError> {
         if self.broken {
             return Err(PgError::protocol("соединение помечено как повреждённое"));
         }
-        if !self.stream_active {
+        if !self.stream_active && !self.portal_active {
             return Ok(());
+        }
+        if self.portal_active {
+            match self.send(&message::sync_message()).await {
+                Ok(()) => self.portal_active = false,
+                Err(error) => {
+                    self.stream_active = false;
+                    self.broken = true;
+                    return Err(error);
+                }
+            }
         }
         let result = self.drain_until_ready().await;
         self.stream_active = false;
@@ -410,7 +475,7 @@ impl PgClient {
         &mut self,
         timeout: Option<Duration>,
     ) -> Result<Option<Notification>, PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         match timeout {
             Some(duration) => match silent_io::timeout(duration, self.read_notification()).await {
                 Ok(result) => result.map(Some),
@@ -481,7 +546,7 @@ impl PgClient {
         if self.broken {
             return Err(PgError::protocol("соединение помечено как повреждённое"));
         }
-        if self.stream_active {
+        if self.stream_active || self.portal_active {
             return Err(PgError::protocol(
                 "соединение занято активным stream: закройте поток или вызовите recover()",
             ));
@@ -495,8 +560,35 @@ impl PgClient {
         }
     }
 
-    async fn begin_copy_in(&mut self, sql: &str) -> Result<(), PgError> {
+    async fn ready_for_command(&mut self) -> Result<(), PgError> {
         self.ensure_ready()?;
+        self.flush_pending_advisory_unlocks().await
+    }
+
+    async fn flush_pending_advisory_unlocks(&mut self) -> Result<(), PgError> {
+        if self.pending_advisory_unlocks.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<i64> = self.pending_advisory_unlocks.drain(..).collect();
+        for key in keys {
+            let mut buffer = Vec::new();
+            buffer.extend_from_slice(&message::parse_statement(
+                "",
+                "SELECT pg_advisory_unlock($1)",
+                &[0],
+            )?);
+            buffer.extend_from_slice(&message::bind("", "", &[PgValue::Int(key)])?);
+            buffer.extend_from_slice(&message::describe_portal("")?);
+            buffer.extend_from_slice(&message::execute("", 0)?);
+            buffer.extend_from_slice(&message::sync_message());
+            self.send(&buffer).await?;
+            self.collect_results().await?;
+        }
+        Ok(())
+    }
+
+    async fn begin_copy_in(&mut self, sql: &str) -> Result<(), PgError> {
+        self.ready_for_command().await?;
         self.send(&message::simple_query(sql)?).await?;
         loop {
             match self.read_message().await? {
@@ -618,7 +710,7 @@ impl PgClient {
     }
 
     async fn begin_copy_out(&mut self, sql: &str) -> Result<(), PgError> {
-        self.ensure_ready()?;
+        self.ready_for_command().await?;
         self.send(&message::simple_query(sql)?).await?;
         loop {
             match self.read_message().await? {
@@ -944,6 +1036,10 @@ impl PgClient {
         self.stream_active = active;
     }
 
+    pub(crate) fn set_portal_active(&mut self, active: bool) {
+        self.portal_active = active;
+    }
+
     pub(crate) fn set_broken(&mut self, broken: bool) {
         self.broken = broken;
     }
@@ -954,6 +1050,10 @@ impl PgClient {
 
     pub fn is_stream_active(&self) -> bool {
         self.stream_active
+    }
+
+    pub fn is_portal_active(&self) -> bool {
+        self.portal_active
     }
 
     async fn read_message_retained(&mut self) -> Result<BackendMessage, PgError> {

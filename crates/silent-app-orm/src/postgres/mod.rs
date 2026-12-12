@@ -1,3 +1,4 @@
+mod advisory;
 mod auth;
 mod binary;
 mod client;
@@ -9,14 +10,19 @@ mod message;
 mod migrations;
 mod param;
 mod pool;
+mod portal;
 mod repository;
 mod sql;
 mod stream;
 mod transport;
 
+pub use advisory::AdvisoryLockGuard;
 pub use binary::{
-    PgType, OID_BOOL, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_TEXT,
-    OID_TIMESTAMP, OID_TIMESTAMP_TZ,
+    decode_array_bool, decode_array_f64, decode_array_header, decode_array_i32, decode_array_i64,
+    decode_array_text, PgArrayHeader, PgType, MAX_ARRAY_DIMENSIONS, OID_BOOL, OID_BOOL_ARRAY,
+    OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INT2, OID_INT4, OID_INT4_ARRAY,
+    OID_INT8, OID_INT8_ARRAY, OID_JSON, OID_JSONB, OID_TEXT, OID_TEXT_ARRAY, OID_TIMESTAMP,
+    OID_TIMESTAMP_TZ,
 };
 pub use client::{CancelToken, PgClient};
 pub use config::{PgConfig, SslMode};
@@ -31,6 +37,7 @@ pub use migrations::{
 };
 pub use param::{PgParam, FORMAT_BINARY, FORMAT_TEXT};
 pub use pool::{PgConnection, PgPool};
+pub use portal::{PgPortalStream, DEFAULT_BATCH_SIZE};
 pub use repository::{PgEntity, PgRepository};
 pub use sql::{quote_identifier, SqlBuilder, Table};
 pub use stream::{PgRowStream, DEFAULT_MAX_ROW_BYTES, DEFAULT_MAX_TOTAL_BYTES};

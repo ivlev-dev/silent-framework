@@ -585,13 +585,13 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 | --- | --- | --- | --- |
 | B0 | готово | ADR, крейты `silent-app`, `silent-app-macros`, `silent-app-orm`, `silent-app-events`, `silent-ssr`, примеры, скрипты `test/check/fmt:backend` | — |
 | B1 | готово | `App`/`Service`, router, `Path`/`Query`/`Json`/`Header`/`Form`/`Cookies`, middleware, 404/405/OPTIONS/HEAD, лимиты тела, `RequestId` | — |
-| B2 | частично | compile-DI (`#[injectable]`, `AppContext`, `provide_injectable`), worker-shared `State` | конфигурация, lifecycle-хуки, фабрика worker-состояния |
+| B2 | частично | compile-DI, `AppContext`, worker-shared `State`, `Config` (env/JSON/redaction), lifecycle `on_startup`/`on_shutdown` | фабрика worker-состояния, hot reload |
 | B3 | готово | `#[derive(Validate)]`, `Validated`/`ValidatedQuery`, 422 JSON, `Bearer`/`Basic`/`Auth<T>` | content negotiation |
 | B4 | частично | MVC-контроллеры, application service в примере `examples/full.rs`, `MemoryRepository`/`UnitOfWork` | формальный каталог DDD-модулей, кэш, спека репозиториев |
 | B5 | частично | typed in-process `EventBus`, async handlers, unsubscribe, агрегация ошибок | outbox, внешний брокер, межворкерная доставка |
-| B6 | частично | metrics, rate limit, health, access log; graceful shutdown в сервере | Prometheus/OTLP-экспорт, распределённый rate limit |
+| B6 | частично | metrics, rate limit, health, access log, graceful shutdown (SIGINT/SIGTERM, drain, `ServerStats`) | Prometheus/OTLP-экспорт, распределённый rate limit |
 | B7 | частично | wire v3, TLS, пул, `PgRepository`, COPY IN/OUT (text), LISTEN/NOTIFY (polling), binary-результаты и параметры, streaming rows, миграции; проверено на `postgres:16` | binary COPY, portal suspend, binary arrays/json, advisory locks/checksums |
-| B8 | частично | native Rust SSR, `js-engine` (`JsBundle`/пул/гидрация), TSX→JS→QuickJS pipeline, пример полного приложения | streaming response, production-бенчмарки SSR, гидрация реального бандла |
+| B8 | частично | native Rust SSR, `js-engine`/`TsxProject`, TSX→QuickJS→HTTP, `ResponseBody`/chunked/SSE streaming, пример полного приложения | progressive SSR, production-бенчмарки SSR, гидрация реального бандла |
 
 Проверки: `cargo test` по backend-крейтам, `clippy -D warnings`, `fmt --check`; серверные conformance-наборы не затронуты.
 

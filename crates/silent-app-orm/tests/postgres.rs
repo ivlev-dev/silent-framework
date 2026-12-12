@@ -2496,3 +2496,983 @@ fn integration_binary_params_and_stream() {
         })
         .unwrap();
 }
+
+struct PortalStart {
+    sql: String,
+    parameter_oids: Vec<i32>,
+    parameters: Vec<Option<Vec<u8>>>,
+    result_formats: Vec<i16>,
+    max_rows: i32,
+}
+
+fn read_portal_start(stream: &mut StdStream) -> PortalStart {
+    let (tag, body) = read_frontend(stream);
+    assert_eq!(tag, b'P');
+    let mut reader = BodyReader::new(&body);
+    let _name = reader.cstr();
+    let sql = reader.cstr();
+    let oid_count = reader.i16();
+    let mut parameter_oids = Vec::new();
+    for _ in 0..oid_count {
+        parameter_oids.push(reader.i32());
+    }
+    let mut start = PortalStart {
+        sql,
+        parameter_oids,
+        parameters: Vec::new(),
+        result_formats: Vec::new(),
+        max_rows: 0,
+    };
+    loop {
+        let (tag, body) = read_frontend(stream);
+        match tag {
+            b'B' => {
+                let mut reader = BodyReader::new(&body);
+                let _portal = reader.cstr();
+                let _statement = reader.cstr();
+                let format_count = reader.i16();
+                for _ in 0..format_count {
+                    let _ = reader.i16();
+                }
+                let count = reader.i16();
+                for _ in 0..count {
+                    let length = reader.i32();
+                    if length < 0 {
+                        start.parameters.push(None);
+                    } else {
+                        start
+                            .parameters
+                            .push(Some(reader.take(length as usize).to_vec()));
+                    }
+                }
+                let result_count = reader.i16();
+                for _ in 0..result_count {
+                    start.result_formats.push(reader.i16());
+                }
+            }
+            b'D' => {}
+            b'E' => {
+                let mut reader = BodyReader::new(&body);
+                let _portal = reader.cstr();
+                start.max_rows = reader.i32();
+                break;
+            }
+            other => panic!("неожиданное сообщение portal: {other}"),
+        }
+    }
+    expect_flush(stream);
+    start
+}
+
+fn expect_flush(stream: &mut StdStream) {
+    let (tag, _) = read_frontend(stream);
+    assert_eq!(tag, b'H');
+}
+
+fn read_execute_max_rows(stream: &mut StdStream) -> i32 {
+    let (tag, body) = read_frontend(stream);
+    assert_eq!(tag, b'E');
+    let mut reader = BodyReader::new(&body);
+    let _portal = reader.cstr();
+    let max_rows = reader.i32();
+    expect_flush(stream);
+    max_rows
+}
+
+fn expect_sync(stream: &mut StdStream) {
+    let (tag, _) = read_frontend(stream);
+    assert_eq!(tag, b'S');
+}
+
+fn send_binary_rows(stream: &mut StdStream, values: &[i32]) {
+    for value in values {
+        send(
+            stream,
+            b'D',
+            &data_row_binary(&[Some(&value.to_be_bytes())]),
+        );
+    }
+}
+
+fn send_portal_head(stream: &mut StdStream) {
+    send(stream, b'1', &[]);
+    send(stream, b'2', &[]);
+    send(stream, b'T', &row_description_format(&[("value", 23)], 1));
+}
+
+#[test]
+fn portal_batches_of_ten_read_all_rows_without_intermediate_sync() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let start = read_portal_start(stream);
+        assert_eq!(start.sql, "SELECT value FROM numbers");
+        assert_eq!(start.max_rows, 10);
+        assert_eq!(start.result_formats, vec![1]);
+        send_portal_head(stream);
+        let mut delivered = 0i32;
+        let mut batch = 0;
+        while delivered < 25 {
+            if batch > 0 {
+                assert_eq!(read_execute_max_rows(stream), 10);
+            }
+            let take = (25 - delivered).min(10);
+            let values: Vec<i32> = (delivered..delivered + take).collect();
+            send_binary_rows(stream, &values);
+            delivered += take;
+            if delivered < 25 {
+                send(stream, b's', &[]);
+            } else {
+                let mut command = Vec::new();
+                put_cstr(&mut command, "SELECT 25");
+                send(stream, b'C', &command);
+            }
+            batch += 1;
+        }
+        expect_sync(stream);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal("SELECT value FROM numbers", &[], 10)
+                .await?;
+            assert_eq!(stream.batch_size(), 10);
+            assert_eq!(stream.column_types(), vec![Some(PgType::Int4)]);
+            let mut sizes = Vec::new();
+            let mut values = Vec::new();
+            while let Some(batch) = stream.next_batch().await? {
+                sizes.push(batch.len());
+                for row in &batch {
+                    values.push(row.get_binary_i32(0)?);
+                }
+            }
+            assert_eq!(sizes, vec![10, 10, 5]);
+            assert_eq!(values.len(), 25);
+            assert_eq!(values[0], Some(0));
+            assert_eq!(values[24], Some(24));
+            assert_eq!(stream.command_tag(), Some("SELECT 25"));
+            assert_eq!(stream.affected(), 25);
+            assert_eq!(stream.total_rows(), 25);
+            assert!(stream.is_finished());
+            assert!(stream.next_batch().await?.is_none());
+            drop(stream);
+            assert!(!client.is_stream_active());
+            assert!(!client.is_portal_active());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_batch_size_one_autofetches_with_next_row() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let start = read_portal_start(stream);
+        assert_eq!(start.max_rows, 1);
+        assert_eq!(start.parameter_oids, vec![23]);
+        assert_eq!(start.parameters[0], Some(5i32.to_be_bytes().to_vec()));
+        send_portal_head(stream);
+        for value in 0..5i32 {
+            if value > 0 {
+                assert_eq!(read_execute_max_rows(stream), 1);
+            }
+            send_binary_rows(stream, &[value]);
+            if value < 4 {
+                send(stream, b's', &[]);
+            }
+        }
+        let mut command = Vec::new();
+        put_cstr(&mut command, "SELECT 5");
+        send(stream, b'C', &command);
+        expect_sync(stream);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal(
+                    "SELECT value FROM numbers WHERE start = $1",
+                    &[PgParam::i32(5)],
+                    1,
+                )
+                .await?;
+            let mut seen = Vec::new();
+            while let Some(row) = stream.next_row().await? {
+                seen.push(row.get_binary_i32(0)?);
+            }
+            assert_eq!(seen, vec![Some(0), Some(1), Some(2), Some(3), Some(4)]);
+            assert_eq!(stream.command_tag(), Some("SELECT 5"));
+            assert!(stream.is_finished());
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_streams_thousand_rows_in_batches_of_ten() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let start = read_portal_start(stream);
+        assert_eq!(start.max_rows, 10);
+        send_portal_head(stream);
+        let mut delivered = 0i32;
+        while delivered < 1000 {
+            if delivered > 0 {
+                assert_eq!(read_execute_max_rows(stream), 10);
+            }
+            let values: Vec<i32> = (delivered..delivered + 10).collect();
+            send_binary_rows(stream, &values);
+            delivered += 10;
+            if delivered < 1000 {
+                send(stream, b's', &[]);
+            }
+        }
+        let mut command = Vec::new();
+        put_cstr(&mut command, "SELECT 1000");
+        send(stream, b'C', &command);
+        expect_sync(stream);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal("SELECT value FROM numbers", &[], 10)
+                .await?;
+            let mut count = 0;
+            while stream.next_batch().await?.is_some() {
+                count += 1;
+            }
+            assert_eq!(count, 100);
+            assert_eq!(stream.total_rows(), 1000);
+            assert_eq!(stream.affected(), 1000);
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_early_exit_closes_portal_and_reuses_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let start = read_portal_start(stream);
+        assert_eq!(start.max_rows, 5);
+        send_portal_head(stream);
+        send_binary_rows(stream, &[0, 1, 2, 3, 4]);
+        send(stream, b's', &[]);
+
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'C');
+        let mut reader = BodyReader::new(&body);
+        assert_eq!(reader.take(1), b"P");
+        assert_eq!(reader.cstr(), "");
+        expect_sync(stream);
+        send(stream, b'3', &[]);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("7")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal("SELECT value FROM numbers", &[], 5)
+                .await?;
+            assert_eq!(
+                stream
+                    .next_row()
+                    .await?
+                    .and_then(|row| row.get_binary_i32(0).ok().flatten()),
+                Some(0)
+            );
+            assert_eq!(
+                stream
+                    .next_row()
+                    .await?
+                    .and_then(|row| row.get_binary_i32(0).ok().flatten()),
+                Some(1)
+            );
+            stream.close().await?;
+            assert!(!client.is_stream_active());
+            assert!(!client.is_portal_active());
+            let result = client.simple_query("SELECT 1").await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(7));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_server_error_between_batches_keeps_connection_usable() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_portal_start(stream);
+        send_portal_head(stream);
+        send_binary_rows(stream, &[0, 1, 2]);
+        send(stream, b's', &[]);
+
+        assert_eq!(read_execute_max_rows(stream), 3);
+        send(stream, b'E', &server_error("57014", "canceling statement"));
+        expect_sync(stream);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal("SELECT value FROM numbers", &[], 3)
+                .await?;
+            let batch = stream
+                .next_batch()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет батча"))?;
+            assert_eq!(batch.len(), 3);
+            match stream.next_batch().await {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::parse(b"57014").unwrap_or_default());
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            assert!(stream.is_finished());
+            drop(stream);
+            assert!(!client.is_stream_active());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_drop_requires_recover_and_resumes_sync() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_portal_start(stream);
+        send_portal_head(stream);
+        send_binary_rows(stream, &[0, 1]);
+        send(stream, b's', &[]);
+
+        expect_sync(stream);
+        send_binary_rows(stream, &[2, 3]);
+        let mut command = Vec::new();
+        put_cstr(&mut command, "SELECT 4");
+        send(stream, b'C', &command);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            {
+                let mut stream = client
+                    .query_portal("SELECT value FROM numbers", &[], 2)
+                    .await?;
+                assert!(stream.next_batch().await?.is_some());
+            }
+            assert!(client.is_stream_active());
+            assert!(client.is_portal_active());
+            assert!(matches!(
+                client.simple_query("SELECT 1").await,
+                Err(PgError::Protocol(_))
+            ));
+            client.recover().await?;
+            assert!(!client.is_stream_active());
+            assert!(!client.is_portal_active());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_finish_drains_all_batches() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_portal_start(stream);
+        send_portal_head(stream);
+        send_binary_rows(stream, &[0, 1]);
+        send(stream, b's', &[]);
+        assert_eq!(read_execute_max_rows(stream), 2);
+        send_binary_rows(stream, &[2, 3]);
+        let mut command = Vec::new();
+        put_cstr(&mut command, "SELECT 4");
+        send(stream, b'C', &command);
+        expect_sync(stream);
+        send_ready(stream, b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal("SELECT value FROM numbers", &[], 2)
+                .await?;
+            stream.finish().await?;
+            assert!(stream.is_finished());
+            assert_eq!(stream.command_tag(), Some("SELECT 4"));
+            assert_eq!(stream.affected(), 4);
+            assert_eq!(stream.total_rows(), 4);
+            drop(stream);
+            assert!(!client.is_portal_active());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_rejects_zero_batch_size_and_keeps_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            assert!(matches!(
+                client.query_portal("SELECT 1", &[], 0).await,
+                Err(PgError::Config(_))
+            ));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_row_limit_rejects_oversized_row_and_keeps_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_portal_start(stream);
+        send_portal_head(stream);
+        let large = vec![b'x'; 64];
+        send(stream, b'D', &data_row_binary(&[Some(&large)]));
+        send(stream, b's', &[]);
+        expect_sync(stream);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal("SELECT value FROM numbers", &[], 4)
+                .await?
+                .with_max_row_bytes(16);
+            assert!(matches!(
+                stream.next_batch().await,
+                Err(PgError::Conversion(_))
+            ));
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_total_row_limit_stops_long_result() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_portal_start(stream);
+        send_portal_head(stream);
+        send_binary_rows(stream, &[0, 1, 2]);
+        send(stream, b's', &[]);
+        expect_sync(stream);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut stream = client
+                .query_portal("SELECT value FROM numbers", &[], 4)
+                .await?
+                .with_max_total_rows(2);
+            assert!(matches!(
+                stream.next_batch().await,
+                Err(PgError::Conversion(_))
+            ));
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn portal_server_error_in_first_batch_keeps_connection_usable() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let _ = read_portal_start(stream);
+        send(
+            stream,
+            b'E',
+            &server_error("42P01", "relation does not exist"),
+        );
+        expect_sync(stream);
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            match client.query_portal("SELECT * FROM missing", &[], 5).await {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::UNDEFINED_TABLE);
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            assert!(!client.is_portal_active());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn send_text_scalar(stream: &mut StdStream, oid: i32, value: &str) {
+    send(stream, b'1', &[]);
+    send(stream, b'2', &[]);
+    send(stream, b'T', &row_description(&[("result", oid)]));
+    send(stream, b'D', &data_row(&[Some(value)]));
+    send_command(stream, "SELECT 1", b'I');
+}
+
+#[test]
+fn advisory_locks_use_expected_sql_and_release_on_drop() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_advisory_lock($1)");
+        assert_eq!(request.parameters[0], Some(b"7".to_vec()));
+        send_text_scalar(stream, 16, "t");
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_advisory_unlock($1)");
+        assert_eq!(request.parameters[0], Some(b"7".to_vec()));
+        send_text_scalar(stream, 16, "t");
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_try_advisory_lock($1)");
+        send_text_scalar(stream, 16, "t");
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_advisory_unlock($1)");
+        assert_eq!(request.parameters[0], Some(b"7".to_vec()));
+        send_text_scalar(stream, 16, "t");
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_try_advisory_lock($1)");
+        send_text_scalar(stream, 16, "f");
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_advisory_xact_lock($1)");
+        assert_eq!(request.parameters[0], Some(b"9".to_vec()));
+        send_text_scalar(stream, 16, "t");
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_advisory_unlock_all()");
+        assert!(request.parameters.is_empty());
+        send_text_scalar(stream, 16, "t");
+
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let guard = client.pg_advisory_lock(7).await?;
+            assert_eq!(guard.key(), 7);
+            assert!(guard.is_held());
+            drop(guard);
+            assert!(client.has_pending_advisory_unlocks());
+
+            let guard = client
+                .pg_try_advisory_lock(7)
+                .await?
+                .ok_or_else(|| PgError::Conversion("блокировка не получена"))?;
+            assert!(guard.release().await?);
+
+            assert!(client.pg_try_advisory_lock(7).await?.is_none());
+            client.pg_advisory_xact_lock(9).await?;
+            client.pg_advisory_unlock_all().await?;
+            assert!(!client.has_pending_advisory_unlocks());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn advisory_unlock_reports_false_and_errors_keep_connection_usable() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_advisory_unlock($1)");
+        send_text_scalar(stream, 16, "f");
+
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT pg_advisory_lock($1)");
+        send(stream, b'E', &server_error("57014", "canceling statement"));
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            assert!(!client.pg_advisory_unlock(11).await?);
+            assert!(client.pg_advisory_lock(11).await.is_err());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn array_payload(element_oid: i32, dims: &[(i32, i32)], elements: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_i32(&mut body, dims.len() as i32);
+    put_i32(&mut body, 1);
+    put_i32(&mut body, element_oid);
+    for (length, lower) in dims {
+        put_i32(&mut body, *length);
+        put_i32(&mut body, *lower);
+    }
+    for element in elements {
+        match element {
+            Some(value) => {
+                put_i32(&mut body, value.len() as i32);
+                body.extend_from_slice(value);
+            }
+            None => put_i32(&mut body, -1),
+        }
+    }
+    body
+}
+
+#[test]
+fn binary_arrays_and_json_decode_over_wire() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        let request = read_extended_request(stream);
+        assert_eq!(request.sql, "SELECT arrays, document, documentb");
+        assert_eq!(request.result_formats, vec![1]);
+
+        let ints = array_payload(
+            23,
+            &[(3, 1)],
+            &[Some(&1i32.to_be_bytes()), None, Some(&3i32.to_be_bytes())],
+        );
+        let longs = array_payload(
+            20,
+            &[(2, 1)],
+            &[Some(&5i64.to_be_bytes()), Some(&(-5i64).to_be_bytes())],
+        );
+        let texts = array_payload(25, &[(2, 1)], &[Some("a".as_bytes()), None]);
+        let floats = array_payload(
+            701,
+            &[(2, 1)],
+            &[Some(&1.5f64.to_be_bytes()), Some(&(-2.25f64).to_be_bytes())],
+        );
+        let bools = array_payload(16, &[(2, 1)], &[Some(&[1]), Some(&[0])]);
+        let mut jsonb = vec![1u8];
+        jsonb.extend_from_slice(b"{\"a\":1}");
+        send(stream, b'1', &[]);
+        send(stream, b'2', &[]);
+        send(
+            stream,
+            b'T',
+            &row_description_format(
+                &[
+                    ("ints", 1007),
+                    ("longs", 1016),
+                    ("texts", 1009),
+                    ("floats", 1022),
+                    ("bools", 1000),
+                    ("document", 114),
+                    ("documentb", 3802),
+                ],
+                1,
+            ),
+        );
+        send(
+            stream,
+            b'D',
+            &data_row_binary(&[
+                Some(&ints),
+                Some(&longs),
+                Some(&texts),
+                Some(&floats),
+                Some(&bools),
+                Some(b"{\"x\":[1,2]}"),
+                Some(&jsonb),
+            ]),
+        );
+        send(
+            stream,
+            b'D',
+            &data_row_binary(&[None, None, None, None, None, None, None]),
+        );
+        send_command(stream, "SELECT 2", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let result = client
+                .query_params_binary("SELECT arrays, document, documentb", &[])
+                .await?;
+            assert_eq!(result.rows.len(), 2);
+            let row = &result.rows[0];
+            assert_eq!(
+                row.get_binary_array_i32(0)?,
+                Some(vec![Some(1), None, Some(3)])
+            );
+            assert_eq!(row.get_binary_array_i64(1)?, Some(vec![Some(5), Some(-5)]));
+            assert_eq!(row.get_binary_array_text(2)?, Some(vec![Some("a"), None]));
+            assert_eq!(
+                row.get_binary_array_f64(3)?,
+                Some(vec![Some(1.5), Some(-2.25)])
+            );
+            assert_eq!(
+                row.get_binary_array_bool(4)?,
+                Some(vec![Some(true), Some(false)])
+            );
+            assert_eq!(row.get_json(5)?, Some(serde_json::json!({"x": [1, 2]})));
+            assert_eq!(row.get_jsonb(6)?, Some(serde_json::json!({"a": 1})));
+            let nulls = &result.rows[1];
+            assert_eq!(nulls.get_binary_array_i32(0)?, None);
+            assert_eq!(nulls.get_json(5)?, None);
+            assert_eq!(nulls.get_jsonb(6)?, None);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn real_pg_config() -> PgConfig {
+    let host = std::env::var("SILENT_PG_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let port = std::env::var("SILENT_PG_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(5432);
+    let user = std::env::var("SILENT_PG_USER").unwrap_or_else(|_| "postgres".to_owned());
+    let password = std::env::var("SILENT_PG_PASSWORD").unwrap_or_default();
+    let database = std::env::var("SILENT_PG_DATABASE").unwrap_or_else(|_| "postgres".to_owned());
+    PgConfig::new(user, database)
+        .host(host)
+        .port(port)
+        .password(password)
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_portal() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let mut client = PgClient::connect(real_pg_config()).await?;
+            let mut stream = client
+                .query_portal(
+                    "SELECT generate_series(1, $1::int4)",
+                    &[PgParam::i32(1000)],
+                    10,
+                )
+                .await?;
+            let mut count = 0i32;
+            while let Some(batch) = stream.next_batch().await? {
+                for row in &batch {
+                    count += 1;
+                    assert_eq!(row.get_binary_i32(0)?, Some(count));
+                }
+            }
+            assert_eq!(count, 1000);
+            assert_eq!(stream.total_rows(), 1000);
+            assert!(stream.command_tag().is_some());
+            drop(stream);
+
+            let mut stream = client
+                .query_portal(
+                    "SELECT generate_series(1, $1::int4)",
+                    &[PgParam::i32(10)],
+                    3,
+                )
+                .await?;
+            assert!(stream.next_row().await?.is_some());
+            stream.close().await?;
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+
+            let mut stream = client
+                .query_portal("SELECT value FROM (VALUES (1), (2)) AS t(value)", &[], 1)
+                .await?;
+            let mut values = Vec::new();
+            while let Some(row) = stream.next_row().await? {
+                values.push(row.get_binary_i32(0)?);
+            }
+            assert_eq!(values, vec![Some(1), Some(2)]);
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+
+            let mut stream = client
+                .query_portal("SELECT generate_series(1, $1::int4)", &[PgParam::i32(7)], 2)
+                .await?;
+            stream.finish().await?;
+            assert_eq!(stream.total_rows(), 7);
+            assert!(stream.is_finished());
+            drop(stream);
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_advisory() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let mut client = PgClient::connect(real_pg_config()).await?;
+            let guard = client.pg_advisory_lock(4242).await?;
+            assert!(guard.release().await?);
+            assert!(!client.pg_advisory_unlock(4242).await?);
+            {
+                let guard = client
+                    .pg_try_advisory_lock(4243)
+                    .await?
+                    .ok_or_else(|| PgError::Conversion("блокировка не получена"))?;
+                assert_eq!(guard.key(), 4243);
+                drop(guard);
+            }
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            assert!(!client.pg_advisory_unlock(4243).await?);
+            client.pg_advisory_xact_lock(4244).await?;
+            client.pg_advisory_unlock_all().await?;
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_binary_arrays_and_json() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let mut client = PgClient::connect(real_pg_config()).await?;
+            let row = client
+                .query_params_binary(
+                    "SELECT ARRAY[1, NULL, 3]::int4[], ARRAY['a', NULL]::text[], \
+                     ARRAY[1.5, -2.25]::float8[], ARRAY[true, false]::bool[], \
+                     ARRAY[1, 2]::int8[], '{\"x\":1}'::json, '{\"y\":[1,2]}'::jsonb",
+                    &[],
+                )
+                .await?
+                .rows
+                .into_iter()
+                .next()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(
+                row.get_binary_array_i32(0)?,
+                Some(vec![Some(1), None, Some(3)])
+            );
+            assert_eq!(row.get_binary_array_text(1)?, Some(vec![Some("a"), None]));
+            assert_eq!(
+                row.get_binary_array_f64(2)?,
+                Some(vec![Some(1.5), Some(-2.25)])
+            );
+            assert_eq!(
+                row.get_binary_array_bool(3)?,
+                Some(vec![Some(true), Some(false)])
+            );
+            assert_eq!(row.get_binary_array_i64(4)?, Some(vec![Some(1), Some(2)]));
+            assert_eq!(row.get_json(5)?, Some(serde_json::json!({"x": 1})));
+            assert_eq!(row.get_jsonb(6)?, Some(serde_json::json!({"y": [1, 2]})));
+
+            let nested = client
+                .query_params_binary("SELECT '{{1,2},{3,4}}'::int4[]", &[])
+                .await?
+                .rows
+                .into_iter()
+                .next()
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(
+                nested.get_binary_array_i32(0)?,
+                Some(vec![Some(1), Some(2), Some(3), Some(4)])
+            );
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
