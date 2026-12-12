@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::varint::{self, VarInt, MAX_VALUE};
 use bytes::Bytes;
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 pub mod id {
     pub const ORIGINAL_DESTINATION_CONNECTION_ID: u64 = 0x00;
@@ -413,6 +413,43 @@ impl TransportParameters {
 }
 
 impl PreferredAddress {
+    pub fn new(
+        ipv4: Option<SocketAddrV4>,
+        ipv6: Option<SocketAddrV6>,
+        connection_id: ConnectionId,
+        stateless_reset_token: [u8; 16],
+    ) -> Self {
+        let (ipv4, ipv4_port) = ipv4.map_or((Ipv4Addr::UNSPECIFIED, 0), |address| {
+            (*address.ip(), address.port())
+        });
+        let (ipv6, ipv6_port) = ipv6.map_or((Ipv6Addr::UNSPECIFIED, 0), |address| {
+            (*address.ip(), address.port())
+        });
+        Self {
+            ipv4,
+            ipv4_port,
+            ipv6,
+            ipv6_port,
+            connection_id,
+            stateless_reset_token,
+        }
+    }
+
+    pub fn socket_address(&self) -> Option<SocketAddr> {
+        if !self.ipv4.is_unspecified() && self.ipv4_port != 0 {
+            Some(SocketAddr::V4(SocketAddrV4::new(self.ipv4, self.ipv4_port)))
+        } else if !self.ipv6.is_unspecified() && self.ipv6_port != 0 {
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                self.ipv6,
+                self.ipv6_port,
+                0,
+                0,
+            )))
+        } else {
+            None
+        }
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(4 + 2 + 16 + 2 + 1 + self.connection_id.len() + 16);
         buf.extend_from_slice(&self.ipv4.octets());
@@ -661,6 +698,64 @@ mod tests {
     }
 
     #[test]
+    fn preferred_address_roundtrip_endpoint_variants() {
+        let ipv4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 443);
+        let ipv6 = SocketAddrV6::new("2001:db8::10".parse().expect("ipv6"), 8443, 0, 0);
+        for (ipv4_endpoint, ipv6_endpoint) in [
+            (Some(ipv4), None),
+            (None, Some(ipv6)),
+            (Some(ipv4), Some(ipv6)),
+        ] {
+            for length in [0, 8, 20] {
+                let connection_id =
+                    ConnectionId::from_slice(&vec![0x33; length]).expect("connection id");
+                let address =
+                    PreferredAddress::new(ipv4_endpoint, ipv6_endpoint, connection_id, [0x44; 16]);
+                let parameters = TransportParameters {
+                    preferred_address: Some(address.clone()),
+                    ..TransportParameters::default()
+                };
+                let encoded = parameters.encode_to_vec().expect("encode");
+                let decoded = TransportParameters::decode(&encoded).expect("decode");
+                assert_eq!(decoded.preferred_address, Some(address));
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_address_wire_layout() {
+        let connection_id = ConnectionId::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).expect("cid");
+        let address = PreferredAddress::new(
+            Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 443)),
+            None,
+            connection_id,
+            [0xaa; 16],
+        );
+        let encoded = address.encode().expect("encode");
+        assert_eq!(encoded.len(), 4 + 2 + 16 + 2 + 1 + 8 + 16);
+        assert_eq!(&encoded[..4], &[192, 0, 2, 1]);
+        assert_eq!(&encoded[4..6], &443u16.to_be_bytes());
+        assert_eq!(&encoded[6..22], &[0; 16]);
+        assert_eq!(&encoded[22..24], &[0, 0]);
+        assert_eq!(encoded[24], 8);
+        assert_eq!(&encoded[25..33], connection_id.as_slice());
+        assert_eq!(&encoded[33..], &[0xaa; 16]);
+    }
+
+    #[test]
+    fn preferred_address_socket_address_prefers_ipv4() {
+        let ipv4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 443);
+        let ipv6 = SocketAddrV6::new("2001:db8::1".parse().expect("ipv6"), 8443, 0, 0);
+        let cid = ConnectionId::from_slice(&[1, 2, 3, 4]).expect("cid");
+        let both = PreferredAddress::new(Some(ipv4), Some(ipv6), cid, [0; 16]);
+        assert_eq!(both.socket_address(), Some(SocketAddr::V4(ipv4)));
+        let v6 = PreferredAddress::new(None, Some(ipv6), cid, [0; 16]);
+        assert_eq!(v6.socket_address(), Some(SocketAddr::V6(ipv6)));
+        let none = PreferredAddress::new(None, None, cid, [0; 16]);
+        assert_eq!(none.socket_address(), None);
+    }
+
+    #[test]
     fn preferred_address_wrong_lengths_rejected() {
         let address = full().preferred_address.expect("address");
         let encoded = address.encode().expect("encode");
@@ -668,6 +763,29 @@ mod tests {
         extended.push(0);
         assert!(decode_preferred(&extended).is_err());
         assert!(decode_preferred(&encoded[..encoded.len() - 1]).is_err());
+
+        let mut overlong_cid = encoded.clone();
+        overlong_cid[24] = 21;
+        assert!(decode_preferred(&overlong_cid).is_err());
+
+        let mut short_cid = encoded;
+        short_cid[24] = 0;
+        assert!(decode_preferred(&short_cid).is_err());
+    }
+
+    #[test]
+    fn garbage_preferred_address_does_not_panic() {
+        for length in 0..=64usize {
+            let mut value = vec![0xff; length];
+            if length > 24 {
+                value[24] = (length as u8) % 32;
+            }
+            let _ = decode_preferred(&value);
+            let mut encoded = Vec::new();
+            if push_tlv(&mut encoded, id::PREFERRED_ADDRESS, &value).is_ok() {
+                let _ = TransportParameters::decode(&encoded);
+            }
+        }
     }
 
     #[test]

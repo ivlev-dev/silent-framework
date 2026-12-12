@@ -21,14 +21,14 @@ use crate::recovery::{LossRecovery, SentFrame, SentPacket, TimeoutEvent};
 use crate::retry::{RetryConfig, RetryTokenManager};
 use crate::stream::{Stream, StreamId, StreamWrite, MAX_SEND_BUFFER};
 use crate::tls::{self, Level};
-use crate::transport_params::TransportParameters;
+use crate::transport_params::{PreferredAddress, TransportParameters};
 use crate::varint;
 use bytes::Bytes;
 use rustls::pki_types::ServerName;
 use rustls::quic::{self, HeaderProtectionKey, PacketKey};
 use rustls::{ClientConfig, ServerConfig};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -114,6 +114,41 @@ impl Default for ServerOptions {
             early_data: EarlyDataPolicy::Disabled,
             retry: None,
             peer_address: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerOptionsWithPreferredAddress {
+    options: ServerOptions,
+    preferred_address: Option<PreferredAddress>,
+}
+
+impl From<ServerOptions> for ServerOptionsWithPreferredAddress {
+    fn from(options: ServerOptions) -> Self {
+        Self {
+            options,
+            preferred_address: None,
+        }
+    }
+}
+
+impl ServerOptions {
+    pub fn with_preferred_address(
+        self,
+        ipv4: Option<SocketAddrV4>,
+        ipv6: Option<SocketAddrV6>,
+        connection_id: ConnectionId,
+        stateless_reset_token: [u8; 16],
+    ) -> ServerOptionsWithPreferredAddress {
+        ServerOptionsWithPreferredAddress {
+            options: self,
+            preferred_address: Some(PreferredAddress::new(
+                ipv4,
+                ipv6,
+                connection_id,
+                stateless_reset_token,
+            )),
         }
     }
 }
@@ -226,6 +261,7 @@ pub struct Connection {
     active_path: Option<PathState>,
     probing_path: Option<PathState>,
     pending_path_responses: VecDeque<([u8; PATH_CHALLENGE_LEN], SocketAddr)>,
+    preferred_probe_attempted: bool,
     local_cids: BTreeMap<u64, ConnectionId>,
     retired_local_cids: BTreeSet<u64>,
     peer_cids: BTreeMap<u64, ConnectionId>,
@@ -290,6 +326,11 @@ impl Connection {
         mut parameters: TransportParameters,
         connection_config: ConnectionConfig,
     ) -> Result<Self> {
+        if parameters.preferred_address.is_some() {
+            return Err(Error::InvalidTransportParameter(
+                "client не должен присылать preferred_address",
+            ));
+        }
         parameters.initial_source_connection_id = Some(local_cid);
         let tls = tls::Session::client(config, server_name, &parameters)?;
         let mut connection = Self::new(
@@ -322,34 +363,52 @@ impl Connection {
         )
     }
 
-    pub fn new_server_with_options(
+    pub fn new_server_with_options<O>(
         config: Arc<ServerConfig>,
         local_cid: ConnectionId,
         initial_dcid: ConnectionId,
         parameters: TransportParameters,
-        options: ServerOptions,
-    ) -> Result<Self> {
+        options: O,
+    ) -> Result<Self>
+    where
+        O: Into<ServerOptionsWithPreferredAddress>,
+    {
         Self::new_server_with_config(
             config,
             local_cid,
             initial_dcid,
             parameters,
-            options,
+            options.into(),
             ConnectionConfig::default(),
         )
     }
 
-    pub fn new_server_with_config(
+    pub fn new_server_with_config<O>(
         config: Arc<ServerConfig>,
         local_cid: ConnectionId,
         initial_dcid: ConnectionId,
         mut parameters: TransportParameters,
-        options: ServerOptions,
+        options: O,
         connection_config: ConnectionConfig,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        O: Into<ServerOptionsWithPreferredAddress>,
+    {
+        let ServerOptionsWithPreferredAddress {
+            options,
+            preferred_address,
+        } = options.into();
+        let ServerOptions {
+            early_data,
+            retry,
+            peer_address,
+        } = options;
         let mut server_config = (*config).clone();
-        server_config.max_early_data_size = options.early_data.max_early_data_size();
+        server_config.max_early_data_size = early_data.max_early_data_size();
         let config = Arc::new(server_config);
+        if let Some(preferred_address) = preferred_address {
+            parameters.preferred_address = Some(preferred_address);
+        }
         parameters.initial_source_connection_id = Some(local_cid);
         parameters.original_destination_connection_id = Some(initial_dcid);
         let tls = tls::Session::server(Arc::clone(&config), &parameters)?;
@@ -363,11 +422,11 @@ impl Connection {
             connection_config,
         )?;
         connection.tls_server_config = Some(config);
-        connection.early_data_policy = options.early_data;
-        if let Some(address) = options.peer_address {
+        connection.early_data_policy = early_data;
+        if let Some(address) = peer_address {
             connection.set_peer_address(address);
         }
-        if let Some(retry) = options.retry {
+        if let Some(retry) = retry {
             connection.server_retry = Some(ServerRetryState {
                 manager: retry.manager(),
                 original_dcid: initial_dcid,
@@ -481,6 +540,7 @@ impl Connection {
             active_path: None,
             probing_path: None,
             pending_path_responses: VecDeque::new(),
+            preferred_probe_attempted: false,
             local_cids: BTreeMap::from([(0, local_cid)]),
             retired_local_cids: BTreeSet::new(),
             peer_cids: BTreeMap::new(),
@@ -675,6 +735,19 @@ impl Connection {
         self.peer_parameters.as_ref()?.preferred_address.as_ref()
     }
 
+    pub fn preferred_address(&self) -> Option<SocketAddr> {
+        self.peer_preferred_address()?.socket_address()
+    }
+
+    pub fn is_migrating_to_preferred(&self) -> bool {
+        let Some(preferred) = self.preferred_address() else {
+            return false;
+        };
+        self.probing_path
+            .as_ref()
+            .is_some_and(|path| path.remote() == preferred)
+    }
+
     pub const fn cids_issued(&self) -> u64 {
         self.cids_issued
     }
@@ -693,10 +766,14 @@ impl Connection {
 
     /// Явно запускает probe нового адреса в Established (RFC 9000 §9).
     pub fn probe_path(&mut self, address: SocketAddr) -> Result<()> {
+        self.probe_path_inner(address, false)
+    }
+
+    fn probe_path_inner(&mut self, address: SocketAddr, preferred: bool) -> Result<()> {
         if self.state != State::Established || self.one_rtt_keys.is_none() {
             return Err(Error::InvalidState("миграция доступна в Established"));
         }
-        if self.path_migration_disabled() {
+        if !preferred && self.path_migration_disabled() {
             return Err(Error::InvalidState("peer запретил активную миграцию"));
         }
         if self
@@ -715,6 +792,21 @@ impl Connection {
         path.set_challenge(now, data);
         self.probing_path = Some(path);
         Ok(())
+    }
+
+    fn maybe_probe_preferred_address(&mut self) -> Result<()> {
+        if self.role != Role::Client
+            || self.state != State::Established
+            || self.one_rtt_keys.is_none()
+            || self.preferred_probe_attempted
+        {
+            return Ok(());
+        }
+        let Some(preferred) = self.preferred_address() else {
+            return Ok(());
+        };
+        self.preferred_probe_attempted = true;
+        self.probe_path_inner(preferred, true)
     }
 
     pub fn enable_early_data(&mut self, remembered: &TransportParameters) -> Result<()> {
@@ -1682,6 +1774,9 @@ impl Connection {
     }
 
     fn path_allowance(&self, destination: Option<SocketAddr>) -> Option<u64> {
+        if self.role != Role::Server {
+            return None;
+        }
         let address = destination?;
         let path = self
             .active_path
@@ -3042,6 +3137,7 @@ impl Connection {
         if crypto_received {
             self.pump_tls()?;
         }
+        self.maybe_probe_preferred_address()?;
         Ok(())
     }
 
@@ -3389,6 +3485,7 @@ impl Connection {
         if self.state == State::Established && !was_established {
             self.ensure_spare_cid();
         }
+        self.maybe_probe_preferred_address()?;
         Ok(())
     }
 }
@@ -3775,6 +3872,7 @@ mod tests {
     use rustls::crypto::CryptoProvider;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
+    use std::net::Ipv4Addr;
 
     #[derive(Debug)]
     struct AcceptAny(Arc<CryptoProvider>);
@@ -3999,6 +4097,22 @@ mod tests {
         client_config: ConnectionConfig,
         server_config: ConnectionConfig,
     ) -> (Connection, Connection, SocketAddr, SocketAddr) {
+        addressed_pair_with_options(
+            client_parameters,
+            server_parameters,
+            client_config,
+            server_config,
+            ServerOptions::default(),
+        )
+    }
+
+    fn addressed_pair_with_options(
+        client_parameters: TransportParameters,
+        server_parameters: TransportParameters,
+        client_config: ConnectionConfig,
+        server_config: ConnectionConfig,
+        server_options: impl Into<ServerOptionsWithPreferredAddress>,
+    ) -> (Connection, Connection, SocketAddr, SocketAddr) {
         let (client_tls, server_tls) = configs_with_alpn(&[b"h3"], &[b"h3"]);
         let initial_dcid = cid(&[9, 10, 11, 12]);
         let client_address: SocketAddr = "127.0.0.1:51000".parse().expect("client addr");
@@ -4017,7 +4131,7 @@ mod tests {
             cid(&[5, 6, 7, 8]),
             initial_dcid,
             server_parameters,
-            ServerOptions::default(),
+            server_options,
             server_config,
         )
         .expect("server");
@@ -5625,5 +5739,295 @@ mod tests {
         assert_eq!(server.active_path().expect("active").remote(), active);
         assert!(server.probing_path().is_none());
         assert!(server.pending_path_responses.len() <= MAX_PENDING_PATH_RESPONSES);
+    }
+
+    fn preferred_address_value(
+        ipv4: Option<SocketAddrV4>,
+        ipv6: Option<SocketAddrV6>,
+    ) -> PreferredAddress {
+        PreferredAddress::new(
+            ipv4,
+            ipv6,
+            cid(&[0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48]),
+            [0x55; 16],
+        )
+    }
+
+    fn preferred_options(
+        ipv4: Option<SocketAddrV4>,
+        ipv6: Option<SocketAddrV6>,
+    ) -> ServerOptionsWithPreferredAddress {
+        ServerOptions::default().with_preferred_address(
+            ipv4,
+            ipv6,
+            cid(&[0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48]),
+            [0x55; 16],
+        )
+    }
+
+    fn drive_preferred_handshake(
+        client: &mut Connection,
+        server: &mut Connection,
+        client_address: SocketAddr,
+        server_address: SocketAddr,
+        max_rounds: usize,
+    ) {
+        let start = Instant::now();
+        for round in 0..max_rounds {
+            if client.state() == State::Established && client.probing_path().is_some() {
+                break;
+            }
+            let now = start + Duration::from_millis(round as u64);
+            let mut progress = false;
+            while let Some((datagram, ecn, address)) =
+                client.poll_transmit_to_ecn_at(now).expect("client tx")
+            {
+                assert_eq!(address, server_address);
+                server
+                    .on_datagram_from_at_with_ecn(
+                        now,
+                        client_address,
+                        &datagram,
+                        ecn.or(Some(EcnCodepoint::NotEct)),
+                    )
+                    .expect("server rx");
+                progress = true;
+            }
+            while let Some((datagram, ecn, address)) =
+                server.poll_transmit_to_ecn_at(now).expect("server tx")
+            {
+                assert_eq!(address, client_address);
+                client
+                    .on_datagram_from_at_with_ecn(now, server_address, &datagram, ecn)
+                    .expect("client rx");
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn preferred_pair(
+        client_parameters: TransportParameters,
+        server_parameters: TransportParameters,
+        ipv4: Option<SocketAddrV4>,
+        ipv6: Option<SocketAddrV6>,
+    ) -> (
+        Connection,
+        Connection,
+        SocketAddr,
+        SocketAddr,
+        PreferredAddress,
+    ) {
+        let (client_tls, server_tls) = configs_with_alpn(&[b"h3"], &[b"h3"]);
+        let initial_dcid = cid(&[9, 10, 11, 12]);
+        let client_address: SocketAddr = "127.0.0.1:51000".parse().expect("client addr");
+        let server_address: SocketAddr = "127.0.0.1:4433".parse().expect("server addr");
+        let preferred = preferred_address_value(ipv4, ipv6);
+        let mut client = Connection::new_client_with_config(
+            client_tls,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[1, 2, 3, 4]),
+            initial_dcid,
+            client_parameters,
+            ConnectionConfig::default(),
+        )
+        .expect("client");
+        let mut server = Connection::new_server_with_config(
+            server_tls,
+            cid(&[5, 6, 7, 8]),
+            initial_dcid,
+            server_parameters,
+            preferred_options(ipv4, ipv6),
+            ConnectionConfig::default(),
+        )
+        .expect("server");
+        client.set_peer_address(server_address);
+        server.set_peer_address(client_address);
+        drive_preferred_handshake(&mut client, &mut server, client_address, server_address, 80);
+        (client, server, client_address, server_address, preferred)
+    }
+
+    fn preferred_ipv4(port: u16) -> Option<SocketAddrV4> {
+        Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+    }
+
+    #[test]
+    fn preferred_address_is_advertised_and_client_probes() {
+        let (mut client, server, _client_address, server_address, preferred) = preferred_pair(
+            transport_parameters(),
+            transport_parameters(),
+            preferred_ipv4(4444),
+            None,
+        );
+        assert_eq!(client.state(), State::Established);
+        assert_eq!(
+            server.local_parameters().preferred_address,
+            Some(preferred.clone())
+        );
+        assert_eq!(client.peer_preferred_address(), Some(&preferred));
+        let expected = preferred.socket_address().expect("preferred socket");
+        assert_eq!(client.preferred_address(), Some(expected));
+        assert!(client.is_migrating_to_preferred());
+        let probe = client.probing_path().expect("probe");
+        assert_eq!(probe.remote(), expected);
+        assert!(probe.challenge().is_some());
+
+        let now = Instant::now() + Duration::from_secs(1);
+        let (challenge, address) = client
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("challenge");
+        assert_eq!(address, expected);
+        assert!(!challenge.is_empty());
+        assert_eq!(
+            client.active_path().expect("active").remote(),
+            server_address
+        );
+        assert!(client.is_migrating_to_preferred());
+    }
+
+    #[test]
+    fn preferred_path_response_completes_migration() {
+        let (mut client, mut server, client_address, server_address, preferred) = preferred_pair(
+            transport_parameters(),
+            transport_parameters(),
+            preferred_ipv4(4445),
+            None,
+        );
+        let expected = preferred.socket_address().expect("preferred socket");
+        let now = Instant::now() + Duration::from_secs(1);
+        let (challenge, address) = client
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("challenge");
+        assert_eq!(address, expected);
+        server
+            .on_datagram_from_at(now, client_address, &challenge)
+            .expect("server rx challenge");
+        assert_eq!(
+            server.active_path().expect("active").remote(),
+            client_address
+        );
+        assert!(server.probing_path().is_none());
+
+        let (response, address) = server
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("response");
+        assert_eq!(address, client_address);
+        client
+            .on_datagram_from_at(now + Duration::from_millis(1), expected, &response)
+            .expect("client rx response");
+
+        let path = client.active_path().expect("active");
+        assert_eq!(path.remote(), expected);
+        assert!(path.validated());
+        assert!(client.probing_path().is_none());
+        assert!(!client.is_migrating_to_preferred());
+        assert_eq!(client.peer_address(), Some(expected));
+        assert_eq!(client.congestion_window(), 12_000);
+        assert_eq!(client.slow_start_threshold(), u64::MAX);
+        assert_eq!(client.bytes_in_flight(), 0);
+        assert!(client.latest_rtt().is_none());
+        assert_ne!(
+            client.active_path().expect("active").remote(),
+            server_address
+        );
+    }
+
+    #[test]
+    fn preferred_probe_timeout_keeps_original_path() {
+        let (mut client, _server, _client_address, server_address, preferred) = preferred_pair(
+            transport_parameters(),
+            transport_parameters(),
+            preferred_ipv4(4446),
+            None,
+        );
+        let expected = preferred.socket_address().expect("preferred socket");
+        let now = Instant::now() + Duration::from_secs(1);
+        let (challenge, address) = client
+            .poll_transmit_to_at(now)
+            .expect("tx")
+            .expect("challenge");
+        assert_eq!(address, expected);
+        assert!(!challenge.is_empty());
+        client.on_timeout(now + Duration::from_secs(10));
+        assert!(client.probing_path().is_none());
+        assert!(!client.is_migrating_to_preferred());
+        assert_eq!(
+            client.active_path().expect("active").remote(),
+            server_address
+        );
+        assert_eq!(client.peer_address(), Some(server_address));
+    }
+
+    #[test]
+    fn disable_active_migration_does_not_block_preferred_address() {
+        let mut server_parameters = transport_parameters();
+        server_parameters.disable_active_migration = true;
+        let (client, _server, _client_address, _server_address, preferred) = preferred_pair(
+            transport_parameters(),
+            server_parameters,
+            preferred_ipv4(4447),
+            None,
+        );
+        assert!(client.path_migration_disabled());
+        assert_eq!(
+            client.probing_path().expect("probe").remote(),
+            preferred.socket_address().expect("preferred socket")
+        );
+        assert!(client.is_migrating_to_preferred());
+    }
+
+    #[test]
+    fn preferred_address_equal_to_active_path_does_not_probe() {
+        let (client, _server, _client_address, server_address, preferred) = preferred_pair(
+            transport_parameters(),
+            transport_parameters(),
+            Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433)),
+            None,
+        );
+        assert_eq!(preferred.socket_address(), Some(server_address));
+        assert_eq!(
+            client.active_path().expect("active").remote(),
+            server_address
+        );
+        assert!(client.probing_path().is_none());
+        assert!(!client.is_migrating_to_preferred());
+    }
+
+    #[test]
+    fn no_preferred_address_does_not_probe() {
+        let (client, _server, _client_address, _server_address) = addressed_pair(
+            transport_parameters(),
+            transport_parameters(),
+            ConnectionConfig::default(),
+            ConnectionConfig::default(),
+        );
+        assert!(client.peer_preferred_address().is_none());
+        assert!(client.preferred_address().is_none());
+        assert!(client.probing_path().is_none());
+        assert!(!client.is_migrating_to_preferred());
+    }
+
+    #[test]
+    fn client_rejects_own_preferred_address_parameter() {
+        let (client_config, _) = configs_with_alpn(&[b"h3"], &[b"h3"]);
+        let mut parameters = transport_parameters();
+        parameters.preferred_address = Some(preferred_address_value(preferred_ipv4(4448), None));
+        let error = Connection::new_client(
+            client_config,
+            ServerName::try_from("localhost").expect("name").to_owned(),
+            cid(&[1, 2, 3, 4]),
+            cid(&[9, 10, 11, 12]),
+            parameters,
+        )
+        .expect_err("client preferred address rejected");
+        assert_eq!(
+            error,
+            Error::InvalidTransportParameter("client не должен присылать preferred_address")
+        );
     }
 }

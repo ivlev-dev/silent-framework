@@ -85,7 +85,7 @@ pub use congestion::{
 };
 pub use connection::{
     AddressedTransmit, Connection, ConnectionConfig, ConnectionEvent, EarlyDataPolicy, Role,
-    ServerOptions, State,
+    ServerOptions, ServerOptionsWithPreferredAddress, State,
 };
 pub use crypto::{
     client_initial_secret, derive_initial, hkdf_expand, hkdf_expand_label, hkdf_extract,
