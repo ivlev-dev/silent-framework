@@ -266,6 +266,51 @@ fn collect_across_multiple_feeds() {
 }
 
 #[test]
+fn reuses_identical_head_without_hiding_different_requests() {
+    let mut decoder = RequestDecoder::new();
+    let first = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n";
+    let second = b"GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    for _ in 0..2 {
+        let progress = decoder.feed(first).expect("first request must parse");
+        let head = progress.head.expect("head");
+        assert_eq!(head.target, Bytes::from_static(b"/a"));
+        assert_eq!(head.headers.get_str("host").expect("host").as_bytes(), b"x");
+        assert!(progress.complete);
+    }
+
+    for _ in 0..2 {
+        let progress = decoder.feed(second).expect("second request must parse");
+        let head = progress.head.expect("head");
+        assert_eq!(head.target, Bytes::from_static(b"/b"));
+        assert!(progress.complete);
+    }
+    assert_eq!(decoder.buffered(), 0);
+}
+
+#[test]
+fn special_header_index_keeps_unknown_headers() {
+    let mut headers = Headers::new();
+    headers
+        .append_str("X-Custom", "value")
+        .expect("custom header");
+    headers
+        .append_str("Connection", "close")
+        .expect("connection header");
+
+    assert_eq!(
+        headers.get_str("x-custom").expect("custom").as_bytes(),
+        b"value"
+    );
+    assert!(headers.contains_str("x-custom"));
+    assert_eq!(headers.count_str("x-custom"), 1);
+
+    headers.remove_str("x-custom");
+    assert!(headers.get_str("x-custom").is_none());
+    assert!(headers.get_str("connection").is_some());
+}
+
+#[test]
 fn status_code_helpers() {
     assert_eq!(StatusCode::OK.as_u16(), 200);
     assert_eq!(StatusCode::OK.reason_phrase(), "OK");

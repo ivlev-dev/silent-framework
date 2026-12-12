@@ -9,6 +9,15 @@ use crate::util::{is_token, is_valid_header_value};
 pub struct HeaderName(Bytes);
 
 impl HeaderName {
+    pub(crate) fn from_bytes_trusted(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn from_static_trusted(raw: &'static str) -> Self {
+        Self(Bytes::from_static(raw.as_bytes()))
+    }
+
+    #[inline]
     pub fn parse(raw: &[u8]) -> Result<Self, HttpError> {
         if !is_token(raw) {
             return Err(HttpError::InvalidHeaderName);
@@ -31,6 +40,7 @@ impl HeaderName {
         &self.0
     }
 
+    #[inline]
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or_default()
     }
@@ -43,6 +53,7 @@ impl HeaderName {
         self.0.is_empty()
     }
 
+    #[inline]
     pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
         self.0.eq_ignore_ascii_case(other.as_bytes())
     }
@@ -80,6 +91,15 @@ impl fmt::Display for HeaderName {
 pub struct HeaderValue(Bytes);
 
 impl HeaderValue {
+    pub(crate) fn from_bytes_trusted(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn from_static_trusted(raw: &'static str) -> Self {
+        Self(Bytes::from_static(raw.as_bytes()))
+    }
+
+    #[inline]
     pub fn parse(raw: &[u8]) -> Result<Self, HttpError> {
         if !is_valid_header_value(raw) {
             return Err(HttpError::InvalidHeaderValue);
@@ -111,6 +131,7 @@ impl HeaderValue {
         self.0.is_empty()
     }
 
+    #[inline]
     pub fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool {
         self.0.eq_ignore_ascii_case(other)
     }

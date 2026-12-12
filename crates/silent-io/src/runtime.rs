@@ -19,7 +19,7 @@ use crate::tcp::listener::AcceptSlot;
 use crate::tcp::recv::RecvSlot;
 use crate::waker::{self, WakeKey, WakeQueue};
 
-const DEFAULT_ENTRIES: u32 = 256;
+const DEFAULT_ENTRIES: u32 = 128;
 
 thread_local! {
     static CURRENT: Cell<Option<NonNull<Core>>> = const { Cell::new(None) };

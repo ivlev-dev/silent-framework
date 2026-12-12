@@ -191,21 +191,10 @@ impl RecvSlot {
     }
 
     fn wake(&self) {
-        let waiter = {
-            let mut state = self.state.borrow_mut();
-            state.waiter.take()
-        };
-        if let Some(waiter) = waiter {
-            waiter.wake();
+        let state = self.state.borrow();
+        if let Some(waiter) = state.waiter.as_ref() {
+            waiter.wake_by_ref();
         }
-    }
-
-    pub(crate) fn clear_waiter(&self) {
-        let waiter = {
-            let mut state = self.state.borrow_mut();
-            state.waiter.take()
-        };
-        drop(waiter);
     }
 
     pub(crate) fn poll_read(
@@ -222,12 +211,13 @@ impl RecvSlot {
         })
     }
 
-    pub(crate) fn poll_read_buf<B: BufMut>(
+    pub(crate) fn poll_read_buf_limited<B: BufMut>(
         slot: &Rc<Self>,
         context: &mut Context<'_>,
         buffer: &mut B,
+        limit: usize,
     ) -> Poll<Result<usize>> {
-        let capacity = buffer.remaining_mut();
+        let capacity = buffer.remaining_mut().min(limit);
         if capacity == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -310,13 +300,13 @@ impl RecvSlot {
                             Ok(true) => continue,
                             Ok(false) => {
                                 let mut state = slot.state.borrow_mut();
-                                state.waiter = Some(context.waker().clone());
+                                store_waiter(&mut state, context.waker());
                                 return Poll::Pending;
                             }
                             Err(error) => return Poll::Ready(Err(error)),
                         }
                     }
-                    state.waiter = Some(context.waker().clone());
+                    store_waiter(&mut state, context.waker());
                     return Poll::Pending;
                 }
             }
@@ -348,6 +338,17 @@ impl RecvSlot {
         }
         let _ = crate::runtime::arm_recv(slot);
     }
+}
+
+fn store_waiter(state: &mut RecvState, waker: &Waker) {
+    if state
+        .waiter
+        .as_ref()
+        .is_some_and(|existing| existing.will_wake(waker))
+    {
+        return;
+    }
+    state.waiter = Some(waker.clone());
 }
 
 impl Drop for RecvSlot {

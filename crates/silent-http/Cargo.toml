@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+memchr = "2"
 smallvec.workspace = true

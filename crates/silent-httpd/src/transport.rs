@@ -1,11 +1,36 @@
 use std::io;
 
+use bytes::BufMut;
 use silent_io::{Shutdown, TcpStream};
 use silent_tls::{ReadOutcome, TlsSession};
 
 pub trait Transport {
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+
+    async fn read_buf_limited<B: BufMut>(
+        &mut self,
+        buffer: &mut B,
+        limit: usize,
+    ) -> io::Result<usize> {
+        let mut scratch = [0u8; 4096];
+        let take = limit.min(scratch.len()).min(buffer.remaining_mut());
+        if take == 0 {
+            return Ok(0);
+        }
+        let read = self.read(&mut scratch[..take]).await?;
+        buffer.put_slice(&scratch[..read]);
+        Ok(read)
+    }
+
     async fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
+
+    async fn write_vectored_all(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        for part in parts {
+            self.write_all(part).await?;
+        }
+        Ok(())
+    }
+
     async fn shutdown(&mut self) -> io::Result<()>;
 }
 
@@ -29,8 +54,26 @@ impl Transport for TcpTransport {
         self.stream.read(buf).await.map_err(io::Error::other)
     }
 
+    async fn read_buf_limited<B: BufMut>(
+        &mut self,
+        buffer: &mut B,
+        limit: usize,
+    ) -> io::Result<usize> {
+        self.stream
+            .read_buf_limited(buffer, limit)
+            .await
+            .map_err(io::Error::other)
+    }
+
     async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         self.stream.write_all(data).await.map_err(io::Error::other)
+    }
+
+    async fn write_vectored_all(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        self.stream
+            .write_all_vectored(parts)
+            .await
+            .map_err(io::Error::other)
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {

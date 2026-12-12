@@ -9,13 +9,11 @@ pub enum Version {
 }
 
 impl Version {
+    #[inline]
     pub fn parse(raw: &[u8]) -> Result<Self, HttpError> {
-        let Ok(text) = std::str::from_utf8(raw) else {
-            return Err(HttpError::UnsupportedVersion);
-        };
-        match text {
-            "HTTP/1.0" => Ok(Self::Http10),
-            "HTTP/1.1" => Ok(Self::Http11),
+        match raw {
+            b"HTTP/1.0" => Ok(Self::Http10),
+            b"HTTP/1.1" => Ok(Self::Http11),
             _ => Err(HttpError::UnsupportedVersion),
         }
     }

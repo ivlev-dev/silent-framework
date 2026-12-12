@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use silent_http::{
     BodyKind, Headers, Method, RequestContext, RequestDecoder, RequestHead, ResponseEncoder,
     ResponseHead, StatusCode, Version,
@@ -11,12 +11,13 @@ use silent_ws::{
     WsError,
 };
 
-use crate::drain::{read_or_deadline, read_or_shutdown};
+use crate::drain::{read_buf_or_deadline, read_buf_or_shutdown};
 use crate::service::{Request, Response, Service, WebSocketUpgrade};
 use crate::shutdown::{Shutdown, ShutdownConfig};
 use crate::transport::Transport;
 
 const READ_CHUNK: usize = 16 * 1024;
+const MAX_WRITE_PARTS: usize = 8;
 
 pub(crate) async fn serve<T: Transport, S: Service>(
     transport: &mut T,
@@ -45,7 +46,7 @@ async fn serve_inner<T: Transport, S: Service>(
 ) -> io::Result<()> {
     let mut decoder = RequestDecoder::with_limits(limits);
     let mut encoder = ResponseEncoder::new(RequestContext::new(Method::Get, Version::Http11));
-    let mut buffer = vec![0_u8; READ_CHUNK];
+    let mut output: Vec<Bytes> = Vec::with_capacity(4);
     let mut pending_head: Option<RequestHead> = None;
     let mut pending_body = Vec::new();
     let mut continue_sent = false;
@@ -90,8 +91,16 @@ async fn serve_inner<T: Transport, S: Service>(
                     Response::text("tunnel is not supported").status(StatusCode::NOT_IMPLEMENTED);
                 let context = RequestContext::from_head(&head);
                 let is_head = matches!(head.method, Method::Head);
-                let _ =
-                    write_response(transport, &mut encoder, context, is_head, true, response).await;
+                let _ = write_response(
+                    transport,
+                    &mut encoder,
+                    &mut output,
+                    context,
+                    is_head,
+                    true,
+                    response,
+                )
+                .await;
                 return Ok(());
             }
             pending_head = Some(head);
@@ -127,7 +136,7 @@ async fn serve_inner<T: Transport, S: Service>(
                 }
                 let early = decoder.take_tunnel();
                 return match upgrade_head {
-                    Some(head) => serve_upgrade(transport, &head, upgrade, early).await,
+                    Some(head) => Box::pin(serve_upgrade(transport, &head, upgrade, early)).await,
                     None => {
                         write_plain(
                             transport,
@@ -144,6 +153,7 @@ async fn serve_inner<T: Transport, S: Service>(
             let keep_alive = write_response(
                 transport,
                 &mut encoder,
+                &mut output,
                 context,
                 is_head,
                 is_connect,
@@ -160,16 +170,26 @@ async fn serve_inner<T: Transport, S: Service>(
         let read = match shutdown {
             Some(shutdown) if shutdown.is_triggered() => {
                 let deadline = *drain_deadline.get_or_insert_with(|| config.deadline());
-                match read_or_deadline(transport, &mut buffer, deadline).await? {
+                match read_buf_or_deadline(transport, decoder.read_buffer(), READ_CHUNK, deadline)
+                    .await?
+                {
                     Some(read) => read,
                     None => return Ok(()),
                 }
             }
-            Some(shutdown) => match read_or_shutdown(transport, &mut buffer, shutdown).await? {
-                Some(read) => read,
-                None => continue,
-            },
-            None => transport.read(&mut buffer).await?,
+            Some(shutdown) => {
+                match read_buf_or_shutdown(transport, decoder.read_buffer(), READ_CHUNK, shutdown)
+                    .await?
+                {
+                    Some(read) => read,
+                    None => continue,
+                }
+            }
+            None => {
+                transport
+                    .read_buf_limited(decoder.read_buffer(), READ_CHUNK)
+                    .await?
+            }
         };
         if read == 0 {
             return if pending_head.is_none() {
@@ -181,7 +201,7 @@ async fn serve_inner<T: Transport, S: Service>(
                 ))
             };
         }
-        progress = decoder.feed(&buffer[..read]).map_err(io::Error::other)?;
+        progress = decoder.poll().map_err(io::Error::other)?;
     }
 }
 
@@ -272,6 +292,7 @@ async fn write_plain<T: Transport>(
 async fn write_response<T: Transport>(
     transport: &mut T,
     encoder: &mut ResponseEncoder,
+    output: &mut Vec<Bytes>,
     context: RequestContext,
     is_head: bool,
     is_connect: bool,
@@ -291,17 +312,47 @@ async fn write_response<T: Transport>(
     }
     encoder.finish(&Headers::new()).map_err(io::Error::other)?;
     let keep_alive = encoder.keep_alive();
-    let segments = encoder.take_output();
-    if segments.len() == 1 {
-        if let Some(segment) = segments.first() {
-            transport.write_all(segment).await?;
-        }
+    if let Some((head, body)) = encoder.fixed_output() {
+        write_parts(transport, head, body).await?;
         return Ok(keep_alive);
     }
-    let mut combined = BytesMut::with_capacity(segments.iter().map(Bytes::len).sum());
-    for segment in segments {
-        combined.extend_from_slice(&segment);
-    }
-    transport.write_all(&combined).await?;
+    output.clear();
+    encoder.take_output_into(output);
+    write_parts(transport, &[], output).await?;
     Ok(keep_alive)
+}
+
+async fn write_parts<T: Transport>(
+    transport: &mut T,
+    head: &[u8],
+    body: &[Bytes],
+) -> io::Result<()> {
+    if body.len() + 1 > MAX_WRITE_PARTS {
+        if !head.is_empty() {
+            transport.write_all(head).await?;
+        }
+        for segment in body {
+            transport.write_all(segment).await?;
+        }
+        return Ok(());
+    }
+    let mut parts: [&[u8]; MAX_WRITE_PARTS] = [&[]; MAX_WRITE_PARTS];
+    let mut count = 0usize;
+    if !head.is_empty() {
+        parts[count] = head;
+        count += 1;
+    }
+    for segment in body {
+        if !segment.is_empty() {
+            parts[count] = segment;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if count == 1 {
+        return transport.write_all(parts[0]).await;
+    }
+    transport.write_vectored_all(&parts[..count]).await
 }

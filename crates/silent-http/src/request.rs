@@ -2,10 +2,13 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use crate::body::{BodyDecoder, BodyKind};
 use crate::error::HttpError;
-use crate::headers::{parse_header_lines, FieldMode, Headers};
+use crate::header::{HeaderName, HeaderValue};
+use crate::headers::Headers;
 use crate::limits::Limits;
 use crate::method::Method;
-use crate::util::{find_seq, parse_decimal_u64, split_crlf_lines, trim_ows, CRLF, CRLFCRLF};
+use crate::util::{
+    find_seq, is_ows, is_token, is_valid_header_value, parse_decimal_u64, trim_ows, CRLF, CRLFCRLF,
+};
 use crate::version::Version;
 
 #[derive(Clone, Debug)]
@@ -32,13 +35,13 @@ impl RequestHead {
 
     pub fn is_keep_alive(&self) -> bool {
         match self.version {
-            Version::Http11 => !self.headers.has_token("connection", b"close"),
-            Version::Http10 => self.headers.has_token("connection", b"keep-alive"),
+            Version::Http11 => !self.headers.has_connection_token(b"close"),
+            Version::Http10 => self.headers.has_connection_token(b"keep-alive"),
         }
     }
 
     pub fn expects_continue(&self) -> bool {
-        self.version == Version::Http11 && self.headers.has_token("expect", b"100-continue")
+        self.version == Version::Http11 && self.headers.has_expect_continue()
     }
 
     pub fn is_connect(&self) -> bool {
@@ -46,7 +49,7 @@ impl RequestHead {
     }
 
     pub fn is_upgrade(&self) -> bool {
-        self.headers.has_token("connection", b"upgrade") && self.headers.contains_str("upgrade")
+        self.headers.has_connection_token(b"upgrade") && self.headers.has_upgrade_header()
     }
 
     pub fn is_tunnel_candidate(&self) -> bool {
@@ -106,6 +109,7 @@ pub struct RequestDecoder {
     head_scan: usize,
     line_scan: usize,
     line_len: Option<usize>,
+    cached_head: Option<(Bytes, RequestHead)>,
 }
 
 impl RequestDecoder {
@@ -115,7 +119,7 @@ impl RequestDecoder {
 
     pub fn with_limits(limits: Limits) -> Self {
         Self {
-            buffer: BytesMut::new(),
+            buffer: BytesMut::with_capacity(1024),
             limits,
             state: DecoderState::Head,
             decoder: None,
@@ -124,6 +128,7 @@ impl RequestDecoder {
             head_scan: 0,
             line_scan: 0,
             line_len: None,
+            cached_head: None,
         }
     }
 
@@ -133,6 +138,10 @@ impl RequestDecoder {
 
     pub fn buffered(&self) -> usize {
         self.buffer.len()
+    }
+
+    pub fn read_buffer(&mut self) -> &mut BytesMut {
+        &mut self.buffer
     }
 
     pub fn is_tunnel(&self) -> bool {
@@ -190,6 +199,7 @@ impl RequestDecoder {
         self.head_scan = 0;
         self.line_scan = 0;
         self.line_len = None;
+        self.cached_head = None;
     }
 
     fn advance(&mut self) -> Result<Progress, HttpError> {
@@ -266,9 +276,21 @@ impl RequestDecoder {
     }
 
     fn try_parse_head(&mut self) -> Result<Option<RequestHead>, HttpError> {
+        if let Some((raw, head)) = &self.cached_head {
+            if self.buffer.len() >= raw.len() && raw.as_ref() == &self.buffer[..raw.len()] {
+                self.buffer.advance(raw.len());
+                let head = head.clone();
+                self.head_scan = 0;
+                self.line_scan = 0;
+                self.line_len = None;
+                return Ok(Some(head));
+            }
+        }
         if let Some(end) = find_seq(&self.buffer, CRLFCRLF, self.head_scan) {
-            let head = parse_request_head(&self.buffer[..end], &self.limits)?;
-            self.buffer.advance(end + CRLFCRLF.len());
+            let total = end + CRLFCRLF.len();
+            let raw = self.buffer.split_to(total).freeze();
+            let head = parse_request_head(raw[..end].to_vec(), &self.limits)?;
+            self.cached_head = Some((raw, head.clone()));
             self.head_scan = 0;
             self.line_scan = 0;
             self.line_len = None;
@@ -309,18 +331,27 @@ impl Default for RequestDecoder {
     }
 }
 
-fn parse_request_head(block: &[u8], limits: &Limits) -> Result<RequestHead, HttpError> {
-    let lines = split_crlf_lines(block)?;
-    let Some((request_line, header_lines)) = lines.split_first() else {
-        return Err(HttpError::InvalidRequestLine);
-    };
-    let (method, target, version) = parse_request_line(request_line, limits)?;
-    let headers = parse_header_lines(header_lines, limits, FieldMode::Request)?;
+fn parse_request_head(mut block: Vec<u8>, limits: &Limits) -> Result<RequestHead, HttpError> {
+    let (line, header_count) = normalize_head(&mut block, limits)?;
+    let block = Bytes::from(block);
+    let target = block.slice_ref(&block[line.target_start..line.target_end]);
+    let mut headers = Headers::with_capacity(header_count);
+    for raw_line in block.split(|&byte| byte == b'\n').skip(1) {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let colon = raw_line
+            .iter()
+            .position(|&byte| byte == b':')
+            .ok_or(HttpError::InvalidHeader)?;
+        let name = HeaderName::from_bytes_trusted(block.slice_ref(&raw_line[..colon]));
+        let value_bytes = trim_ows(&raw_line[colon + 1..]);
+        let value = HeaderValue::from_bytes_trusted(block.slice_ref(value_bytes));
+        headers.append(name, value);
+    }
     let host_count = headers.count_str("host");
     if host_count > 1 {
         return Err(HttpError::DuplicateHost);
     }
-    if host_count == 0 && version == Version::Http11 && limits.require_host {
+    if host_count == 0 && line.version == Version::Http11 && limits.require_host {
         return Err(HttpError::MissingHost);
     }
     if let Some(host) = headers.get_str("host") {
@@ -333,46 +364,155 @@ fn parse_request_head(block: &[u8], limits: &Limits) -> Result<RequestHead, Http
             return Err(HttpError::InvalidHost);
         }
     }
-    let body = determine_body(&method, &headers, limits)?;
-    if matches!(&method, Method::Connect) && !matches!(body, BodyKind::None | BodyKind::Fixed(0)) {
+    let body = determine_body(&line.method, &headers, limits)?;
+    if matches!(&line.method, Method::Connect)
+        && !matches!(body, BodyKind::None | BodyKind::Fixed(0))
+    {
         return Err(HttpError::BodyNotAllowed);
     }
     Ok(RequestHead {
-        method,
+        method: line.method,
         target,
-        version,
+        version: line.version,
         headers,
         body,
     })
 }
 
-fn parse_request_line(line: &[u8], limits: &Limits) -> Result<(Method, Bytes, Version), HttpError> {
+struct RequestLine {
+    method: Method,
+    target_start: usize,
+    target_end: usize,
+    version: Version,
+}
+
+fn normalize_head(block: &mut [u8], limits: &Limits) -> Result<(RequestLine, usize), HttpError> {
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut line_no = 0usize;
+    let mut header_bytes = 0usize;
+    let mut request_line = None;
+    loop {
+        match block.get(index) {
+            None => {
+                if start < block.len() || line_no == 0 {
+                    if line_no == 0 {
+                        request_line = Some(parse_request_line(block, start, block.len(), limits)?);
+                    } else {
+                        normalize_header_line(
+                            block,
+                            start,
+                            block.len(),
+                            limits,
+                            line_no,
+                            header_bytes,
+                        )?;
+                    }
+                }
+                break;
+            }
+            Some(b'\r') => {
+                if block.get(index + 1) != Some(&b'\n') {
+                    return Err(HttpError::InvalidLineEnding);
+                }
+                if line_no == 0 {
+                    request_line = Some(parse_request_line(block, start, index, limits)?);
+                } else {
+                    header_bytes =
+                        normalize_header_line(block, start, index, limits, line_no, header_bytes)?;
+                }
+                index += 2;
+                start = index;
+                line_no += 1;
+            }
+            Some(b'\n') => return Err(HttpError::InvalidLineEnding),
+            Some(_) => index += 1,
+        }
+    }
+    let request_line = request_line.ok_or(HttpError::InvalidRequestLine)?;
+    Ok((request_line, line_no))
+}
+
+fn normalize_header_line(
+    block: &mut [u8],
+    start: usize,
+    end: usize,
+    limits: &Limits,
+    line_no: usize,
+    header_bytes: usize,
+) -> Result<usize, HttpError> {
+    if end == start {
+        return Err(HttpError::InvalidHeader);
+    }
+    if is_ows(block[start]) {
+        return Err(HttpError::ObsoleteLineFolding);
+    }
+    let colon = block[start..end]
+        .iter()
+        .position(|&byte| byte == b':')
+        .ok_or(HttpError::InvalidHeader)?;
+    let name_end = start + colon;
+    if block[start..name_end].iter().copied().any(is_ows) {
+        return Err(HttpError::InvalidHeaderName);
+    }
+    if !is_token(&block[start..name_end]) {
+        return Err(HttpError::InvalidHeaderName);
+    }
+    let value = trim_ows(&block[name_end + 1..end]);
+    if !is_valid_header_value(value) {
+        return Err(HttpError::InvalidHeaderValue);
+    }
+    if line_no > limits.max_header_count {
+        return Err(HttpError::TooManyHeaders);
+    }
+    let bytes = header_bytes.saturating_add(end - start + 2);
+    if bytes > limits.max_header_bytes {
+        return Err(HttpError::HeadTooLarge);
+    }
+    for byte in &mut block[start..name_end] {
+        *byte = byte.to_ascii_lowercase();
+    }
+    Ok(bytes)
+}
+
+fn parse_request_line(
+    block: &[u8],
+    start: usize,
+    end: usize,
+    limits: &Limits,
+) -> Result<RequestLine, HttpError> {
+    let line = &block[start..end];
     if line.len() > limits.max_request_line {
         return Err(HttpError::RequestLineTooLong);
     }
     if line.contains(&b'\t') {
         return Err(HttpError::InvalidRequestLine);
     }
-    let mut parts = line.split(|&byte| byte == b' ');
-    let Some(method_raw) = parts.next() else {
-        return Err(HttpError::InvalidRequestLine);
-    };
-    let Some(target_raw) = parts.next() else {
-        return Err(HttpError::InvalidRequestLine);
-    };
-    let Some(version_raw) = parts.next() else {
-        return Err(HttpError::InvalidRequestLine);
-    };
-    if parts.next().is_some() {
-        return Err(HttpError::InvalidRequestLine);
-    }
+    let first = line
+        .iter()
+        .position(|&byte| byte == b' ')
+        .ok_or(HttpError::InvalidRequestLine)?;
+    let second = line[first + 1..]
+        .iter()
+        .position(|&byte| byte == b' ')
+        .map(|position| position + first + 1)
+        .ok_or(HttpError::InvalidRequestLine)?;
+    let method_raw = &line[..first];
+    let target_raw = &line[first + 1..second];
+    let version_raw = &line[second + 1..];
     if method_raw.is_empty() || target_raw.is_empty() || version_raw.is_empty() {
         return Err(HttpError::InvalidRequestLine);
     }
+    if version_raw.contains(&b' ') {
+        return Err(HttpError::InvalidRequestLine);
+    }
     validate_target(target_raw)?;
-    let method = Method::parse(method_raw)?;
-    let version = Version::parse(version_raw)?;
-    Ok((method, Bytes::copy_from_slice(target_raw), version))
+    Ok(RequestLine {
+        method: Method::parse(method_raw)?,
+        target_start: start + first + 1,
+        target_end: start + second,
+        version: Version::parse(version_raw)?,
+    })
 }
 
 fn validate_target(target: &[u8]) -> Result<(), HttpError> {

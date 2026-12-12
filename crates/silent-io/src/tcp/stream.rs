@@ -106,7 +106,7 @@ impl TcpStream {
         }
         match self.recv_slot()? {
             Some(slot) => {
-                let _guard = ReadGuard::enter(&self.reading, &slot)?;
+                let _guard = ReadGuard::enter(&self.reading)?;
                 std::future::poll_fn(|context| RecvSlot::poll_read(&slot, context, buffer)).await
             }
             None => IoOp::read(self.fd.as_raw_fd(), buffer)?.await,
@@ -115,23 +115,37 @@ impl TcpStream {
 
     /// Читает в `BufMut` без промежуточного пользовательского буфера.
     pub async fn read_buf<B: BufMut>(&self, buffer: &mut B) -> Result<usize> {
+        self.read_buf_limited(buffer, usize::MAX).await
+    }
+
+    /// Читает не больше `limit` байт в `BufMut`.
+    pub async fn read_buf_limited<B: BufMut>(&self, buffer: &mut B, limit: usize) -> Result<usize> {
+        if limit == 0 || buffer.remaining_mut() == 0 {
+            return Ok(0);
+        }
         match self.recv_slot()? {
             Some(slot) => {
-                let _guard = ReadGuard::enter(&self.reading, &slot)?;
-                std::future::poll_fn(|context| RecvSlot::poll_read_buf(&slot, context, buffer))
-                    .await
+                let _guard = ReadGuard::enter(&self.reading)?;
+                std::future::poll_fn(|context| {
+                    RecvSlot::poll_read_buf_limited(&slot, context, buffer, limit)
+                })
+                .await
             }
-            None => {
-                let limit = buffer.remaining_mut().min(LEGACY_READ_BUF_LIMIT);
-                if limit == 0 {
-                    return Ok(0);
-                }
-                let mut scratch = [0u8; LEGACY_READ_BUF_LIMIT];
-                let read = IoOp::read(self.fd.as_raw_fd(), &mut scratch[..limit])?.await?;
-                buffer.put_slice(&scratch[..read]);
-                Ok(read)
-            }
+            None => Box::pin(self.read_buf_legacy(buffer, limit)).await,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn read_buf_legacy<B: BufMut>(&self, buffer: &mut B, limit: usize) -> Result<usize> {
+        let limit = buffer.remaining_mut().min(limit).min(LEGACY_READ_BUF_LIMIT);
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut scratch = [0u8; LEGACY_READ_BUF_LIMIT];
+        let read = IoOp::read(self.fd.as_raw_fd(), &mut scratch[..limit])?.await?;
+        buffer.put_slice(&scratch[..read]);
+        Ok(read)
     }
 
     pub async fn write(&self, buffer: &[u8]) -> Result<usize> {
@@ -154,6 +168,61 @@ impl TcpStream {
             return Ok(());
         }
         self.write_all_inner(buffer).await
+    }
+
+    /// Записывает несколько буферов одним `writev`, повторяя при частичной записи.
+    pub async fn write_all_vectored(&self, parts: &[&[u8]]) -> Result<()> {
+        const MAX_VECTORED: usize = 8;
+        let mut index = 0usize;
+        let mut offset = 0usize;
+        while index < parts.len() {
+            while index < parts.len() && offset >= parts[index].len() {
+                index += 1;
+                offset = 0;
+            }
+            if index >= parts.len() {
+                break;
+            }
+            let mut iovecs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; MAX_VECTORED];
+            let mut count = 0usize;
+            let mut cursor = index;
+            let mut cursor_offset = offset;
+            while cursor < parts.len() && count < MAX_VECTORED {
+                let data = &parts[cursor][cursor_offset..];
+                if !data.is_empty() {
+                    iovecs[count] = libc::iovec {
+                        iov_base: data.as_ptr() as *mut libc::c_void,
+                        iov_len: data.len(),
+                    };
+                    count += 1;
+                }
+                cursor += 1;
+                cursor_offset = 0;
+            }
+            if count == 0 {
+                break;
+            }
+            let written = IoOp::write_vectored(self.fd.as_raw_fd(), &iovecs[..count])?.await?;
+            if written == 0 {
+                return Err(Error::Closed);
+            }
+            let mut remaining = written;
+            while remaining > 0 && index < parts.len() {
+                let left = parts[index].len() - offset;
+                if remaining >= left {
+                    remaining -= left;
+                    index += 1;
+                    offset = 0;
+                } else {
+                    offset += remaining;
+                    remaining = 0;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Записывает буфер целиком через `send_zc`, если размер достигает
@@ -247,23 +316,21 @@ impl Drop for TcpStream {
 
 struct ReadGuard<'a> {
     flag: &'a Cell<bool>,
-    slot: &'a RecvSlot,
 }
 
 impl<'a> ReadGuard<'a> {
-    fn enter(flag: &'a Cell<bool>, slot: &'a RecvSlot) -> Result<Self> {
+    fn enter(flag: &'a Cell<bool>) -> Result<Self> {
         if flag.replace(true) {
             return Err(Error::InvalidInput(
                 "параллельное чтение из TcpStream не поддерживается",
             ));
         }
-        Ok(Self { flag, slot })
+        Ok(Self { flag })
     }
 }
 
 impl Drop for ReadGuard<'_> {
     fn drop(&mut self) {
-        self.slot.clear_waiter();
         self.flag.set(false);
     }
 }

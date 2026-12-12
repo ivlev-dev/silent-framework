@@ -51,7 +51,6 @@ pub(crate) struct Reactor {
     wake: Arc<WakeQueue>,
     wake_op: Option<usize>,
     runtime: u64,
-    batch: Vec<(u64, i32, u32)>,
 }
 
 impl Reactor {
@@ -63,7 +62,6 @@ impl Reactor {
             wake,
             wake_op: None,
             runtime,
-            batch: Vec::with_capacity(CQ_BATCH),
         };
         reactor.arm_wake()?;
         reactor.submit()?;
@@ -169,30 +167,29 @@ impl Reactor {
     }
 
     pub(crate) fn reap(&mut self) {
-        {
-            let mut cq = self.ring.completion();
-            let mut buffer = [const { MaybeUninit::<cqueue::Entry>::uninit() }; CQ_BATCH];
-            loop {
-                let filled = {
-                    let entries = cq.fill(&mut buffer);
-                    for entry in entries.iter() {
-                        self.batch
-                            .push((entry.user_data(), entry.result(), entry.flags()));
-                    }
-                    entries.len()
-                };
-                cq.sync();
-                if filled == 0 {
-                    break;
+        let mut batch = [(0u64, 0i32, 0u32); CQ_BATCH];
+        loop {
+            let count = {
+                let mut buffer = [const { MaybeUninit::<cqueue::Entry>::uninit() }; CQ_BATCH];
+                let mut cq = self.ring.completion();
+                let entries = cq.fill(&mut buffer);
+                let count = entries.len();
+                for (index, entry) in entries.iter().enumerate() {
+                    batch[index] = (entry.user_data(), entry.result(), entry.flags());
                 }
+                cq.sync();
+                count
+            };
+            if count == 0 {
+                break;
+            }
+            for &(user_data, result, flags) in &batch[..count] {
+                self.dispatch(user_data, result, flags);
+            }
+            if count < CQ_BATCH {
+                break;
             }
         }
-        let mut batch = std::mem::take(&mut self.batch);
-        for &(user_data, result, flags) in batch.iter() {
-            self.dispatch(user_data, result, flags);
-        }
-        batch.clear();
-        self.batch = batch;
     }
 
     pub(crate) fn cancel(&mut self, id: usize) {

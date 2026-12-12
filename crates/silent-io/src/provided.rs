@@ -19,8 +19,8 @@ use io_uring::IoUring;
 use crate::error::{Error, Result};
 use crate::tcp::recv::RecvSlot;
 
-pub(crate) const BUFFER_SIZE: usize = 4 * 1024;
-pub(crate) const BUFFER_COUNT: u16 = 128;
+pub(crate) const BUFFER_SIZE: usize = 2 * 1024;
+pub(crate) const BUFFER_COUNT: u16 = 16;
 
 const DEFAULT_PAGE_SIZE: usize = 4096;
 

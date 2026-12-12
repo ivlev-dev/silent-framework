@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Wake, Waker};
 use std::thread::{self, ThreadId};
@@ -20,6 +20,7 @@ pub(crate) enum WakeKey {
 pub(crate) struct WakeQueue {
     fd: OwnedFd,
     queue: Mutex<VecDeque<WakeKey>>,
+    pending: AtomicUsize,
     closed: AtomicBool,
     in_loop: AtomicBool,
     owner: ThreadId,
@@ -31,6 +32,7 @@ impl WakeQueue {
         Ok(Arc::new(Self {
             fd,
             queue: Mutex::new(VecDeque::new()),
+            pending: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             in_loop: AtomicBool::new(false),
             owner: thread::current().id(),
@@ -61,6 +63,7 @@ impl WakeQueue {
             let mut queue = lock(&self.queue);
             queue.push_back(key);
         }
+        self.pending.fetch_add(1, Ordering::Relaxed);
         if self.in_loop.load(Ordering::Acquire) && thread::current().id() == self.owner {
             return;
         }
@@ -68,6 +71,9 @@ impl WakeQueue {
     }
 
     pub(crate) fn drain_into(&self, output: &mut Vec<WakeKey>) {
+        if self.pending.swap(0, Ordering::AcqRel) == 0 {
+            return;
+        }
         let mut queue = lock(&self.queue);
         output.extend(queue.drain(..));
     }

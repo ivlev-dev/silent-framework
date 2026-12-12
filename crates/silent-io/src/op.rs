@@ -75,6 +75,11 @@ pub(crate) enum Spec {
         len: usize,
         offset: u64,
     },
+    WriteVectored {
+        fd: RawFd,
+        iovecs: *const libc::iovec,
+        count: u32,
+    },
     Shutdown {
         fd: RawFd,
         how: i32,
@@ -128,6 +133,7 @@ impl Spec {
         match self {
             Self::Read { fd, .. }
             | Self::Write { fd, .. }
+            | Self::WriteVectored { fd, .. }
             | Self::Shutdown { fd, .. }
             | Self::Connect { fd, .. }
             | Self::RecvMsg { fd, .. }
@@ -144,7 +150,10 @@ impl Spec {
     fn poll_mask(self) -> Option<u32> {
         match self {
             Self::Read { .. } | Self::Shutdown { .. } | Self::RecvMsg { .. } => Some(POLLIN),
-            Self::Write { .. } | Self::SendMsg { .. } | Self::Connect { .. } => Some(POLLOUT),
+            Self::Write { .. }
+            | Self::WriteVectored { .. }
+            | Self::SendMsg { .. }
+            | Self::Connect { .. } => Some(POLLOUT),
             Self::WriteFixed { .. } | Self::SendZc { .. } => Some(POLLOUT),
             Self::Timeout { .. }
             | Self::OpenAt { .. }
@@ -173,6 +182,11 @@ impl Spec {
                 .offset(offset)
                 .build()
                 .user_data(user_data),
+            Self::WriteVectored { fd, iovecs, count } => {
+                opcode::Writev::new(types::Fd(fd), iovecs, count)
+                    .build()
+                    .user_data(user_data)
+            }
             Self::Shutdown { fd, how } => opcode::Shutdown::new(types::Fd(fd), how)
                 .build()
                 .user_data(user_data),
@@ -296,6 +310,17 @@ impl<'a> IoOp<'a> {
 
     pub(crate) fn write(fd: RawFd, buffer: &'a [u8]) -> Result<Self> {
         Self::write_at(fd, buffer, 0)
+    }
+
+    pub(crate) fn write_vectored(fd: RawFd, iovecs: &'a [libc::iovec]) -> Result<Self> {
+        Self::start(
+            Spec::WriteVectored {
+                fd,
+                iovecs: iovecs.as_ptr(),
+                count: iovecs.len().min(u32::MAX as usize) as u32,
+            },
+            Phase::Submit,
+        )
     }
 
     pub(crate) fn write_at(fd: RawFd, buffer: &'a [u8], offset: u64) -> Result<Self> {

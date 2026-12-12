@@ -483,6 +483,44 @@ fn with_alpn(acceptor: TlsAcceptor, protocols: &[Vec<u8>]) -> TlsAcceptor {
     acceptor.with_alpn(&protocols)
 }
 
+async fn handle_tls_connection<S>(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    service: &Arc<S>,
+    limits: Limits,
+    shutdown: Option<&Shutdown>,
+    config: &ShutdownConfig,
+) -> std::io::Result<()>
+where
+    S: Service,
+{
+    let session = acceptor.accept().map_err(std::io::Error::other)?;
+    let mut transport = TlsStream::handshake(TcpTransport::new(stream), session).await?;
+    match select_protocol(transport.alpn_protocol()) {
+        Protocol::Http2 => match shutdown {
+            Some(shutdown) => {
+                h2::serve_draining(&mut transport, service.as_ref(), limits, shutdown, config)
+                    .await?
+            }
+            None => h2::serve(&mut transport, service.as_ref(), limits).await?,
+        },
+        Protocol::Http11 => match shutdown {
+            Some(shutdown) => {
+                crate::http1::serve_draining(
+                    &mut transport,
+                    service.as_ref(),
+                    limits,
+                    shutdown,
+                    config,
+                )
+                .await?
+            }
+            None => crate::http1::serve(&mut transport, service.as_ref(), limits).await?,
+        },
+    }
+    transport.shutdown().await
+}
+
 async fn handle_connection<S>(
     stream: TcpStream,
     tls: Option<TlsAcceptor>,
@@ -496,52 +534,32 @@ where
 {
     match tls {
         Some(acceptor) => {
-            let session = acceptor.accept().map_err(std::io::Error::other)?;
-            let mut transport = TlsStream::handshake(TcpTransport::new(stream), session).await?;
-            match select_protocol(transport.alpn_protocol()) {
-                Protocol::Http2 => match shutdown {
-                    Some(shutdown) => {
-                        h2::serve_draining(
-                            &mut transport,
-                            service.as_ref(),
-                            limits,
-                            shutdown,
-                            config,
-                        )
-                        .await?
-                    }
-                    None => h2::serve(&mut transport, service.as_ref(), limits).await?,
-                },
-                Protocol::Http11 => match shutdown {
-                    Some(shutdown) => {
-                        crate::http1::serve_draining(
-                            &mut transport,
-                            service.as_ref(),
-                            limits,
-                            shutdown,
-                            config,
-                        )
-                        .await?
-                    }
-                    None => crate::http1::serve(&mut transport, service.as_ref(), limits).await?,
-                },
-            }
-            transport.shutdown().await
+            Box::pin(handle_tls_connection(
+                stream, acceptor, &service, limits, shutdown, config,
+            ))
+            .await
         }
         None => {
             let mut transport = TcpTransport::new(stream);
             match shutdown {
                 Some(shutdown) => {
-                    crate::http1::serve_draining(
+                    Box::pin(crate::http1::serve_draining(
                         &mut transport,
                         service.as_ref(),
                         limits,
                         shutdown,
                         config,
-                    )
+                    ))
                     .await?
                 }
-                None => crate::http1::serve(&mut transport, service.as_ref(), limits).await?,
+                None => {
+                    Box::pin(crate::http1::serve(
+                        &mut transport,
+                        service.as_ref(),
+                        limits,
+                    ))
+                    .await?
+                }
             }
             transport.shutdown().await
         }

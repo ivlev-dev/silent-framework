@@ -41,6 +41,25 @@ fn fixed_response() {
 }
 
 #[test]
+fn fixed_segments_keep_head_first() {
+    let mut encoder = ResponseEncoder::new(context(Method::Get, Version::Http11, true));
+    encoder
+        .start(ResponseHead::new(StatusCode::OK), BodyKind::Fixed(5))
+        .expect("start");
+    assert_eq!(encoder.pending_segments(), 1);
+    let head = encoder.next_segment().expect("head");
+    assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    encoder.write(Bytes::from_static(b"hello")).expect("body");
+    encoder.finish(&Headers::new()).expect("finish");
+    assert_eq!(
+        encoder.next_segment().expect("body"),
+        Bytes::from_static(b"hello")
+    );
+    assert_eq!(encoder.pending_segments(), 0);
+    assert!(encoder.next_segment().is_none());
+}
+
+#[test]
 fn http10_keep_alive_headers() {
     let mut encoder = ResponseEncoder::new(context(Method::Get, Version::Http10, true));
     let mut head = ResponseHead::new(StatusCode::OK);

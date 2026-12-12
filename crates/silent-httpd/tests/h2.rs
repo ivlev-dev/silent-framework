@@ -457,6 +457,33 @@ fn rst_stream_cancels_request() {
 }
 
 #[test]
+fn rst_stream_after_end_stream_in_same_batch_keeps_connection() {
+    let mut transport = MockTransport::new(Pipe::default());
+    let service = TestService;
+    let mut harness = new_harness(&mut transport, &service, Limits::default());
+    harness.request(1, "GET", "/", &[], true);
+    harness
+        .connection
+        .send_rst_stream(1, error_code::CANCEL)
+        .unwrap();
+    harness.connection.send_ping([9; 8]).unwrap();
+    harness.flush_client();
+    for _ in 0..8 {
+        if harness.ping_ack {
+            break;
+        }
+        harness.step();
+    }
+    assert!(harness.ping_ack, "сервер закрыл соединение вместо PING ACK");
+    assert!(!harness.responses.contains_key(&1));
+    assert!(!harness.done, "соединение не должно закрываться после RST");
+    harness.request(3, "GET", "/", &[], true);
+    let response = harness.wait(3);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"hello");
+}
+
+#[test]
 fn header_limit_closes_connection() {
     let limits = Limits {
         max_header_bytes: 256,

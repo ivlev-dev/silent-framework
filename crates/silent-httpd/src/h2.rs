@@ -147,8 +147,19 @@ async fn serve_inner<T: Transport, S: Service>(
                 return Ok(());
             }
         };
+        let reset = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::RstStream { stream_id, .. } => Some(*stream_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         for event in events {
-            if session.handle(&mut connection, event, service).await? == Control::Close {
+            if session
+                .handle(&mut connection, event, service, &reset)
+                .await?
+                == Control::Close
+            {
                 session.flush(&mut connection, transport).await?;
                 return Ok(());
             }
@@ -176,6 +187,7 @@ impl Session {
         connection: &mut Connection,
         event: Event,
         service: &S,
+        reset: &[u32],
     ) -> io::Result<Control> {
         match event {
             Event::Settings { settings } => {
@@ -190,7 +202,14 @@ impl Session {
                 header_block,
             } => {
                 return self
-                    .handle_headers(connection, service, stream_id, end_stream, &header_block)
+                    .handle_headers(
+                        connection,
+                        service,
+                        stream_id,
+                        end_stream,
+                        &header_block,
+                        reset.contains(&stream_id),
+                    )
                     .await;
             }
             Event::Data {
@@ -229,6 +248,7 @@ impl Session {
         stream_id: u32,
         end_stream: bool,
         header_block: &[u8],
+        resetting: bool,
     ) -> io::Result<Control> {
         let fields = match self.decoder.decode(header_block) {
             Ok((fields, _)) => fields,
@@ -242,6 +262,11 @@ impl Session {
                 return Ok(Control::Close);
             }
         };
+        if resetting {
+            self.requests.remove(&stream_id);
+            self.responses.remove(&stream_id);
+            return Ok(Control::Continue);
+        }
         if self
             .requests
             .get(&stream_id)

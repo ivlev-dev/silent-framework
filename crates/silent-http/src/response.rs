@@ -9,7 +9,7 @@ use crate::headers::{is_forbidden_trailer, Headers};
 use crate::method::Method;
 use crate::request::RequestHead;
 use crate::status::StatusCode;
-use crate::util::{push_status_code, push_u64_dec, push_u64_hex, trim_ows, CRLF};
+use crate::util::{push_status_code, push_u64_dec, push_u64_hex, CRLF};
 use crate::version::Version;
 
 #[derive(Debug, Clone)]
@@ -83,6 +83,7 @@ pub struct ResponseEncoder {
     started: bool,
     finished: bool,
     written: u64,
+    head_pending: bool,
 }
 
 impl ResponseEncoder {
@@ -97,6 +98,7 @@ impl ResponseEncoder {
             started: false,
             finished: false,
             written: 0,
+            head_pending: false,
         }
     }
 
@@ -118,19 +120,7 @@ impl ResponseEncoder {
                 return Err(HttpError::InvalidReason);
             }
         }
-        let mut upgrade = false;
-        let mut user_close = false;
-        for value in headers.get_all_str("connection") {
-            for token in value.as_bytes().split(|&byte| byte == b',') {
-                let token = trim_ows(token);
-                if token.eq_ignore_ascii_case(b"upgrade") {
-                    upgrade = true;
-                }
-                if token.eq_ignore_ascii_case(b"close") {
-                    user_close = true;
-                }
-            }
-        }
+        let (upgrade, user_close) = headers.connection_flags();
         let is_connect_tunnel =
             matches!(&self.context.method, Method::Connect) && status.is_success();
         let strip_body =
@@ -152,23 +142,24 @@ impl ResponseEncoder {
             || is_connect_tunnel);
         let zero_length = plan == BodyKind::None && send_body;
         let keep_alive = self.context.keep_alive && !user_close;
-        headers.remove_str("content-length");
-        headers.remove_str("transfer-encoding");
-        if !upgrade {
-            headers.remove_str("connection");
-        }
+        headers.remove_framing(!upgrade);
 
-        self.scratch.extend_from_slice(version.as_str().as_bytes());
-        self.scratch.extend_from_slice(b" ");
-        push_status_code(&mut self.scratch, status.as_u16());
-        self.scratch.extend_from_slice(b" ");
-        match &reason {
-            Some(reason) => self.scratch.extend_from_slice(reason),
-            None => self
-                .scratch
-                .extend_from_slice(status.reason_phrase().as_bytes()),
+        self.scratch.clear();
+        if reason.is_none() && version == Version::Http11 && status == StatusCode::OK {
+            self.scratch.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        } else {
+            self.scratch.extend_from_slice(version.as_str().as_bytes());
+            self.scratch.extend_from_slice(b" ");
+            push_status_code(&mut self.scratch, status.as_u16());
+            self.scratch.extend_from_slice(b" ");
+            match &reason {
+                Some(reason) => self.scratch.extend_from_slice(reason),
+                None => self
+                    .scratch
+                    .extend_from_slice(status.reason_phrase().as_bytes()),
+            }
+            self.scratch.extend_from_slice(CRLF);
         }
-        self.scratch.extend_from_slice(CRLF);
         for (name, value) in headers.iter() {
             self.scratch.extend_from_slice(name.as_bytes());
             self.scratch.extend_from_slice(b": ");
@@ -203,7 +194,11 @@ impl ResponseEncoder {
         self.send_body = send_body;
         self.keep_alive = keep_alive;
         self.started = true;
-        self.flush_scratch();
+        if plan == BodyKind::Chunked {
+            self.flush_scratch();
+        } else {
+            self.head_pending = !self.scratch.is_empty();
+        }
         Ok(())
     }
 
@@ -217,6 +212,7 @@ impl ResponseEncoder {
         self.started = false;
         self.finished = false;
         self.written = 0;
+        self.head_pending = false;
     }
 
     pub fn write(&mut self, data: Bytes) -> Result<(), HttpError> {
@@ -286,16 +282,19 @@ impl ResponseEncoder {
             }
         }
         self.finished = true;
-        self.flush_scratch();
+        if self.plan == BodyKind::Chunked {
+            self.flush_scratch();
+        }
         Ok(())
     }
 
     pub fn next_segment(&mut self) -> Option<Bytes> {
+        self.flush_pending_head();
         self.queue.pop_front()
     }
 
     pub fn pending_segments(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.head_pending)
     }
 
     pub fn is_done(&self) -> bool {
@@ -310,9 +309,39 @@ impl ResponseEncoder {
         self.plan
     }
 
+    pub fn fixed_output(&mut self) -> Option<(&[u8], &[Bytes])> {
+        if !matches!(self.plan, BodyKind::Fixed(_) | BodyKind::None) {
+            return None;
+        }
+        Some((&self.scratch, self.queue.make_contiguous()))
+    }
+
     pub fn take_output(&mut self) -> Vec<Bytes> {
-        self.flush_scratch();
+        self.prepare_output();
         self.queue.drain(..).collect()
+    }
+
+    pub fn take_output_into(&mut self, output: &mut Vec<Bytes>) {
+        self.prepare_output();
+        output.extend(self.queue.drain(..));
+    }
+
+    fn prepare_output(&mut self) {
+        if matches!(self.plan, BodyKind::Fixed(_) | BodyKind::None) {
+            self.flush_pending_head();
+        } else {
+            self.flush_scratch();
+        }
+    }
+
+    fn flush_pending_head(&mut self) {
+        if !self.head_pending {
+            return;
+        }
+        self.head_pending = false;
+        if !self.scratch.is_empty() {
+            self.queue.push_front(self.scratch.split().freeze());
+        }
     }
 
     fn ensure_open(&self) -> Result<(), HttpError> {

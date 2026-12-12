@@ -5,29 +5,43 @@ use crate::error::HttpError;
 pub(crate) const CRLF: &[u8] = b"\r\n";
 pub(crate) const CRLFCRLF: &[u8] = b"\r\n\r\n";
 
-pub(crate) fn is_token_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
+const fn build_token_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        table[byte] = matches!(
+            byte as u8,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+                | b'0'..=b'9'
+                | b'A'..=b'Z'
+                | b'a'..=b'z'
+        );
+        byte += 1;
+    }
+    table
 }
 
+static TOKEN_TABLE: [bool; 256] = build_token_table();
+
+#[inline]
+pub(crate) fn is_token_byte(byte: u8) -> bool {
+    TOKEN_TABLE[byte as usize]
+}
+
+#[inline]
 pub(crate) fn is_token(value: &[u8]) -> bool {
     !value.is_empty() && value.iter().copied().all(is_token_byte)
 }
@@ -48,6 +62,7 @@ pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+#[inline]
 pub(crate) fn is_valid_header_value(bytes: &[u8]) -> bool {
     bytes
         .iter()
@@ -55,14 +70,21 @@ pub(crate) fn is_valid_header_value(bytes: &[u8]) -> bool {
         .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte) || byte >= 0x80)
 }
 
+#[inline]
 pub(crate) fn find_seq(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || from >= haystack.len() {
         return None;
     }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|position| position + from)
+    let first = needle[0];
+    let mut offset = from;
+    while offset < haystack.len() {
+        let position = memchr::memchr(first, &haystack[offset..])? + offset;
+        if haystack[position..].starts_with(needle) {
+            return Some(position);
+        }
+        offset = position + 1;
+    }
+    None
 }
 
 pub(crate) fn split_crlf_lines(block: &[u8]) -> Result<Vec<&[u8]>, HttpError> {

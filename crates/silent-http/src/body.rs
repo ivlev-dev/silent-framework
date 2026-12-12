@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 
 use crate::error::HttpError;
-use crate::headers::{parse_header_lines, FieldMode, Headers};
+use crate::headers::{parse_trailer_lines, Headers};
 use crate::limits::Limits;
 use crate::util::{find_seq, parse_hex_u64, split_crlf_lines, CRLF, CRLFCRLF};
 
@@ -189,8 +189,7 @@ impl BodyDecoder {
                         Some(position) => {
                             let block = buffer.split_to(position + CRLFCRLF.len());
                             let lines = split_crlf_lines(&block[..position])?;
-                            let trailers =
-                                parse_header_lines(&lines, &self.limits, FieldMode::Trailer)?;
+                            let trailers = parse_trailer_lines(&lines, &self.limits)?;
                             return Ok(self.finish_with_trailers(trailers));
                         }
                         None => {

@@ -20,24 +20,24 @@ pub enum Method {
 }
 
 impl Method {
+    #[inline]
     pub fn parse(raw: &[u8]) -> Result<Self, HttpError> {
-        if !is_token(raw) {
-            return Err(HttpError::InvalidMethod);
-        }
-        let Ok(text) = std::str::from_utf8(raw) else {
-            return Err(HttpError::InvalidMethod);
-        };
-        let method = match text {
-            "GET" => Self::Get,
-            "HEAD" => Self::Head,
-            "POST" => Self::Post,
-            "PUT" => Self::Put,
-            "DELETE" => Self::Delete,
-            "CONNECT" => Self::Connect,
-            "OPTIONS" => Self::Options,
-            "TRACE" => Self::Trace,
-            "PATCH" => Self::Patch,
-            _ => Self::Other(Bytes::copy_from_slice(raw)),
+        let method = match raw {
+            b"GET" => Self::Get,
+            b"HEAD" => Self::Head,
+            b"POST" => Self::Post,
+            b"PUT" => Self::Put,
+            b"DELETE" => Self::Delete,
+            b"CONNECT" => Self::Connect,
+            b"OPTIONS" => Self::Options,
+            b"TRACE" => Self::Trace,
+            b"PATCH" => Self::Patch,
+            _ => {
+                if !is_token(raw) {
+                    return Err(HttpError::InvalidMethod);
+                }
+                Self::Other(Bytes::copy_from_slice(raw))
+            }
         };
         Ok(method)
     }
