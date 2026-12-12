@@ -2307,6 +2307,7 @@ dependencies = [
  "silent-io",
  "silent-ssr",
  "silent-ws",
+ "tempfile",
 ]
 
 [[package]]
@@ -2332,6 +2333,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "serde",
+ "serde_json",
  "silent-io",
  "silent-tls",
 ]
@@ -2382,6 +2384,7 @@ version = "0.14.0"
 dependencies = [
  "bytes",
  "memchr",
+ "silent-io",
  "smallvec",
 ]
 

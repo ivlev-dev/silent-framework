@@ -4,6 +4,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::ecn::EcnCodepoint;
 use crate::error::{Error, Result};
 use crate::op::IoOp;
 use crate::udp::msg::{RecvMessage, SendMessage};
@@ -23,6 +24,9 @@ impl UdpSocket {
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         if address.is_ipv6() {
             socket.set_only_v6(true)?;
+            socket.set_recv_tclass_v6(true)?;
+        } else {
+            socket.set_recv_tos_v4(true)?;
         }
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
@@ -40,14 +44,31 @@ impl UdpSocket {
     }
 
     pub async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        let mut message = RecvMessage::new(buffer);
-        let length = IoOp::recv_msg(self.fd.as_raw_fd(), message.pointer())?.await?;
-        let source = message.source()?;
+        let (length, source, _) = self.recv_from_ecn(buffer).await?;
         Ok((length, source))
     }
 
+    pub async fn recv_from_ecn(
+        &self,
+        buffer: &mut [u8],
+    ) -> Result<(usize, SocketAddr, Option<EcnCodepoint>)> {
+        let mut message = RecvMessage::new(buffer);
+        let length = IoOp::recv_msg(self.fd.as_raw_fd(), message.pointer())?.await?;
+        let source = message.source()?;
+        Ok((length, source, message.ecn()))
+    }
+
     pub async fn send_to(&self, buffer: &[u8], target: SocketAddr) -> Result<usize> {
-        let mut message = SendMessage::new(buffer, target);
+        self.send_to_ecn(buffer, target, EcnCodepoint::NotEct).await
+    }
+
+    pub async fn send_to_ecn(
+        &self,
+        buffer: &[u8],
+        target: SocketAddr,
+        ecn: EcnCodepoint,
+    ) -> Result<usize> {
+        let mut message = SendMessage::new(buffer, target, Some(ecn));
         IoOp::send_msg(self.fd.as_raw_fd(), message.pointer())?.await
     }
 }

@@ -4,6 +4,7 @@
 compile_error!("silent-io поддерживает только Linux");
 
 mod addr;
+mod ecn;
 mod error;
 mod file;
 mod fixed;
@@ -18,6 +19,7 @@ mod time;
 mod udp;
 mod waker;
 
+pub use ecn::EcnCodepoint;
 pub use error::{Error, Result};
 pub use file::{File, FileMetadata, Metadata, OpenOptions, Permissions};
 pub use runtime::{block_on, spawn, JoinHandle, Runtime};

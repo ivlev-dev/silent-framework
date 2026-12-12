@@ -3,6 +3,7 @@ use std::mem::{size_of, MaybeUninit};
 use std::net::SocketAddr;
 
 use crate::addr;
+use crate::ecn::{self, EcnCodepoint};
 
 pub(crate) const CONTROL_LEN: usize = 256;
 
@@ -49,8 +50,11 @@ impl RecvMessage {
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn control(&self) -> &[u8] {
+    pub(crate) fn ecn(&self) -> Option<EcnCodepoint> {
+        ecn::decode(self.control())
+    }
+
+    fn control(&self) -> &[u8] {
         &self.control[..self.header.msg_controllen.min(CONTROL_LEN)]
     }
 }
@@ -59,10 +63,11 @@ pub(crate) struct SendMessage {
     header: Box<libc::msghdr>,
     _iov: Box<[libc::iovec; 1]>,
     _name: Box<libc::sockaddr_storage>,
+    _control: Option<Box<[u8; CONTROL_LEN]>>,
 }
 
 impl SendMessage {
-    pub(crate) fn new(buffer: &[u8], target: SocketAddr) -> Self {
+    pub(crate) fn new(buffer: &[u8], target: SocketAddr, ecn: Option<EcnCodepoint>) -> Self {
         let (storage, name_len) = addr::to_storage(target);
         let mut iov = Box::new([libc::iovec {
             iov_base: buffer.as_ptr().cast_mut().cast(),
@@ -74,10 +79,22 @@ impl SendMessage {
         header.msg_namelen = name_len;
         header.msg_iov = iov.as_mut_ptr();
         header.msg_iovlen = 1;
+        let mut control = ecn.map(|codepoint| {
+            let mut control = Box::new([0u8; CONTROL_LEN]);
+            let length = ecn::encode(&mut control[..], target.is_ipv6(), codepoint).unwrap_or(0);
+            (control, length)
+        });
+        if let Some((control, length)) = control.as_mut() {
+            if *length > 0 {
+                header.msg_control = control.as_mut_ptr().cast();
+                header.msg_controllen = *length;
+            }
+        }
         Self {
             header,
             _iov: iov,
             _name: name,
+            _control: control.map(|(control, _)| control),
         }
     }
 
