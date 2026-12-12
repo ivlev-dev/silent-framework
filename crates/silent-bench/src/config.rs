@@ -154,16 +154,47 @@ pub struct LoadConfig {
     pub connections: usize,
     pub requests: u64,
     pub warmup: u64,
+    pub duration: Option<f64>,
 }
 
 impl LoadConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         let raw: Vec<String> = env::args().skip(1).collect();
-        let args = Args::parse(&raw, &["addr", "port", "connections", "requests", "warmup"])?;
+        let args = Args::parse(
+            &raw,
+            &[
+                "addr",
+                "port",
+                "connections",
+                "requests",
+                "warmup",
+                "duration",
+            ],
+        )?;
         let endpoint = Endpoint::from_args(&args, 8080)?;
         let connections: usize = args.typed("connections", "16")?;
         let requests: u64 = args.typed("requests", "100000")?;
         let warmup: u64 = args.typed("warmup", "1000")?;
+        let duration = match args.get("duration") {
+            Some(raw) => {
+                let seconds: f64 =
+                    raw.parse::<f64>()
+                        .map_err(|error| ConfigError::InvalidValue {
+                            name: "duration".to_string(),
+                            value: raw.clone(),
+                            reason: error.to_string(),
+                        })?;
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(ConfigError::InvalidValue {
+                        name: "duration".to_string(),
+                        value: raw,
+                        reason: "must be a positive number of seconds".to_string(),
+                    });
+                }
+                Some(seconds)
+            }
+            None => None,
+        };
         if connections == 0 {
             return Err(ConfigError::InvalidValue {
                 name: "connections".to_string(),
@@ -183,6 +214,7 @@ impl LoadConfig {
             connections,
             requests,
             warmup,
+            duration,
         })
     }
 }

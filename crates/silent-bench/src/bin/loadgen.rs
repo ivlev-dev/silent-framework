@@ -79,13 +79,14 @@ fn worker(
     addr: SocketAddr,
     warmup: u64,
     requests: u64,
+    duration: Option<Duration>,
     ready: Arc<Barrier>,
     go: Arc<Barrier>,
 ) -> WorkerResult {
     let mut result = WorkerResult {
         ok: 0,
         errors: 0,
-        latencies: Vec::with_capacity(requests as usize),
+        latencies: Vec::with_capacity(requests.min(1_000_000) as usize),
     };
     let mut client = Client::connect(addr).ok();
     for _ in 0..warmup {
@@ -100,7 +101,17 @@ fn worker(
     }
     ready.wait();
     go.wait();
-    for _ in 0..requests {
+    let deadline = duration.map(|limit| Instant::now() + limit);
+    let mut issued = 0u64;
+    loop {
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                break;
+            }
+        } else if issued >= requests {
+            break;
+        }
+        issued += 1;
         let Some(connection) = ensure_client(addr, &mut client) else {
             result.errors += 1;
             continue;
@@ -137,6 +148,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let extra_requests = config.requests % config.connections as u64;
     let base_warmup = config.warmup / config.connections as u64;
     let extra_warmup = config.warmup % config.connections as u64;
+    let duration = config.duration.map(Duration::from_secs_f64);
     let mut handles = Vec::with_capacity(config.connections);
     for index in 0..config.connections {
         let position = index as u64;
@@ -146,7 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let go = Arc::clone(&go);
         let handle = thread::Builder::new()
             .name(format!("loadgen-{index}"))
-            .spawn(move || worker(addr, warmup, requests, ready, go))?;
+            .spawn(move || worker(addr, warmup, requests, duration, ready, go))?;
         handles.push(handle);
     }
     ready.wait();

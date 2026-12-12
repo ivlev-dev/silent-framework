@@ -11,6 +11,7 @@
 | `glommio_server` | glommio | Минимальный HTTP/1.1 поверх `glommio::net::TcpListener` |
 | `silent_httpd` | silent-io + silent-http | HTTP/1.1 на собственном io_uring runtime |
 | `loadgen` | std | Многопоточный keep-alive load generator без Tokio |
+| `bench-report` | std | Оркестратор сравнительного отчёта: серверы, нагрузка, медианы, RSS |
 
 Все серверы отвечают одинаково:
 
@@ -37,6 +38,7 @@ Hyper добавляет заголовок `date`; на семантику от
 | `REQUESTS` | `--requests` | `100000` у loadgen | Число измеряемых запросов |
 | `WARMUP` | `--warmup` | `1000` у loadgen | Число прогревочных запросов |
 | `WORKERS` | `--workers` | `1` | Число worker-потоков `silent_httpd`; остальные серверы игнорируют |
+| `DURATION` | `--duration` | нет у loadgen | Длительность замера в секундах; у loadgen заменяет `REQUESTS` |
 
 Серверы принимают тот же набор флагов, но `CONNECTIONS`, `REQUESTS` и `WARMUP` относятся только к `loadgen` и игнорируются. `WORKERS` учитывает только `silent_httpd`.
 
@@ -81,6 +83,69 @@ rps=123086
 latency_us p50=58.21 p99=141.03 p999=310.77
 ```
 
+С `--duration` loadgen работает заданное время вместо фиксированного числа запросов:
+
+```bash
+./target/release/loadgen --port 18080 --connections 16 --duration 10 --warmup 1000
+```
+
+## Сравнительный отчёт `bench-report`
+
+`bench-report` запускает серверы по очереди, чередует их по прогонам (A/B/A/B), снимает пиковый RSS и пишет `report.md` и `report.json`. Один прогон — это старт сервера, ожидание строки `listening on ...`, нагрузка, остановка по `SIGTERM` и `wait`.
+
+```bash
+cargo build --release -p silent-bench --bins
+
+./target/release/bench-report \
+  --bin silent_httpd=./target/release/silent_httpd \
+  --bin hyper_tokio=./target/release/hyper_tokio \
+  --bin monoio_server=./target/release/monoio_server \
+  --bin glommio_server=./target/release/glommio_server \
+  --runs 3 --connections 16 --duration 10 --workers 1 \
+  --pin-server 2 --pin-client 4,5 \
+  --out target/bench-$(date +%Y%m%d-%H%M%S)
+```
+
+| Флаг | По умолчанию | Назначение |
+| --- | --- | --- |
+| `--bin name=path` | обязателен | Сервер для замера; флаг повторяемый |
+| `--runs N` | `3` | Число прогонов на каждый сервер |
+| `--addr IP` | `127.0.0.1` | Адрес прослушивания серверов |
+| `--port PORT` | `0` | Порт; `0` — свободный у каждого старта |
+| `--connections N` | `16` | Keep-alive соединений у клиента |
+| `--duration SECS` | `10` | Длительность одного замера |
+| `--workers N` | `1` | `WORKERS` для сервера |
+| `--warmup N` | `1000` | Warmup встроенного loadgen |
+| `--pin-server CPUS` | нет | `taskset -c` для сервера, например `0` или `0-3` |
+| `--pin-client CPUS` | нет | `taskset -c` для клиента нагрузки |
+| `--client auto\|wrk\|loadgen` | `auto` | `auto` берёт `wrk`, если он есть в `PATH`, иначе `loadgen` |
+| `--threads N` | `min(4, connections)` | Потоки `wrk` |
+| `--loadgen PATH` | рядом с `bench-report` | Путь к встроенному клиенту |
+| `--timeout SECS` | `10` | Ожидание `listening on ...` |
+| `--out DIR` | `target/bench-<unix>` | Каталог отчёта |
+| `--dry-run` | выключен | Только старт/стоп серверов, без нагрузки |
+
+`wrk` вызывается с `--latency`; RPS и p50/p99 берутся из его вывода. Если `wrk` недоступен, `auto` переключается на `loadgen`: RPS и p50/p99 в микросекундах, p999 в отчёт не попадает. Если поля нет, в таблице будет `n/a`.
+
+Пример `report.md` (числа зависят от машины):
+
+```markdown
+| binary | workers | rps median | rps min | rps max | p50, µs | p99, µs | rss_peak_kb | runs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| silent_httpd | 1 | 164547 | 131105 | 197989 | 94.5 | 492.5 | 3596 | 2/2 |
+| hyper_tokio | 1 | 190445 | 161701 | 219190 | 62.5 | 1460.0 | 4688 | 2/2 |
+| monoio_server | 1 | 142521 | 118244 | 166797 | 99.5 | 1501.5 | 2876 | 2/2 |
+| glommio_server | 1 | 116218 | 107672 | 124764 | 130.0 | 978.5 | 13800 | 2/2 |
+```
+
+`report.json` содержит `config`, `warnings`, `entries[].runs[]` (включая `rss_start_kb`, `rss_end_kb`, `rss_peak_kb`) и `entries[].summary` с `rps_median/min/max`, `p50_us_median`, `p99_us_median`, `rss_peak_kb`, `successful_runs`, `total_runs`. Ошибки старта или нагрузки попадают в `message` и `## Notes` отчёта, а не роняют весь запуск; при этом сам процесс завершится с ненулевым кодом, если хотя бы один сервер упал или часть прогонов не удалась. Логи серверов и сырой вывод клиента сохраняются рядом с отчётом.
+
+Проверка парсеров, статистики, форматов и жизненного цикла процессов:
+
+```bash
+cargo test -p silent-bench
+```
+
 ## Методика
 
 1. Замеры выполняются только по loopback (`127.0.0.1`), чтобы исключить сеть и NIC.
@@ -89,35 +154,41 @@ latency_us p50=58.21 p99=141.03 p999=310.77
    taskset -c 0 ./target/release/hyper_tokio
    taskset -c 1 ./target/release/loadgen --port <port> ...
    ```
-3. Перед измерением выполняется прогрев (`WARMUP`), чтобы прогреть код, аллокаторы, page cache и TCP-стеки.
+3. Перед измерением встроенный `loadgen` выполняет прогрев (`WARMUP`), чтобы прогреть код, аллокаторы, page cache и TCP-стеки; `wrk` прогревается первыми запросами внутри своего замера.
 4. Все серверы собираются одним `cargo build --release` с одинаковым профилем (`lto = "thin"`, `codegen-units = 1`).
-5. Для каждого сервера делается несколько прогонов (`RUNS`) и берётся медиана RPS; единичный прогон на loopback шумный.
+5. Для каждого сервера делается несколько прогонов (`RUNS`) и берётся медиана RPS; единичный прогон на loopback шумный. `bench-report` чередует серверы по прогонам, чтобы дрейф машины не накапливался на одном бинарнике.
 6. Частоты CPU фиксируются (например, `cpupower frequency-set -g performance`), hyper-threading и turbo по возможности отключаются.
-7. RSS снимается с `/proc/<pid>/status`, поле `VmRSS`, и берётся максимум за время прогона. Это память всего процесса, включая общие страницы и стеки потоков.
-8. Метрики: RPS (`ok / elapsed`), p50/p99/p999 latency в микросекундах, число ошибок, пиковый RSS.
+7. RSS снимается с `/proc/<pid>/status`, поле `VmRSS`, сэмплером каждые 50 мс; в отчёт попадают значение сразу после `listening on`, значение перед остановкой и максимум за прогон. Это память всего процесса, включая общие страницы и стеки потоков.
+8. Метрики: RPS, p50/p99 latency в микросекундах, число ошибок, пиковый RSS; в отчёте — медиана и min/max по прогонам.
 9. Latency измеряется от записи запроса до полного чтения ответа, включая заголовки и тело. Время соединения не входит в latency, но входит в общий RPS.
 
-## Скрипт
+## Скрипты
+
+Сравнительный отчёт с дефолтным набором (`silent_httpd`, `hyper_tokio`, `monoio_server`, `glommio_server`), `RUNS=3`:
+
+```bash
+./crates/silent-bench/scripts/compare.sh
+```
+
+Параметры через переменные окружения:
+
+```bash
+RUNS=5 DURATION=10 CONNECTIONS=64 WORKERS=4 \
+PIN_SERVER=2 PIN_CLIENT=4,5 CLIENT=wrk \
+  ./crates/silent-bench/scripts/compare.sh
+```
+
+Скрипт собирает release, передаёт бинарники в `bench-report` и складывает `report.md`, `report.json`, логи серверов и вывод клиента в `crates/silent-bench/target/bench-<timestamp>/` (каталог можно переопределить через `OUT_DIR`). `BINS` переопределяет список имён, `DRY_RUN=1` проверяет только старт/стоп.
+
+Старый одиночный прогон оставлен без изменений:
 
 ```bash
 ./crates/silent-bench/scripts/run-baseline.sh
-```
-
-Параметры скрипта:
-
-```bash
 CONNECTIONS=8 REQUESTS=200000 WARMUP=2000 RUNS=3 PIN_CPU=2 \
   ./crates/silent-bench/scripts/run-baseline.sh
 ```
 
-Multi-worker `silent_httpd` против `hyper_tokio`:
-
-```bash
-WORKERS=4 CONNECTIONS=64 REQUESTS=200000 WARMUP=2000 RUNS=3 \
-  ./crates/silent-bench/scripts/run-baseline.sh
-```
-
-Скрипт собирает release, по очереди поднимает `hyper_tokio`, `monoio_server`, `glommio_server` и `silent_httpd` (с `WORKERS`), запускает `loadgen`, снимает пиковый `VmRSS` и складывает логи в `crates/silent-bench/target/baseline-<timestamp>/`.
+`run-baseline.sh` использует `loadgen` с фиксированным `REQUESTS` и пишет сырые логи в `crates/silent-bench/target/baseline-<timestamp>/`.
 
 ## Известные ограничения
 
@@ -129,3 +200,7 @@ WORKERS=4 CONNECTIONS=64 REQUESTS=200000 WARMUP=2000 RUNS=3 \
 - `VmRSS` включает общие страницы, thread stacks и page cache, который процесс успел коснуться; для сравнения аллокаторов нужен дополнительный анализ `smaps_rollup`.
 - `SO_REUSEPORT` распределяет соединения по хешу четвёрки адресов и портов, а не по нагрузке. При малом числе долгоживущих keep-alive соединений (`CONNECTIONS < WORKERS`) часть worker'ов может простаивать; для равномерной загрузки нужно заметно больше соединений, чем worker'ов.
 - При `WORKERS > 1` не используйте `PIN_CPU` для сервера: `taskset` прижмёт все worker-потоки к одному ядру и обесценит замер масштабирования.
+- `bench-report` использует `wrk`, если он установлен; иначе — встроенный `loadgen`. Это разные клиенты с разной моделью соединений и разным числом потоков, поэтому сравнивайте только отчёты, снятые одним клиентом. У `wrk` латентность считается по гистограмме самих потоков нагрузки, у `loadgen` — от записи запроса до полного чтения ответа.
+- `--pin-server`/`--pin-client` работают только при наличии `taskset`; при `WORKERS > 1` пиннинг сервера, как и в `run-baseline.sh`, прижимает все worker-потоки к указанным CPU. Не пинните сервер и клиент на одни и те же ядра.
+- Loopback-замеры чувствительны к частотам CPU, turbo, соседним процессам и версии ядра. Абсолютные RPS и p99 не переносятся на реальную сеть; для сравнения используйте медианы и разброс min/max из одного отчёта.
+- Порт `0` даёт каждому прогону новый порт. При фиксированном порте повторный старт может упереться в `TIME_WAIT` или в ещё не освобождённый сокет; `bench-report` сообщит ошибку старта в отчёт, но не будет ждать бесконечно.
