@@ -3,6 +3,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::{ClientConfig, ClientConnection};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::WebPkiClientVerifier;
 use rustls::{
     DigitallySignedStruct, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     SignatureScheme, SupportedCipherSuite,
@@ -24,6 +25,9 @@ pub enum TlsError {
     NoRoots,
     HandshakeIncomplete,
     Certificate(String),
+    InvalidClientCa(String),
+    ClientCertificateRequired,
+    ClientCertificate(String),
 }
 
 impl fmt::Display for TlsError {
@@ -37,6 +41,15 @@ impl fmt::Display for TlsError {
             Self::NoRoots => formatter.write_str("нет доверенных корневых сертификатов"),
             Self::HandshakeIncomplete => formatter.write_str("TLS handshake не завершён"),
             Self::Certificate(message) => write!(formatter, "TLS сертификат: {message}"),
+            Self::InvalidClientCa(message) => {
+                write!(formatter, "TLS клиентский CA: {message}")
+            }
+            Self::ClientCertificateRequired => {
+                formatter.write_str("клиент не предоставил обязательный сертификат")
+            }
+            Self::ClientCertificate(message) => {
+                write!(formatter, "TLS клиентский сертификат: {message}")
+            }
         }
     }
 }
@@ -51,7 +64,10 @@ impl std::error::Error for TlsError {
             | Self::InvalidServerName
             | Self::NoRoots
             | Self::HandshakeIncomplete
-            | Self::Certificate(_) => None,
+            | Self::Certificate(_)
+            | Self::InvalidClientCa(_)
+            | Self::ClientCertificateRequired
+            | Self::ClientCertificate(_) => None,
         }
     }
 }
@@ -75,8 +91,79 @@ pub enum ReadOutcome {
     Closed,
 }
 
+/// Политика запроса клиентского сертификата на сервере.
+///
+/// `Optional` запрашивает сертификат, но разрешает подключение без него;
+/// `Required` прерывает handshake, если клиент не прислал сертификат.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientAuth {
+    #[default]
+    None,
+    Optional,
+    Required,
+}
+
+struct AcceptorState {
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: Vec<Vec<u8>>,
+    client_ca: Option<RootCertStore>,
+    client_auth: ClientAuth,
+}
+
+impl AcceptorState {
+    #[allow(deprecated)]
+    fn build(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?;
+        let builder = match self.client_auth {
+            ClientAuth::None => builder.with_no_client_auth(),
+            mode => {
+                let roots = self.client_ca.as_ref().ok_or_else(|| {
+                    TlsError::InvalidClientCa("корневой CA клиента не задан".to_owned())
+                })?;
+                let mut verifier =
+                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider);
+                if mode == ClientAuth::Optional {
+                    verifier = verifier.allow_unauthenticated();
+                }
+                let verifier = verifier
+                    .build()
+                    .map_err(|error| TlsError::InvalidClientCa(error.to_string()))?;
+                builder.with_client_cert_verifier(verifier)
+            }
+        };
+        let mut config =
+            builder.with_single_cert(self.certificates.clone(), self.key.clone_key())?;
+        config.alpn_protocols = self.alpn.clone();
+        Ok(Arc::new(config))
+    }
+
+    fn clone_with_alpn(&self, alpn: Vec<Vec<u8>>) -> Self {
+        Self {
+            certificates: self.certificates.clone(),
+            key: self.key.clone_key(),
+            alpn,
+            client_ca: self.client_ca.clone(),
+            client_auth: self.client_auth,
+        }
+    }
+
+    fn clone_with_client_auth(&self, client_ca: RootCertStore, client_auth: ClientAuth) -> Self {
+        Self {
+            certificates: self.certificates.clone(),
+            key: self.key.clone_key(),
+            alpn: self.alpn.clone(),
+            client_ca: Some(client_ca),
+            client_auth,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TlsAcceptor {
+    state: Arc<AcceptorState>,
     config: Arc<ServerConfig>,
 }
 
@@ -84,7 +171,8 @@ impl fmt::Debug for TlsAcceptor {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("TlsAcceptor")
-            .field("alpn", &self.config.alpn_protocols)
+            .field("alpn", &self.state.alpn)
+            .field("client_auth", &self.state.client_auth)
             .finish()
     }
 }
@@ -113,25 +201,80 @@ impl TlsAcceptor {
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, TlsError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(certificates, key)?;
+        let state = AcceptorState {
+            certificates,
+            key,
+            alpn: Vec::new(),
+            client_ca: None,
+            client_auth: ClientAuth::None,
+        };
+        let config = state.build()?;
         Ok(Self {
-            config: Arc::new(config),
+            state: Arc::new(state),
+            config,
         })
     }
 
     pub fn with_alpn(mut self, protocols: &[&[u8]]) -> Self {
+        let alpn = protocols
+            .iter()
+            .map(|value| value.to_vec())
+            .collect::<Vec<_>>();
         let mut config = (*self.config).clone();
-        config.alpn_protocols = protocols.iter().map(|value| value.to_vec()).collect();
+        config.alpn_protocols = alpn.clone();
+        self.state = Arc::new(self.state.clone_with_alpn(alpn));
         self.config = Arc::new(config);
         self
     }
 
+    /// Включает mTLS: доверяет клиентским сертификатам из `ca_pem` и применяет `mode`.
+    ///
+    /// Проверяется только цепочка до доверенного CA: CRL и OCSP не загружаются
+    /// и не проверяются. При `ClientAuth::None` CA разбирается, но сертификат
+    /// у клиента не запрашивается.
+    pub fn with_client_auth(mut self, ca_pem: &[u8], mode: ClientAuth) -> Result<Self, TlsError> {
+        let roots = load_client_ca(ca_pem)?;
+        let state = self.state.clone_with_client_auth(roots, mode);
+        let config = state.build()?;
+        self.state = Arc::new(state);
+        self.config = config;
+        Ok(self)
+    }
+
+    /// Задаёт CA клиентских сертификатов.
+    /// Если режим ещё не выбран, включается [`ClientAuth::Optional`].
+    pub fn with_client_ca(self, ca_pem: &[u8]) -> Result<Self, TlsError> {
+        let mode = match self.state.client_auth {
+            ClientAuth::None => ClientAuth::Optional,
+            mode => mode,
+        };
+        self.with_client_auth(ca_pem, mode)
+    }
+
+    /// Переключает режим между [`ClientAuth::Optional`] и [`ClientAuth::Required`].
+    /// Требует, чтобы CA уже был задан через [`Self::with_client_ca`] или [`Self::with_client_auth`].
+    pub fn require_client_cert(mut self, required: bool) -> Result<Self, TlsError> {
+        let roots =
+            self.state.client_ca.clone().ok_or_else(|| {
+                TlsError::InvalidClientCa("корневой CA клиента не задан".to_owned())
+            })?;
+        let mode = if required {
+            ClientAuth::Required
+        } else {
+            ClientAuth::Optional
+        };
+        let state = self.state.clone_with_client_auth(roots, mode);
+        let config = state.build()?;
+        self.state = Arc::new(state);
+        self.config = config;
+        Ok(self)
+    }
+
     pub fn accept(&self) -> Result<TlsSession, TlsError> {
-        Ok(TlsSession::new(ServerConnection::new(self.config.clone())?))
+        Ok(TlsSession::from_connection(
+            ServerConnection::new(self.config.clone())?,
+            self.state.client_auth,
+        ))
     }
 
     pub fn config(&self) -> &Arc<ServerConfig> {
@@ -139,10 +282,34 @@ impl TlsAcceptor {
     }
 }
 
+fn load_client_ca(ca_pem: &[u8]) -> Result<RootCertStore, TlsError> {
+    let certificates = rustls_pemfile::certs(&mut Cursor::new(ca_pem))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| TlsError::InvalidClientCa(error.to_string()))?;
+    if certificates.is_empty() {
+        return Err(TlsError::InvalidClientCa(
+            "в PEM нет CA сертификатов".to_owned(),
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    for certificate in certificates {
+        roots
+            .add(certificate)
+            .map_err(|error| TlsError::InvalidClientCa(error.to_string()))?;
+    }
+    if roots.is_empty() {
+        return Err(TlsError::InvalidClientCa(
+            "не удалось разобрать CA сертификаты".to_owned(),
+        ));
+    }
+    Ok(roots)
+}
+
 pub struct TlsSession {
     connection: ServerConnection,
     output: Vec<u8>,
     peer_closed: bool,
+    client_auth: ClientAuth,
 }
 
 impl fmt::Debug for TlsSession {
@@ -151,16 +318,22 @@ impl fmt::Debug for TlsSession {
             .debug_struct("TlsSession")
             .field("handshaking", &self.connection.is_handshaking())
             .field("peer_closed", &self.peer_closed)
+            .field("client_auth", &self.client_auth)
             .finish()
     }
 }
 
 impl TlsSession {
     pub fn new(connection: ServerConnection) -> Self {
+        Self::from_connection(connection, ClientAuth::None)
+    }
+
+    fn from_connection(connection: ServerConnection, client_auth: ClientAuth) -> Self {
         Self {
             connection,
             output: Vec::new(),
             peer_closed: false,
+            client_auth,
         }
     }
 
@@ -171,9 +344,16 @@ impl TlsSession {
             if read == 0 {
                 break;
             }
-            let state = self.connection.process_new_packets()?;
-            self.peer_closed |= state.peer_has_closed();
-            self.pump()?;
+            match self.connection.process_new_packets() {
+                Ok(state) => {
+                    self.peer_closed |= state.peer_has_closed();
+                    self.pump()?;
+                }
+                Err(error) => {
+                    let _ = self.pump();
+                    return Err(map_peer_error(error));
+                }
+            }
         }
         Ok(())
     }
@@ -225,6 +405,30 @@ impl TlsSession {
         self.connection.server_name()
     }
 
+    pub fn client_auth_mode(&self) -> ClientAuth {
+        self.client_auth
+    }
+
+    /// Полная цепочка клиентских сертификатов, если клиент их прислал.
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        self.connection.peer_certificates()
+    }
+
+    /// DER листового клиентского сертификата.
+    pub fn peer_certificate_der(&self) -> Option<&[u8]> {
+        self.connection
+            .peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .map(|certificate| certificate.as_ref())
+    }
+
+    /// `true`, если клиент прислал сертификат, успешно проверенный rustls.
+    pub fn peer_verified(&self) -> bool {
+        self.connection
+            .peer_certificates()
+            .is_some_and(|certificates| !certificates.is_empty())
+    }
+
     pub fn peer_has_closed(&self) -> bool {
         self.peer_closed
     }
@@ -240,7 +444,7 @@ impl TlsSession {
     }
 }
 
-struct ClientAuth {
+struct ClientCredentials {
     certificates: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 }
@@ -248,7 +452,7 @@ struct ClientAuth {
 pub struct TlsConnector {
     roots: Option<RootCertStore>,
     alpn: Vec<Vec<u8>>,
-    client_auth: Option<ClientAuth>,
+    client_auth: Option<ClientCredentials>,
 }
 
 impl fmt::Debug for TlsConnector {
@@ -330,7 +534,7 @@ impl TlsConnector {
         }
         let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem))?
             .ok_or(TlsError::NoPrivateKey)?;
-        self.client_auth = Some(ClientAuth { certificates, key });
+        self.client_auth = Some(ClientCredentials { certificates, key });
         Ok(self)
     }
 
@@ -577,6 +781,16 @@ impl TlsClientSession {
         }
         self.protocol = self.connection.protocol_version();
         self.cipher_suite = self.connection.negotiated_cipher_suite();
+    }
+}
+
+fn map_peer_error(error: rustls::Error) -> TlsError {
+    match error {
+        rustls::Error::NoCertificatesPresented => TlsError::ClientCertificateRequired,
+        rustls::Error::InvalidCertificate(reason) => {
+            TlsError::ClientCertificate(reason.to_string())
+        }
+        other => TlsError::Rustls(other),
     }
 }
 
