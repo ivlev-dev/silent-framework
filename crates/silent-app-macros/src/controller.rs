@@ -233,11 +233,19 @@ fn analyze_arguments(method: &ImplItemFn) -> syn::Result<(Vec<Argument>, Receive
 }
 
 fn build_ws_route(route: &RouteMethod, self_ty: &Type, prefix: &str) -> syn::Result<TokenStream2> {
+    let (typed_arguments, receiver) = analyze_arguments(&route.method)?;
+    if typed_arguments
+        .iter()
+        .any(|argument| type_head(&argument.ty).is_some_and(|head| head == "Message"))
+        || returns_option_message(&route.method.sig.output)
+    {
+        return build_ws_message_route(route, self_ty, prefix, &typed_arguments, receiver);
+    }
+
     let method_name = &route.method.sig.ident;
     let full_path = join_route_path(prefix, &route.path.value());
     let route_path = LitStr::new(&full_path, route.path.span());
     let param_names = path_param_names(&full_path);
-    let (typed_arguments, receiver) = analyze_arguments(&route.method)?;
 
     let mut bindings = Vec::new();
     let mut call_arguments = Vec::new();
@@ -291,6 +299,151 @@ fn build_ws_route(route: &RouteMethod, self_ty: &Type, prefix: &str) -> syn::Res
     Ok(quote! {
         let app = app.get(#route_path, #invoke);
     })
+}
+
+fn build_ws_message_route(
+    route: &RouteMethod,
+    self_ty: &Type,
+    prefix: &str,
+    typed_arguments: &[Argument],
+    receiver: Receiver,
+) -> syn::Result<TokenStream2> {
+    let method_name = &route.method.sig.ident;
+    let full_path = join_route_path(prefix, &route.path.value());
+    let route_path = LitStr::new(&full_path, route.path.span());
+    let param_names = path_param_names(&full_path);
+
+    if !returns_option_message(&route.method.sig.output) {
+        return Err(syn::Error::new_spanned(
+            &route.method.sig.output,
+            "#[ws] с аргументом Message должен возвращать Option<Message>",
+        ));
+    }
+
+    let mut bindings = Vec::new();
+    let mut call_arguments = Vec::new();
+    let mut message_pattern: Option<Pat> = None;
+    for argument in typed_arguments {
+        if type_head(&argument.ty).is_some_and(|head| head == "Message") {
+            if message_pattern.is_some() {
+                return Err(syn::Error::new(
+                    argument.span,
+                    "допустим только один аргумент Message",
+                ));
+            }
+            let Pat::Ident(_) = &argument.pat else {
+                return Err(syn::Error::new(
+                    argument.span,
+                    "аргумент Message должен быть простым именем",
+                ));
+            };
+            let Some(expression) = pat_expression(&argument.pat) else {
+                return Err(syn::Error::new(
+                    argument.span,
+                    "неподдерживаемый шаблон Message",
+                ));
+            };
+            message_pattern = Some(argument.pat.clone());
+            call_arguments.push(expression);
+            continue;
+        }
+        bindings.push(build_binding(argument, &param_names)?);
+        let Some(expression) = pat_expression(&argument.pat) else {
+            return Err(syn::Error::new(
+                argument.span,
+                "неподдерживаемый шаблон аргумента, используйте имя или Path(value)/State(value)/Auth(value)",
+            ));
+        };
+        call_arguments.push(expression);
+    }
+
+    let Some(message_pattern) = message_pattern else {
+        return Err(syn::Error::new(
+            route.method.sig.ident.span(),
+            "не найден аргумент Message",
+        ));
+    };
+
+    let invocation = match receiver {
+        Receiver::RefSelf => quote!(__this.#method_name(#(#call_arguments),*)),
+        Receiver::Static => quote!(#self_ty::#method_name(#(#call_arguments),*)),
+    };
+    let invocation = if route.method.sig.asyncness.is_some() {
+        quote!((#invocation).await)
+    } else {
+        invocation
+    };
+
+    let handler = match receiver {
+        Receiver::RefSelf => quote! {
+            move |__message: ::silent_app::Message| {
+                let __ctx = __ctx.clone();
+                let __this = ::std::sync::Arc::clone(&__this);
+                async move {
+                    let __result = async move {
+                        #(#bindings)*
+                        let #message_pattern = __message;
+                        ::core::result::Result::<_, ::silent_app::AppError>::Ok(#invocation)
+                    }
+                    .await;
+                    __result.ok().flatten()
+                }
+            }
+        },
+        Receiver::Static => quote! {
+            move |__message: ::silent_app::Message| {
+                let __ctx = __ctx.clone();
+                async move {
+                    let __result = async move {
+                        #(#bindings)*
+                        let #message_pattern = __message;
+                        ::core::result::Result::<_, ::silent_app::AppError>::Ok(#invocation)
+                    }
+                    .await;
+                    __result.ok().flatten()
+                }
+            }
+        },
+    };
+
+    let invoke = match receiver {
+        Receiver::RefSelf => quote! {{
+            let __this = ::std::sync::Arc::clone(&__this);
+            move |__ctx: ::silent_app::RequestContext| {
+                let __this = ::std::sync::Arc::clone(&__this);
+                async move {
+                    let __handler = #handler;
+                    ::core::result::Result::<_, ::silent_app::AppError>::Ok(
+                        ::silent_app::WebSocket::new_async(__handler)
+                    )
+                }
+            }
+        }},
+        Receiver::Static => quote! {{
+            move |__ctx: ::silent_app::RequestContext| {
+                async move {
+                    let __handler = #handler;
+                    ::core::result::Result::<_, ::silent_app::AppError>::Ok(
+                        ::silent_app::WebSocket::new_async(__handler)
+                    )
+                }
+            }
+        }},
+    };
+
+    Ok(quote! {
+        let app = app.get(#route_path, #invoke);
+    })
+}
+
+fn returns_option_message(output: &ReturnType) -> bool {
+    let ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    type_head(ty).is_some_and(|head| head == "Option")
+        && single_generic_type(ty)
+            .and_then(type_head)
+            .is_some_and(|head| head == "Message")
 }
 
 fn returns_result(output: &ReturnType) -> bool {

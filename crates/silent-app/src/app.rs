@@ -259,6 +259,30 @@ impl App {
         })
     }
 
+    pub fn ws_async<H, Fut>(self, path: &str, handler: H) -> Self
+    where
+        H: Fn(Message) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Message>> + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.ws_register(path, move |_ctx| {
+            let handler = Arc::clone(&handler);
+            WebSocket::new_async(move |message| (*handler)(message))
+        })
+    }
+
+    pub fn ws_async_ctx<H, Fut>(self, path: &str, handler: H) -> Self
+    where
+        H: Fn(&RequestContext, Message) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Message>> + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.ws_register(path, move |ctx| {
+            let handler = Arc::clone(&handler);
+            WebSocket::with_async_context(ctx, move |context, message| (*handler)(context, message))
+        })
+    }
+
     pub fn ws_ctx<H>(self, path: &str, handler: H) -> Self
     where
         H: Fn(&RequestContext, Message) -> Option<Message> + Send + Sync + 'static,

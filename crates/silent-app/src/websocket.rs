@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use silent_http::StatusCode;
@@ -30,6 +32,41 @@ impl WebSocketService for ContextService {
     }
 }
 
+struct AsyncMessageService<H> {
+    handler: H,
+}
+
+impl<H, Fut> WebSocketService for AsyncMessageService<H>
+where
+    H: Fn(Message) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<Message>> + 'static,
+{
+    fn on_message_async(
+        &self,
+        message: Message,
+    ) -> Pin<Box<dyn Future<Output = Option<Message>> + '_>> {
+        Box::pin((self.handler)(message))
+    }
+}
+
+struct AsyncContextService<H> {
+    context: RequestContext,
+    handler: H,
+}
+
+impl<H, Fut> WebSocketService for AsyncContextService<H>
+where
+    H: Fn(&RequestContext, Message) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<Message>> + 'static,
+{
+    fn on_message_async(
+        &self,
+        message: Message,
+    ) -> Pin<Box<dyn Future<Output = Option<Message>> + '_>> {
+        Box::pin((self.handler)(&self.context, message))
+    }
+}
+
 #[derive(Clone)]
 pub struct WebSocket {
     config: WebSocketConfig,
@@ -53,6 +90,25 @@ impl WebSocket {
             handler: Arc::new(MessageService {
                 handler: Arc::new(handler),
             }),
+        }
+    }
+
+    pub fn new_async<H, Fut>(handler: H) -> Self
+    where
+        H: Fn(Message) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Message>> + 'static,
+    {
+        Self::with_async_config(WebSocketConfig::default(), handler)
+    }
+
+    pub fn with_async_config<H, Fut>(config: WebSocketConfig, handler: H) -> Self
+    where
+        H: Fn(Message) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Message>> + 'static,
+    {
+        Self {
+            config,
+            handler: Arc::new(AsyncMessageService { handler }),
         }
     }
 
@@ -88,6 +144,29 @@ impl WebSocket {
                 context,
                 handler: Arc::new(handler),
             }),
+        }
+    }
+
+    pub fn with_async_context<H, Fut>(context: RequestContext, handler: H) -> Self
+    where
+        H: Fn(&RequestContext, Message) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Message>> + 'static,
+    {
+        Self::with_async_context_config(WebSocketConfig::default(), context, handler)
+    }
+
+    pub fn with_async_context_config<H, Fut>(
+        config: WebSocketConfig,
+        context: RequestContext,
+        handler: H,
+    ) -> Self
+    where
+        H: Fn(&RequestContext, Message) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Message>> + 'static,
+    {
+        Self {
+            config,
+            handler: Arc::new(AsyncContextService { context, handler }),
         }
     }
 

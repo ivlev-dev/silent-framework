@@ -26,7 +26,10 @@ pub use shutdown::{
 pub use silent_quic::EcnConfig;
 pub use silent_ws::{CloseFrame, Message, WsConfig};
 pub use transport::{TcpTransport, TlsStream, Transport};
-pub use websocket::{EchoService, WebSocketService};
+pub use websocket::{
+    EchoService, WebSocketService, DEFAULT_MAX_MESSAGES_PER_EVENT,
+    DEFAULT_MAX_RESPONSE_BYTES_PER_EVENT,
+};
 pub use webtransport::{
     OriginPolicy, StreamReset, WebTransportConfig, WebTransportEcho, WebTransportLimits,
     WebTransportService,
