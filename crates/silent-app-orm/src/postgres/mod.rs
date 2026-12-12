@@ -26,7 +26,10 @@ pub use binary::{
 };
 pub use client::{CancelToken, PgClient};
 pub use config::{PgConfig, SslMode};
-pub use copy::{CopyIn, CopyOut};
+pub use copy::{
+    CopyIn, CopyInBinary, CopyOut, CopyOutBinary, COPY_BINARY_SIGNATURE,
+    DEFAULT_MAX_COPY_BUFFER_BYTES, DEFAULT_MAX_COPY_ROW_BYTES, MAX_COPY_FIELDS,
+};
 pub use error::{PgError, PgServerError, SqlState};
 pub use message::{
     CopyDirection, FieldDescription, Notification, PgRow, PgValue, QueryResult, TxStatus,

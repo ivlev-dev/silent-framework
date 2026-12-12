@@ -7,7 +7,7 @@ use silent_io::{Shutdown, TcpStream};
 use crate::postgres::auth::{md5_password, ScramClient};
 use crate::postgres::codec;
 use crate::postgres::config::{PgConfig, SslMode};
-use crate::postgres::copy::{CopyIn, CopyOut};
+use crate::postgres::copy::{binary_header, CopyIn, CopyInBinary, CopyOut, CopyOutBinary};
 use crate::postgres::error::{PgError, PgServerError, SqlState};
 use crate::postgres::message::{
     self, AuthenticationRequest, BackendMessage, CopyDirection, Notification, PgValue, QueryResult,
@@ -379,13 +379,26 @@ impl PgClient {
     }
 
     pub async fn copy_in(&mut self, sql: &str) -> Result<CopyIn<'_>, PgError> {
-        self.begin_copy_in(sql).await?;
+        self.begin_copy_in(sql, false).await?;
         Ok(CopyIn::new(self))
     }
 
+    /// Открывает `COPY ... FROM STDIN WITH (FORMAT binary)`. Заголовок формата
+    /// отправляется сразу после `CopyInResponse`.
+    pub async fn copy_in_binary(&mut self, sql: &str) -> Result<CopyInBinary<'_>, PgError> {
+        self.begin_copy_in(sql, true).await?;
+        Ok(CopyInBinary::new(self))
+    }
+
     pub async fn copy_out(&mut self, sql: &str) -> Result<CopyOut<'_>, PgError> {
-        self.begin_copy_out(sql).await?;
+        self.begin_copy_out(sql, false).await?;
         Ok(CopyOut::new(self))
+    }
+
+    /// Открывает `COPY ... TO STDOUT (FORMAT binary)` и проверяет заголовок.
+    pub async fn copy_out_binary(&mut self, sql: &str) -> Result<CopyOutBinary<'_>, PgError> {
+        self.begin_copy_out(sql, true).await?;
+        CopyOutBinary::start(self).await
     }
 
     /// Возвращает соединение в рабочее состояние после незавершённой COPY.
@@ -587,7 +600,7 @@ impl PgClient {
         Ok(())
     }
 
-    async fn begin_copy_in(&mut self, sql: &str) -> Result<(), PgError> {
+    async fn begin_copy_in(&mut self, sql: &str, binary: bool) -> Result<(), PgError> {
         self.ready_for_command().await?;
         self.send(&message::simple_query(sql)?).await?;
         loop {
@@ -597,14 +610,27 @@ impl PgClient {
                     format,
                     ..
                 } => {
-                    self.copy_state = CopyState::In;
-                    if format != 0 {
-                        let _ = self
-                            .send(&message::copy_fail("binary COPY не поддерживается")?)
-                            .await;
+                    let expected = if binary { 1 } else { 0 };
+                    if format != expected {
+                        self.copy_state = CopyState::In;
+                        let reason = if binary {
+                            "SQL не задаёт FORMAT binary"
+                        } else {
+                            "binary COPY не поддерживается"
+                        };
+                        let _ = self.send(&message::copy_fail(reason)?).await;
                         let _ = self.drain_until_ready().await;
                         self.copy_state = CopyState::None;
-                        return Err(PgError::Unsupported("binary COPY FROM STDIN"));
+                        return Err(if binary {
+                            PgError::Config("COPY FROM STDIN указан без FORMAT binary")
+                        } else {
+                            PgError::Unsupported("binary COPY FROM STDIN")
+                        });
+                    }
+                    self.copy_state = CopyState::In;
+                    if binary {
+                        let header = binary_header();
+                        self.send(&message::copy_data(&header)).await?;
                     }
                     return Ok(());
                 }
@@ -709,7 +735,7 @@ impl PgClient {
         Ok(())
     }
 
-    async fn begin_copy_out(&mut self, sql: &str) -> Result<(), PgError> {
+    async fn begin_copy_out(&mut self, sql: &str, binary: bool) -> Result<(), PgError> {
         self.ready_for_command().await?;
         self.send(&message::simple_query(sql)?).await?;
         loop {
@@ -719,12 +745,17 @@ impl PgClient {
                     format,
                     ..
                 } => {
-                    self.copy_state = CopyState::Out;
-                    if format != 0 {
+                    let expected = if binary { 1 } else { 0 };
+                    if format != expected {
                         let _ = self.drain_until_ready().await;
                         self.copy_state = CopyState::None;
-                        return Err(PgError::Unsupported("binary COPY TO STDOUT"));
+                        return Err(if binary {
+                            PgError::Config("COPY TO STDOUT указан без FORMAT binary")
+                        } else {
+                            PgError::Unsupported("binary COPY TO STDOUT")
+                        });
                     }
+                    self.copy_state = CopyState::Out;
                     return Ok(());
                 }
                 BackendMessage::CopyResponse { direction, .. } => {
@@ -1054,6 +1085,10 @@ impl PgClient {
 
     pub fn is_portal_active(&self) -> bool {
         self.portal_active
+    }
+
+    pub(crate) fn is_copy_active(&self) -> bool {
+        self.copy_state != CopyState::None
     }
 
     async fn read_message_retained(&mut self) -> Result<BackendMessage, PgError> {

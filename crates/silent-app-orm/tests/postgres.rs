@@ -9,7 +9,8 @@ use ring::digest;
 use ring::hmac;
 use silent_app_orm::postgres::{
     Migration, MigrationRunner, PgClient, PgConfig, PgEntity, PgError, PgParam, PgPool,
-    PgRepository, PgRow, PgType, PgValue, SqlState, SslMode, MAX_NOTIFICATION_PAYLOAD,
+    PgRepository, PgRow, PgType, PgValue, SqlState, SslMode, COPY_BINARY_SIGNATURE,
+    MAX_COPY_FIELDS, MAX_NOTIFICATION_PAYLOAD,
 };
 use silent_app_orm::{Entity, Query};
 use silent_io::Runtime;
@@ -3471,6 +3472,986 @@ fn integration_binary_arrays_and_json() {
                 nested.get_binary_array_i32(0)?,
                 Some(vec![Some(1), Some(2), Some(3), Some(4)])
             );
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn copy_binary_header() -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&COPY_BINARY_SIGNATURE);
+    data.extend_from_slice(&0i32.to_be_bytes());
+    data.extend_from_slice(&0i32.to_be_bytes());
+    data
+}
+
+fn copy_binary_row(fields: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&(fields.len() as i16).to_be_bytes());
+    for field in fields {
+        match field {
+            Some(value) => {
+                data.extend_from_slice(&(value.len() as i32).to_be_bytes());
+                data.extend_from_slice(value);
+            }
+            None => data.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
+    }
+    data
+}
+
+#[test]
+fn copy_in_binary_sends_header_rows_and_trailer() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users FROM STDIN WITH (FORMAT binary)"
+        );
+        send_copy(stream, b'G', 1, 2);
+
+        let (tag, header) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        assert_eq!(header, copy_binary_header());
+
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let mut expected = copy_binary_row(&[Some(&7i32.to_be_bytes()), Some(b"alice")]);
+        expected.extend_from_slice(&copy_binary_row(&[None, Some(b"bob")]));
+        expected.extend_from_slice(&(-1i16).to_be_bytes());
+        assert_eq!(body, expected);
+
+        let (tag, empty) = read_frontend(stream);
+        assert_eq!(tag, b'c');
+        assert!(empty.is_empty());
+        send_command(stream, "COPY 2", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_in_binary("COPY users FROM STDIN WITH (FORMAT binary)")
+                .await?;
+            copy.write_row(&[Some(&7i32.to_be_bytes()), Some(b"alice")])
+                .await?;
+            copy.write_row(&[None, Some(b"bob")]).await?;
+            assert_eq!(copy.rows_written(), 2);
+            assert_eq!(copy.finish().await?, 2);
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_binary_encodes_typed_values_and_params() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY typed FROM STDIN WITH (FORMAT binary)"
+        );
+        send_copy(stream, b'G', 1, 9);
+        let (tag, header) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        assert_eq!(header, copy_binary_header());
+
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let mut expected = copy_binary_row(&[
+            Some(&7i64.to_be_bytes()),
+            Some(b"hi"),
+            Some(&[1]),
+            Some(&[0xde, 0xad]),
+            None,
+        ]);
+        expected.extend_from_slice(&copy_binary_row(&[
+            Some(&(-2i16).to_be_bytes()),
+            Some(&7i32.to_be_bytes()),
+            Some(&(-3i64).to_be_bytes()),
+            Some(&1.5f32.to_be_bytes()),
+            Some(&(-2.25f64).to_be_bytes()),
+            Some(&[1]),
+            Some(b"hi"),
+            Some(&[0xaa]),
+            None,
+        ]));
+        expected.extend_from_slice(&(-1i16).to_be_bytes());
+        assert_eq!(body, expected);
+
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'c');
+        send_command(stream, "COPY 2", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_in_binary("COPY typed FROM STDIN WITH (FORMAT binary)")
+                .await?;
+            copy.write_row_values(&[
+                PgValue::Int(7),
+                PgValue::Text("hi".to_owned()),
+                PgValue::Bool(true),
+                PgValue::Bytes(vec![0xde, 0xad]),
+                PgValue::Null,
+            ])
+            .await?;
+            copy.write_row_params(&[
+                PgParam::i16(-2),
+                PgParam::i32(7),
+                PgParam::i64(-3),
+                PgParam::f32(1.5),
+                PgParam::f64(-2.25),
+                PgParam::bool(true),
+                PgParam::text("hi"),
+                PgParam::bytea([0xaa]),
+                PgParam::null(23),
+            ])
+            .await?;
+            assert_eq!(copy.finish().await?, 2);
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_binary_requires_binary_format() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users FROM STDIN WITH (FORMAT binary)"
+        );
+        send_copy(stream, b'G', 0, 1);
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'f');
+        let mut reader = BodyReader::new(&body);
+        assert!(!reader.cstr().is_empty());
+        send(
+            stream,
+            b'E',
+            &server_error("57014", "COPY from stdin failed"),
+        );
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client
+                .copy_in_binary("COPY users FROM STDIN WITH (FORMAT binary)")
+                .await;
+            assert!(matches!(error, Err(PgError::Config(_))));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_binary_abort_sends_copy_fail() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users FROM STDIN WITH (FORMAT binary)"
+        );
+        send_copy(stream, b'G', 1, 1);
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let (tag, body) = read_frontend(stream);
+        assert_eq!(tag, b'f');
+        let mut reader = BodyReader::new(&body);
+        assert!(!reader.cstr().is_empty());
+        send(
+            stream,
+            b'E',
+            &server_error("57014", "COPY from stdin failed"),
+        );
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_in_binary("COPY users FROM STDIN WITH (FORMAT binary)")
+                .await?;
+            copy.write_row(&[Some(b"x")]).await?;
+            copy.abort().await?;
+            assert_eq!(client.transaction_status(), Default::default());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_binary_server_error_keeps_connection_usable() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users FROM STDIN WITH (FORMAT binary)"
+        );
+        send_copy(stream, b'G', 1, 1);
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'c');
+        send(stream, b'E', &server_error("22P02", "invalid input syntax"));
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_in_binary("COPY users FROM STDIN WITH (FORMAT binary)")
+                .await?;
+            copy.write_row(&[Some(b"bad")]).await?;
+            match copy.finish().await {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::parse(b"22P02").unwrap_or_default());
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_binary_rejects_oversized_row_before_sending() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users FROM STDIN WITH (FORMAT binary)"
+        );
+        send_copy(stream, b'G', 1, 2);
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'f');
+        send(
+            stream,
+            b'E',
+            &server_error("57014", "COPY from stdin failed"),
+        );
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_in_binary("COPY users FROM STDIN WITH (FORMAT binary)")
+                .await?
+                .with_max_row_bytes(8);
+            assert!(matches!(
+                copy.write_row(&[Some(&7i32.to_be_bytes()), Some(b"abc")])
+                    .await,
+                Err(PgError::Conversion(_))
+            ));
+            copy.abort().await?;
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_in_binary_rejects_too_many_fields() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users FROM STDIN WITH (FORMAT binary)"
+        );
+        send_copy(stream, b'G', 1, 1);
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'd');
+        let (tag, _) = read_frontend(stream);
+        assert_eq!(tag, b'f');
+        send(
+            stream,
+            b'E',
+            &server_error("57014", "COPY from stdin failed"),
+        );
+        send_ready(stream, b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_in_binary("COPY users FROM STDIN WITH (FORMAT binary)")
+                .await?;
+            let fields = vec![None; MAX_COPY_FIELDS + 1];
+            assert!(matches!(
+                copy.write_row(&fields).await,
+                Err(PgError::Config(_))
+            ));
+            copy.abort().await?;
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn sample_copy_out_data() -> Vec<u8> {
+    let mut data = copy_binary_header();
+    data.extend_from_slice(&copy_binary_row(&[
+        Some(&7i32.to_be_bytes()),
+        Some(b"alice"),
+        Some(&[1]),
+        Some(&[0xde, 0xad]),
+        None,
+    ]));
+    data.extend_from_slice(&copy_binary_row(&[
+        Some(&8i32.to_be_bytes()),
+        None,
+        Some(&[0]),
+        None,
+        Some(&(-9i32).to_be_bytes()),
+    ]));
+    data.extend_from_slice(&(-1i16).to_be_bytes());
+    data
+}
+
+#[test]
+fn copy_out_binary_reads_header_rows_and_trailer() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 5);
+        send(stream, b'd', &sample_copy_out_data());
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 2", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await?;
+            let first = copy
+                .next_row()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первой строки"))?;
+            assert_eq!(first.len(), 5);
+            assert_eq!(first[0], Some(7i32.to_be_bytes().to_vec()));
+            assert_eq!(first[1], Some(b"alice".to_vec()));
+            assert_eq!(first[2], Some(vec![1]));
+            assert_eq!(first[3], Some(vec![0xde, 0xad]));
+            assert_eq!(first[4], None);
+            let second = copy
+                .next_row()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет второй строки"))?;
+            assert_eq!(second[0], Some(8i32.to_be_bytes().to_vec()));
+            assert_eq!(second[1], None);
+            assert_eq!(second[2], Some(vec![0]));
+            assert_eq!(second[3], None);
+            assert_eq!(second[4], Some((-9i32).to_be_bytes().to_vec()));
+            assert!(copy.next_row().await?.is_none());
+            assert_eq!(copy.rows_read(), 2);
+            assert!(copy.is_finished());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_binary_reads_rows_split_across_chunks() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 5);
+        let data = sample_copy_out_data();
+        send(stream, b'd', &data[..7]);
+        send(stream, b'd', &data[7..30]);
+        send(stream, b'd', &data[30..]);
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 2", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await?;
+            let first = copy
+                .next_row()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первой строки"))?;
+            assert_eq!(first[1], Some(b"alice".to_vec()));
+            let second = copy
+                .next_row()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет второй строки"))?;
+            assert_eq!(second[4], Some((-9i32).to_be_bytes().to_vec()));
+            assert!(copy.next_row().await?.is_none());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_binary_decodes_configured_types_and_raw_fallback() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 5);
+        send(stream, b'd', &sample_copy_out_data());
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 2", b'I');
+
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 5);
+        send(stream, b'd', &sample_copy_out_data());
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 2", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await?
+                .with_column_types(&[
+                    PgType::Int4,
+                    PgType::Text,
+                    PgType::Bool,
+                    PgType::Bytea,
+                    PgType::Int4,
+                ]);
+            let first = copy
+                .next_values()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет первой строки"))?;
+            assert_eq!(
+                first,
+                vec![
+                    PgValue::Int(7),
+                    PgValue::Text("alice".to_owned()),
+                    PgValue::Bool(true),
+                    PgValue::Bytes(vec![0xde, 0xad]),
+                    PgValue::Null,
+                ]
+            );
+            let second = copy
+                .next_values()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет второй строки"))?;
+            assert_eq!(second[0], PgValue::Int(8));
+            assert_eq!(second[1], PgValue::Null);
+            assert_eq!(second[2], PgValue::Bool(false));
+            assert_eq!(second[3], PgValue::Null);
+            assert_eq!(second[4], PgValue::Int(-9));
+            assert!(copy.next_values().await?.is_none());
+
+            let mut raw = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await?;
+            let row = raw
+                .next_values()
+                .await?
+                .ok_or_else(|| PgError::Conversion("нет строки"))?;
+            assert_eq!(row[0], PgValue::Bytes(7i32.to_be_bytes().to_vec()));
+            assert_eq!(row[1], PgValue::Bytes(b"alice".to_vec()));
+            assert_eq!(row[4], PgValue::Null);
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+fn send_broken_header(stream: &mut StdStream, data: &[u8]) {
+    send_copy(stream, b'H', 1, 1);
+    send(stream, b'd', data);
+    send(stream, b'c', &[]);
+    send_command(stream, "COPY 0", b'I');
+    assert_eq!(expect_simple(stream), "SELECT 1");
+    send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+    let _ = stream.read(&mut [0u8; 1]);
+}
+
+#[test]
+fn copy_out_binary_rejects_bad_signature() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        let mut data = vec![b'X'; 11];
+        data.extend_from_slice(&0i32.to_be_bytes());
+        data.extend_from_slice(&0i32.to_be_bytes());
+        send_broken_header(stream, &data);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await;
+            assert!(matches!(error, Err(PgError::Protocol(_))));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_binary_rejects_bad_flags() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        let mut data = Vec::new();
+        data.extend_from_slice(&COPY_BINARY_SIGNATURE);
+        data.extend_from_slice(&1i32.to_be_bytes());
+        data.extend_from_slice(&0i32.to_be_bytes());
+        send_broken_header(stream, &data);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await;
+            assert!(matches!(error, Err(PgError::Protocol(_))));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_binary_reports_truncated_row_and_keeps_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 2);
+        let mut data = copy_binary_header();
+        data.extend_from_slice(&2i16.to_be_bytes());
+        data.extend_from_slice(&4i32.to_be_bytes());
+        data.extend_from_slice(&7i32.to_be_bytes());
+        send(stream, b'd', &data);
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 1", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await?;
+            assert!(matches!(copy.next_row().await, Err(PgError::Protocol(_))));
+            assert!(copy.is_finished());
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_binary_rejects_oversized_field() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 1);
+        let mut data = copy_binary_header();
+        data.extend_from_slice(&1i16.to_be_bytes());
+        data.extend_from_slice(&64i32.to_be_bytes());
+        data.extend_from_slice(&[b'x'; 64]);
+        data.extend_from_slice(&(-1i16).to_be_bytes());
+        send(stream, b'd', &data);
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 1", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut copy = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await?
+                .with_max_row_bytes(16);
+            assert!(matches!(copy.next_row().await, Err(PgError::Conversion(_))));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_binary_reports_server_error_and_keeps_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 1);
+        send(stream, b'E', &server_error("42501", "permission denied"));
+        send_ready(stream, b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            match client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await
+            {
+                Err(PgError::Server(server)) => {
+                    assert_eq!(server.code, SqlState::parse(b"42501").unwrap_or_default());
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn copy_out_binary_reports_truncation_before_header() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "COPY users TO STDOUT (FORMAT binary)"
+        );
+        send_copy(stream, b'H', 1, 1);
+        send(stream, b'c', &[]);
+        send_command(stream, "COPY 0", b'I');
+
+        assert_eq!(expect_simple(stream), "SELECT 1");
+        send_rows(stream, &[("value", 23)], &[vec![Some("1")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let error = client
+                .copy_out_binary("COPY users TO STDOUT (FORMAT binary)")
+                .await;
+            assert!(matches!(error, Err(PgError::Protocol(_))));
+            assert!(client.simple_query("SELECT 1").await.is_ok());
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+async fn binary_copy_prepare(client: &mut PgClient) -> Result<(), PgError> {
+    client
+        .simple_query("DROP TABLE IF EXISTS silent_binary_copy")
+        .await?;
+    client
+        .simple_query(
+            "CREATE TABLE silent_binary_copy (id int4, name text, active bool, payload bytea)",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn binary_copy_insert(client: &mut PgClient) -> Result<(), PgError> {
+    let mut copy = client
+        .copy_in_binary("COPY silent_binary_copy FROM STDIN WITH (FORMAT binary)")
+        .await?;
+    copy.write_row_params(&[
+        PgParam::i32(1),
+        PgParam::text("alice"),
+        PgParam::bool(true),
+        PgParam::bytea([0xde, 0xad, 0xbe, 0xef]),
+    ])
+    .await?;
+    copy.write_row_params(&[
+        PgParam::i32(2),
+        PgParam::null(25),
+        PgParam::bool(false),
+        PgParam::null(17),
+    ])
+    .await?;
+    copy.write_row_params(&[
+        PgParam::i32(3),
+        PgParam::text("carol"),
+        PgParam::bool(true),
+        PgParam::bytea([0x00, 0xff]),
+    ])
+    .await?;
+    assert_eq!(copy.finish().await?, 3);
+    let count = client
+        .simple_query("SELECT count(*) FROM silent_binary_copy")
+        .await?
+        .rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| PgError::Conversion("нет строки"))?;
+    assert_eq!(count.get_i32(0)?, Some(3));
+    Ok(())
+}
+
+async fn binary_copy_read_raw(client: &mut PgClient) -> Result<(), PgError> {
+    let mut out = client
+        .copy_out_binary(
+            "COPY (SELECT id, name, active, payload FROM silent_binary_copy ORDER BY id) \
+             TO STDOUT (FORMAT binary)",
+        )
+        .await?;
+    let first = out
+        .next_row()
+        .await?
+        .ok_or_else(|| PgError::Conversion("нет строки"))?;
+    assert_eq!(first.len(), 4);
+    assert_eq!(first[0].as_deref(), Some(&1i32.to_be_bytes()[..]));
+    assert_eq!(first[1].as_deref(), Some(b"alice".as_slice()));
+    assert_eq!(first[2].as_deref(), Some(&[1u8][..]));
+    assert_eq!(first[3].as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
+    let second = out
+        .next_row()
+        .await?
+        .ok_or_else(|| PgError::Conversion("нет строки"))?;
+    assert_eq!(second[0].as_deref(), Some(&2i32.to_be_bytes()[..]));
+    assert_eq!(second[1], None);
+    assert_eq!(second[2].as_deref(), Some(&[0u8][..]));
+    assert_eq!(second[3], None);
+    let third = out
+        .next_row()
+        .await?
+        .ok_or_else(|| PgError::Conversion("нет строки"))?;
+    assert_eq!(third[0].as_deref(), Some(&3i32.to_be_bytes()[..]));
+    assert_eq!(third[1].as_deref(), Some(b"carol".as_slice()));
+    assert_eq!(third[3].as_deref(), Some(&[0x00, 0xff][..]));
+    assert!(out.next_row().await?.is_none());
+    assert_eq!(out.rows_read(), 3);
+    Ok(())
+}
+
+async fn binary_copy_read_decoded(client: &mut PgClient) -> Result<(), PgError> {
+    let mut decoded = client
+        .copy_out_binary(
+            "COPY (SELECT id, name, active, payload FROM silent_binary_copy ORDER BY id) \
+             TO STDOUT (FORMAT binary)",
+        )
+        .await?
+        .with_column_types(&[PgType::Int4, PgType::Text, PgType::Bool, PgType::Bytea]);
+    assert_eq!(
+        decoded.next_values().await?,
+        Some(vec![
+            PgValue::Int(1),
+            PgValue::Text("alice".to_owned()),
+            PgValue::Bool(true),
+            PgValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+        ])
+    );
+    assert_eq!(
+        decoded.next_values().await?,
+        Some(vec![
+            PgValue::Int(2),
+            PgValue::Null,
+            PgValue::Bool(false),
+            PgValue::Null,
+        ])
+    );
+    assert!(decoded.next_values().await?.is_some());
+    assert!(decoded.next_values().await?.is_none());
+    Ok(())
+}
+
+async fn binary_copy_cleanup(client: &mut PgClient) -> Result<(), PgError> {
+    assert!(client.simple_query("SELECT 1").await.is_ok());
+    client
+        .simple_query("DROP TABLE IF EXISTS silent_binary_copy")
+        .await?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_binary_copy_round_trip() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let mut client = PgClient::connect(real_pg_config()).await?;
+            binary_copy_prepare(&mut client).await?;
+            binary_copy_insert(&mut client).await?;
+            binary_copy_read_raw(&mut client).await?;
+            binary_copy_read_decoded(&mut client).await?;
+            binary_copy_cleanup(&mut client).await?;
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_binary_copy_values() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let mut client = PgClient::connect(real_pg_config()).await?;
+            client
+                .simple_query("DROP TABLE IF EXISTS silent_binary_values")
+                .await?;
+            client
+                .simple_query(
+                    "CREATE TABLE silent_binary_values (id int8, name text, active bool, payload bytea)",
+                )
+                .await?;
+            let mut values = client
+                .copy_in_binary("COPY silent_binary_values FROM STDIN WITH (FORMAT binary)")
+                .await?;
+            values
+                .write_row_values(&[
+                    PgValue::Int(9),
+                    PgValue::Text("dave".to_owned()),
+                    PgValue::Bool(false),
+                    PgValue::Bytes(vec![0x01, 0x02]),
+                ])
+                .await?;
+            assert_eq!(values.finish().await?, 1);
+            let mut values_out = client
+                .copy_out_binary(
+                    "COPY (SELECT id, name, active, payload FROM silent_binary_values) \
+                     TO STDOUT (FORMAT binary)",
+                )
+                .await?
+                .with_column_types(&[
+                    PgType::Int8,
+                    PgType::Text,
+                    PgType::Bool,
+                    PgType::Bytea,
+                ]);
+            assert_eq!(
+                values_out.next_values().await?,
+                Some(vec![
+                    PgValue::Int(9),
+                    PgValue::Text("dave".to_owned()),
+                    PgValue::Bool(false),
+                    PgValue::Bytes(vec![0x01, 0x02]),
+                ])
+            );
+            assert!(values_out.next_values().await?.is_none());
+            drop(values_out);
+            client
+                .simple_query("DROP TABLE IF EXISTS silent_binary_values")
+                .await?;
             client.terminate().await?;
             Ok::<_, PgError>(())
         })
