@@ -6,12 +6,12 @@ license.workspace = true
 
 [features]
 default = []
-js-engine = ["dep:rquickjs", "dep:serde_json", "dep:serde"]
+js-engine = ["dep:rquickjs"]
 tsx = ["js-engine", "dep:silent-transform"]
 
 [dependencies]
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"], optional = true }
 silent-transform = { workspace = true, optional = true }
 

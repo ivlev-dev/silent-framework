@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use serde::Serialize;
 
 use crate::js::{JsError, JsLimits, RenderChunk};
+use crate::manifest::HydrationManifest;
 use crate::tsx::{RenderedPage, TsxBundle, TsxError, TsxOptions, TsxProject};
 
 const CHUNK_BYTES: usize = 8 * 1024;
@@ -140,6 +141,26 @@ impl From<serde_json::Error> for SsrError {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsrOptions {
+    manifest: Option<HydrationManifest>,
+}
+
+impl SsrOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_manifest(mut self, manifest: HydrationManifest) -> Self {
+        self.manifest = Some(manifest);
+        self
+    }
+
+    pub fn manifest(&self) -> Option<&HydrationManifest> {
+        self.manifest.as_ref()
+    }
+}
+
 /// Worker-affine SSR engine.
 ///
 /// `SsrEngine` itself is `Clone + Send + Sync` and holds only the immutable
@@ -152,6 +173,7 @@ pub struct SsrEngine {
     shared: Arc<EngineShared>,
     limits: Option<JsLimits>,
     options: Option<TsxOptions>,
+    ssr_options: SsrOptions,
 }
 
 impl fmt::Debug for SsrEngine {
@@ -162,6 +184,7 @@ impl fmt::Debug for SsrEngine {
             .field("entry", &self.shared.project.entry())
             .field("limits", &self.limits())
             .field("options", &self.options())
+            .field("manifest", &self.ssr_options.manifest())
             .finish()
     }
 }
@@ -175,6 +198,7 @@ impl SsrEngine {
             }),
             limits: None,
             options: None,
+            ssr_options: SsrOptions::new(),
         }
     }
 
@@ -190,6 +214,20 @@ impl SsrEngine {
     pub fn with_options(mut self, options: TsxOptions) -> Self {
         self.options = Some(options);
         self
+    }
+
+    pub fn with_ssr_options(mut self, options: SsrOptions) -> Self {
+        self.ssr_options = options;
+        self
+    }
+
+    pub fn with_manifest(mut self, manifest: HydrationManifest) -> Self {
+        self.ssr_options = self.ssr_options.with_manifest(manifest);
+        self
+    }
+
+    pub fn manifest(&self) -> Option<&HydrationManifest> {
+        self.ssr_options.manifest()
     }
 
     pub fn id(&self) -> u64 {
@@ -235,10 +273,14 @@ impl SsrEngine {
         props_json: &str,
         state_json: &str,
     ) -> Result<RenderedPage, SsrError> {
-        self.with_bundle(|bundle| {
+        let page = self.with_bundle(|bundle| {
             bundle
                 .render_page(function, props_json, state_json)
                 .map_err(SsrError::from)
+        })?;
+        Ok(match self.ssr_options.manifest() {
+            Some(manifest) => page.with_manifest(manifest.clone()),
+            None => page,
         })
     }
 
@@ -279,10 +321,7 @@ impl SsrEngine {
     ) -> Result<(), SsrError> {
         let page = self.render(function, props_json, state_json)?;
         writer
-            .write_str(page.html())
-            .map_err(|_| SsrError::engine("ssr output writer failed"))?;
-        writer
-            .write_str(page.hydration_script())
+            .write_str(&page.into_html_with_manifest_and_nonce(None))
             .map_err(|_| SsrError::engine("ssr output writer failed"))
     }
 
@@ -369,5 +408,5 @@ where
         on_chunk(RenderChunk::new(&html[start..end], false))?;
         start = end;
     }
-    on_chunk(RenderChunk::new(page.hydration_script(), true))
+    on_chunk(RenderChunk::new(&page.script_tags(None), true))
 }

@@ -3,6 +3,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::js::{JsBundle, JsError, JsLimits, RenderChunk};
+use crate::manifest::HydrationManifest;
 
 mod project;
 
@@ -801,6 +802,8 @@ impl From<JsError> for TsxError {
 pub struct RenderedPage {
     html: String,
     hydration_script: String,
+    state_json: String,
+    manifest: Option<HydrationManifest>,
 }
 
 impl RenderedPage {
@@ -812,9 +815,84 @@ impl RenderedPage {
         &self.hydration_script
     }
 
+    pub fn state_json(&self) -> &str {
+        &self.state_json
+    }
+
+    pub fn manifest(&self) -> Option<&HydrationManifest> {
+        self.manifest.as_ref()
+    }
+
+    pub fn with_manifest(mut self, manifest: HydrationManifest) -> Self {
+        self.manifest = Some(manifest);
+        self
+    }
+
+    pub fn resource_tags(&self) -> String {
+        self.manifest
+            .as_ref()
+            .map(HydrationManifest::resource_tags)
+            .unwrap_or_default()
+    }
+
+    pub fn html_with_resource_tags(&self) -> String {
+        let tags = self.resource_tags();
+        if tags.is_empty() {
+            return self.html.clone();
+        }
+        insert_before_body_close(&self.html, &tags)
+    }
+
+    pub fn state_script(&self, nonce: Option<&str>) -> String {
+        match &self.manifest {
+            Some(manifest) => manifest.state_script(&self.state_json, nonce),
+            None => crate::hydration::hydration_script_with_nonce(&self.state_json, nonce),
+        }
+    }
+
+    pub fn script_tags(&self, nonce: Option<&str>) -> String {
+        match &self.manifest {
+            Some(manifest) => manifest.script_tags(&self.state_json, nonce),
+            None => self.state_script(nonce),
+        }
+    }
+
+    pub fn into_html(self) -> String {
+        let mut output = String::with_capacity(self.html.len() + self.hydration_script.len());
+        output.push_str(&self.html);
+        output.push_str(&self.hydration_script);
+        output
+    }
+
+    pub fn into_html_with_manifest(self) -> String {
+        self.into_html_with_manifest_and_nonce(None)
+    }
+
+    pub fn into_html_with_manifest_and_nonce(self, nonce: Option<&str>) -> String {
+        let state_script = self.state_script(nonce);
+        let mut output = self.html_with_resource_tags();
+        output.push_str(&state_script);
+        output
+    }
+
     pub fn into_parts(self) -> (String, String) {
         (self.html, self.hydration_script)
     }
+}
+
+fn insert_before_body_close(html: &str, tags: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let Some(index) = lower.rfind("</body>") else {
+        let mut output = String::with_capacity(html.len() + tags.len());
+        output.push_str(html);
+        output.push_str(tags);
+        return output;
+    };
+    let mut output = String::with_capacity(html.len() + tags.len());
+    output.push_str(&html[..index]);
+    output.push_str(tags);
+    output.push_str(&html[index..]);
+    output
 }
 
 #[derive(Debug)]
@@ -865,7 +943,9 @@ impl TsxBundle {
             serde_json::to_string(&state).map_err(|error| TsxError::State(error.to_string()))?;
         Ok(RenderedPage {
             html,
-            hydration_script: crate::js::hydration_script(&state),
+            hydration_script: crate::hydration::hydration_script(&state),
+            state_json: state,
+            manifest: None,
         })
     }
 

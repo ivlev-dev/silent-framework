@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use silent_http::{Headers, Method, StatusCode, StreamBody};
 use silent_httpd::Response;
-use silent_ssr::{escape_html, SsrEngine, SsrError, SsrErrorKind};
+use silent_ssr::{escape_html, HydrationManifest, SsrEngine, SsrError, SsrErrorKind};
 
 use crate::app::App;
 use crate::context::RequestContext;
@@ -12,7 +12,7 @@ use crate::handler::{BoxFuture, Handler};
 use crate::response::IntoResponse;
 
 const CONTENT_TYPE: &str = "text/html; charset=utf-8";
-const SCRIPT_PREFIX: &str = "<script>";
+const STATE_SCRIPT_PREFIX: &str = "<script>globalThis.";
 
 type PropsFn =
     dyn Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static;
@@ -20,6 +20,7 @@ type PropsFn =
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SsrOptions {
     csp_nonce: Option<String>,
+    manifest: Option<HydrationManifest>,
 }
 
 impl SsrOptions {
@@ -32,14 +33,31 @@ impl SsrOptions {
         self
     }
 
+    pub fn with_manifest(mut self, manifest: HydrationManifest) -> Self {
+        self.manifest = Some(manifest);
+        self
+    }
+
     pub fn csp_nonce(&self) -> Option<&str> {
         self.csp_nonce.as_deref()
     }
 
+    pub fn manifest(&self) -> Option<&HydrationManifest> {
+        self.manifest.as_ref()
+    }
+
     fn apply_nonce(&self, script: &str) -> String {
         match self.csp_nonce.as_deref() {
-            Some(nonce) if !nonce.is_empty() => match script.strip_prefix(SCRIPT_PREFIX) {
-                Some(rest) => format!("<script nonce=\"{}\">{rest}", escape_html(nonce)),
+            Some(nonce) if !nonce.is_empty() => match script.find(STATE_SCRIPT_PREFIX) {
+                Some(index) => {
+                    let mut output = String::with_capacity(script.len() + nonce.len() + 16);
+                    output.push_str(&script[..index]);
+                    output.push_str("<script nonce=\"");
+                    output.push_str(&escape_html(nonce));
+                    output.push_str("\">globalThis.");
+                    output.push_str(&script[index + STATE_SCRIPT_PREFIX.len()..]);
+                    output
+                }
                 None => script.to_owned(),
             },
             _ => script.to_owned(),
@@ -116,8 +134,17 @@ impl Ssr {
         self
     }
 
+    pub fn with_manifest(mut self, manifest: HydrationManifest) -> Self {
+        self.options = self.options.with_manifest(manifest);
+        self
+    }
+
     pub fn engine(&self) -> &SsrEngine {
         &self.engine
+    }
+
+    pub fn manifest(&self) -> Option<&HydrationManifest> {
+        self.options.manifest()
     }
 
     pub fn render_page(&self, ctx: &RequestContext) -> Result<SsrPage, AppError> {
@@ -126,27 +153,35 @@ impl Ssr {
             .engine
             .render_export(&props_json, &state_json)
             .map_err(ssr_error)?;
+        let page = match self.options.manifest() {
+            Some(manifest) => page.with_manifest(manifest.clone()),
+            None => page,
+        };
         Ok(SsrPage {
-            html: page.html().to_owned(),
-            hydration_script: self.options.apply_nonce(page.hydration_script()),
+            html: page.html_with_resource_tags(),
+            hydration_script: page.state_script(self.options.csp_nonce()),
         })
     }
 
     pub fn render_chunks(&self, ctx: &RequestContext) -> Result<Vec<Bytes>, AppError> {
         let (props_json, state_json) = (self.props)(ctx)?;
         let mut chunks = Vec::new();
-        let mut script = String::new();
+        let mut engine_script = String::new();
         self.engine
             .render_export_to_chunks(&props_json, &state_json, |chunk| {
                 if chunk.is_last() {
-                    script.push_str(chunk.html());
+                    engine_script.push_str(chunk.html());
                 } else if !chunk.is_empty() {
                     chunks.push(Bytes::copy_from_slice(chunk.html().as_bytes()));
                 }
                 Ok(())
             })
             .map_err(ssr_error)?;
-        chunks.push(Bytes::from(self.options.apply_nonce(&script)));
+        let script = match self.options.manifest() {
+            Some(manifest) => manifest.script_tags(&state_json, self.options.csp_nonce()),
+            None => self.options.apply_nonce(&engine_script),
+        };
+        chunks.push(Bytes::from(script));
         Ok(chunks)
     }
 

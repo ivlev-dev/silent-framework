@@ -6,11 +6,9 @@ use std::time::{Duration, Instant};
 use rquickjs::{Context, Ctx, Error as EngineError, Function, Object, Runtime, Value};
 
 mod bundle;
-mod hydration;
 mod pool;
 
 pub use bundle::{JsBundle, RenderChunk, StatePolicy};
-pub use hydration::{escape_json_for_script, hydration_script};
 pub use pool::{JsBundlePool, JsBundlePoolConfig, JsPoolLease};
 
 pub(crate) const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;

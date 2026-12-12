@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::thread;
 
 use silent_app::{App, AppError, Method, RequestContext, Service, SsrOptions, StatusCode};
-use silent_ssr::{SsrEngine, TsxProject};
+use silent_ssr::{HydrationManifest, SsrEngine, TsxProject};
 use support::{block_on, body_text, header, request};
 
 mod support;
@@ -221,6 +221,116 @@ fn applies_csp_nonce_to_streamed_script() {
         body.contains("<script nonce=\"stream-nonce\">globalThis.__SILENT_STATE__="),
         "{body}"
     );
+}
+
+fn manifest() -> HydrationManifest {
+    HydrationManifest::new("/assets/app.js")
+        .expect("entry")
+        .with_preload("/assets/vendor.js")
+        .expect("preload")
+        .with_module("/assets/chunk.js")
+        .expect("module")
+}
+
+#[test]
+fn renders_manifest_entry_and_state_with_nonce() {
+    let engine = engine();
+    let app = App::new().ssr_with_options(
+        "/",
+        engine,
+        SsrOptions::new()
+            .with_manifest(manifest())
+            .with_csp_nonce("manifest-nonce"),
+        |_ctx: &RequestContext| Ok((page_props("Manifest", &["a"]), "{}".to_owned())),
+    );
+
+    let response = block_on(app.call(request(Method::Get, "/")));
+    assert_eq!(response.status, StatusCode::OK);
+    let body = body_text(&response);
+
+    let preload = body.find(r#"<link rel="modulepreload" href="/assets/vendor.js">"#);
+    let chunk = body.find(r#"href="/assets/chunk.js""#);
+    let entry = body.find(r#"<script type="module" src="/assets/app.js"></script>"#);
+    let state = body.find(r#"<script nonce="manifest-nonce">globalThis.__SILENT_STATE__="#);
+
+    assert!(preload.is_some(), "{body}");
+    assert!(chunk.is_some(), "{body}");
+    assert!(entry.is_some(), "{body}");
+    assert!(state.is_some(), "{body}");
+    assert!(preload < entry, "{body}");
+    assert!(entry < state, "{body}");
+    assert!(body.find("</main>") < entry, "{body}");
+}
+
+#[test]
+fn streams_manifest_tags_in_the_last_chunk() {
+    let engine = engine();
+    let items: Vec<String> = (0..800).map(|index| format!("item-{index}")).collect();
+    let app = App::new().ssr_stream_with_options(
+        "/",
+        engine,
+        SsrOptions::new()
+            .with_manifest(manifest())
+            .with_csp_nonce("stream-manifest"),
+        move |_ctx: &RequestContext| {
+            Ok((
+                serde_json::json!({ "title": "Streaming", "items": items }).to_string(),
+                r#"{"streamed":true}"#.to_owned(),
+            ))
+        },
+    );
+
+    let response = block_on(app.call(request(Method::Get, "/")));
+    assert!(response.is_stream());
+    let mut stream = response.stream.clone().expect("stream");
+    let mut chunks = Vec::new();
+    while let Some(chunk) = block_on(stream.next()) {
+        chunks.push(String::from_utf8_lossy(&chunk.expect("chunk")).into_owned());
+    }
+
+    assert!(chunks.len() > 1, "expected several chunks");
+    let last = chunks.last().expect("last chunk");
+    assert!(
+        last.starts_with(r#"<link rel="modulepreload" href="/assets/vendor.js">"#),
+        "{last}"
+    );
+    assert!(
+        last.contains(r#"<script type="module" src="/assets/app.js"></script>"#),
+        "{last}"
+    );
+    assert!(
+        last.contains(r#"<script nonce="stream-manifest">globalThis.__SILENT_STATE__="#),
+        "{last}"
+    );
+    assert!(
+        chunks[..chunks.len() - 1]
+            .iter()
+            .all(|chunk| !chunk.contains("modulepreload")),
+        "{chunks:?}"
+    );
+}
+
+#[test]
+fn rejects_unsafe_urls_in_manifest() {
+    for url in [
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "../../etc/passwd",
+    ] {
+        assert!(HydrationManifest::new(url).is_err(), "{url}");
+    }
+    assert!(HydrationManifest::new("/assets/app.js")
+        .expect("entry")
+        .with_preload("javascript:alert(1)")
+        .is_err());
+}
+
+#[test]
+fn ssr_options_exposes_manifest() {
+    let options = SsrOptions::new().with_manifest(manifest());
+
+    assert_eq!(options.manifest(), Some(&manifest()));
 }
 
 #[test]

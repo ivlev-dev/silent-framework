@@ -3,10 +3,10 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use serde_json::json;
-use silent_app::{App, Json, RequestContext};
+use silent_app::{App, Json, RequestContext, SsrOptions};
 use silent_httpd::HttpServer;
 use silent_io::Runtime;
-use silent_ssr::{JsLimits, SsrEngine, TsxProject};
+use silent_ssr::{HydrationManifest, JsLimits, SsrEngine, TsxProject};
 
 const PAGE: &str = r#"
 import { For } from "@ivlev-dev/silent-core";
@@ -44,18 +44,23 @@ fn items(count: usize) -> Vec<String> {
     (0..count).map(|index| format!("Item {index}")).collect()
 }
 
-fn build_app(engine: SsrEngine) -> App {
+fn build_app(engine: SsrEngine, options: SsrOptions) -> App {
     App::new()
         .with_ssr(engine.clone())
-        .ssr_stream("/", engine.clone(), |_ctx: &RequestContext| {
-            let items = items(2000);
-            let state = json!({ "route": "/", "count": items.len() });
-            Ok((
-                json!({ "title": "Silent SSR streaming", "items": items }).to_string(),
-                state.to_string(),
-            ))
-        })
-        .ssr("/buffered", engine, |_ctx: &RequestContext| {
+        .ssr_stream_with_options(
+            "/",
+            engine.clone(),
+            options.clone(),
+            |_ctx: &RequestContext| {
+                let items = items(2000);
+                let state = json!({ "route": "/", "count": items.len() });
+                Ok((
+                    json!({ "title": "Silent SSR streaming", "items": items }).to_string(),
+                    state.to_string(),
+                ))
+            },
+        )
+        .ssr_with_options("/buffered", engine, options, |_ctx: &RequestContext| {
             let items = items(5);
             let state = json!({ "route": "/buffered", "count": items.len() });
             Ok((
@@ -89,7 +94,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let engine = SsrEngine::new(Arc::new(project))
         .with_limits(JsLimits::default().with_timeout(Some(std::time::Duration::from_secs(2))));
 
-    let app = build_app(engine);
+    let manifest = HydrationManifest::new("/assets/app.js")?
+        .with_module("/assets/app.js")?
+        .with_module("/assets/chunk-vendor.js")?
+        .with_preload("/assets/vendor.js")?
+        .with_state_global("__SILENT_STATE__")?;
+    let options = SsrOptions::new()
+        .with_manifest(manifest)
+        .with_csp_nonce("ssr-example-nonce");
+
+    let app = build_app(engine, options);
     let address = std::env::var("SILENT_SSR_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:18085".to_owned())
         .parse()?;
@@ -103,6 +117,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     runtime.block_on(app.startup())??;
     println!("silent SSR example: http://{address} ({workers} workers)");
     println!("  curl -sN http://{address}/ | head -c 400");
+    println!("  curl -s  http://{address}/ | grep -o '<script type=\"module\"[^>]*>'");
+    println!("  curl -s  http://{address}/buffered | grep -o 'rel=\"modulepreload\"'");
     println!("  curl -s  http://{address}/json");
     println!("  curl -s  http://{address}/health");
 
