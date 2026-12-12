@@ -3,7 +3,7 @@ use quote::{format_ident, quote};
 use syn::spanned::Spanned;
 use syn::{
     parse_quote, Attribute, FnArg, GenericArgument, ImplItem, ImplItemFn, ItemImpl, LitStr, Meta,
-    Pat, PathArguments, Type,
+    Pat, PathArguments, ReturnType, Type,
 };
 
 use crate::injectable;
@@ -20,6 +20,7 @@ struct Argument {
     span: Span,
 }
 
+#[derive(Clone, Copy)]
 enum Receiver {
     RefSelf,
     Static,
@@ -44,7 +45,7 @@ pub fn expand(args: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream
         for attribute in std::mem::take(&mut method.attrs) {
             match http_attribute(&attribute)? {
                 Some((http_method, path)) => {
-                    if method.sig.asyncness.is_none() {
+                    if http_method != "ws" && method.sig.asyncness.is_none() {
                         return Err(syn::Error::new(
                             method.sig.ident.span(),
                             format!(
@@ -124,7 +125,7 @@ fn http_attribute(attribute: &Attribute) -> syn::Result<Option<(String, LitStr)>
     let name = ident.to_string();
     if !matches!(
         name.as_str(),
-        "get" | "post" | "put" | "delete" | "patch" | "options"
+        "get" | "post" | "put" | "delete" | "patch" | "options" | "ws"
     ) {
         return Ok(None);
     }
@@ -142,42 +143,16 @@ fn http_attribute(attribute: &Attribute) -> syn::Result<Option<(String, LitStr)>
 }
 
 fn build_route(route: &RouteMethod, self_ty: &Type, prefix: &str) -> syn::Result<TokenStream2> {
+    if route.attribute == "ws" {
+        return build_ws_route(route, self_ty, prefix);
+    }
     let method_name = &route.method.sig.ident;
     let full_path = join_route_path(prefix, &route.path.value());
     let route_path = LitStr::new(&full_path, route.path.span());
     let app_method = format_ident!("{}", route.attribute);
     let param_names = path_param_names(&full_path);
 
-    let mut typed_arguments = Vec::new();
-    let mut receiver = Receiver::Static;
-    for (index, input) in route.method.sig.inputs.iter().enumerate() {
-        match input {
-            FnArg::Receiver(receiver_arg) => {
-                if index != 0 {
-                    return Err(syn::Error::new_spanned(
-                        receiver_arg,
-                        "self должен быть первым аргументом",
-                    ));
-                }
-                let is_shared = matches!(
-                    &receiver_arg.kind,
-                    syn::ReceiverKind::Reference(_, _, mutability) if mutability.is_none()
-                );
-                if !is_shared {
-                    return Err(syn::Error::new_spanned(
-                        receiver_arg,
-                        "#[controller] поддерживает только `&self`",
-                    ));
-                }
-                receiver = Receiver::RefSelf;
-            }
-            FnArg::Typed(argument) => typed_arguments.push(Argument {
-                pat: (*argument.pat).clone(),
-                ty: (*argument.ty).clone(),
-                span: argument.span(),
-            }),
-        }
-    }
+    let (typed_arguments, receiver) = analyze_arguments(&route.method)?;
 
     let mut bindings = Vec::new();
     let mut call_arguments = Vec::new();
@@ -221,6 +196,108 @@ fn build_route(route: &RouteMethod, self_ty: &Type, prefix: &str) -> syn::Result
     Ok(quote! {
         let app = app.#app_method(#route_path, #invoke);
     })
+}
+
+fn analyze_arguments(method: &ImplItemFn) -> syn::Result<(Vec<Argument>, Receiver)> {
+    let mut typed_arguments = Vec::new();
+    let mut receiver = Receiver::Static;
+    for (index, input) in method.sig.inputs.iter().enumerate() {
+        match input {
+            FnArg::Receiver(receiver_arg) => {
+                if index != 0 {
+                    return Err(syn::Error::new_spanned(
+                        receiver_arg,
+                        "self должен быть первым аргументом",
+                    ));
+                }
+                let is_shared = matches!(
+                    &receiver_arg.kind,
+                    syn::ReceiverKind::Reference(_, _, mutability) if mutability.is_none()
+                );
+                if !is_shared {
+                    return Err(syn::Error::new_spanned(
+                        receiver_arg,
+                        "#[controller] поддерживает только `&self`",
+                    ));
+                }
+                receiver = Receiver::RefSelf;
+            }
+            FnArg::Typed(argument) => typed_arguments.push(Argument {
+                pat: (*argument.pat).clone(),
+                ty: (*argument.ty).clone(),
+                span: argument.span(),
+            }),
+        }
+    }
+    Ok((typed_arguments, receiver))
+}
+
+fn build_ws_route(route: &RouteMethod, self_ty: &Type, prefix: &str) -> syn::Result<TokenStream2> {
+    let method_name = &route.method.sig.ident;
+    let full_path = join_route_path(prefix, &route.path.value());
+    let route_path = LitStr::new(&full_path, route.path.span());
+    let param_names = path_param_names(&full_path);
+    let (typed_arguments, receiver) = analyze_arguments(&route.method)?;
+
+    let mut bindings = Vec::new();
+    let mut call_arguments = Vec::new();
+    for argument in &typed_arguments {
+        bindings.push(build_binding(argument, &param_names)?);
+        let Some(expression) = pat_expression(&argument.pat) else {
+            return Err(syn::Error::new(
+                argument.span,
+                "неподдерживаемый шаблон аргумента, используйте имя или Path(value)/State(value)/Auth(value)",
+            ));
+        };
+        call_arguments.push(expression);
+    }
+
+    let invocation = match receiver {
+        Receiver::RefSelf => quote!(__this.#method_name(#(#call_arguments),*)),
+        Receiver::Static => quote!(#self_ty::#method_name(#(#call_arguments),*)),
+    };
+    let invocation = if route.method.sig.asyncness.is_some() {
+        quote!((#invocation).await)
+    } else {
+        invocation
+    };
+    let result = if returns_result(&route.method.sig.output) {
+        invocation
+    } else {
+        quote!(::core::result::Result::<_, ::silent_app::AppError>::Ok(#invocation))
+    };
+
+    let invoke = match receiver {
+        Receiver::RefSelf => quote! {{
+            let __this = ::std::sync::Arc::clone(&__this);
+            move |__ctx: ::silent_app::RequestContext| {
+                let __this = ::std::sync::Arc::clone(&__this);
+                async move {
+                    #(#bindings)*
+                    #result
+                }
+            }
+        }},
+        Receiver::Static => quote! {{
+            move |__ctx: ::silent_app::RequestContext| {
+                async move {
+                    #(#bindings)*
+                    #result
+                }
+            }
+        }},
+    };
+
+    Ok(quote! {
+        let app = app.get(#route_path, #invoke);
+    })
+}
+
+fn returns_result(output: &ReturnType) -> bool {
+    match output {
+        ReturnType::Type(_, ty) => type_head(ty).is_some_and(|ident| ident == "Result"),
+        ReturnType::Default => false,
+    }
 }
 
 fn join_route_path(prefix: &str, path: &str) -> String {

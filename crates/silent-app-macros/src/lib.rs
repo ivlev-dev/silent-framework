@@ -35,7 +35,7 @@ fn standalone_error(item: TokenStream) -> TokenStream {
     let item: TokenStream2 = item.into();
     let error = syn::Error::new(
         Span::call_site(),
-        "HTTP-атрибут можно использовать только на async-методе внутри #[controller]",
+        "атрибут маршрута (get/post/put/delete/patch/options/ws) можно использовать только внутри #[controller]",
     )
     .to_compile_error();
     quote!(#item #error).into()
@@ -56,3 +56,4 @@ http_attribute!(put);
 http_attribute!(delete);
 http_attribute!(patch);
 http_attribute!(options);
+http_attribute!(ws);

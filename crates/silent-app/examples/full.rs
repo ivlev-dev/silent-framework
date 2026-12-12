@@ -233,6 +233,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new()
         .with_metrics()
         .health("/health")
+        .ws("/ws", Some)
         .with_middleware(RequestId::new())
         .provide_arc(Arc::new(MemoryRepository::<User>::new()))
         .provide(events)

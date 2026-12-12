@@ -14,6 +14,7 @@ silent-http.workspace = true
 silent-httpd.workspace = true
 silent-ssr.workspace = true
 silent-app-macros.workspace = true
+silent-ws.workspace = true
 
 [dev-dependencies]
 silent-io.workspace = true

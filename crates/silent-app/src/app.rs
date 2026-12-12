@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use silent_http::{Method, StatusCode};
-use silent_httpd::{Request, Response, Service};
+use silent_httpd::{Message, Request, Response, Service, WebSocketConfig, WebSocketService};
 
 use crate::context::RequestContext;
 use crate::di::{AppContext, DiError, Injectable};
@@ -13,6 +13,7 @@ use crate::middleware::{run_chain, Middleware};
 use crate::router::RoutePattern;
 use crate::state::StateMap;
 use crate::url::{join_paths, parse_query};
+use crate::websocket::WebSocket;
 
 #[derive(Clone)]
 struct Route {
@@ -178,6 +179,81 @@ impl App {
         H: Handler,
     {
         self.route(Method::Options, path, handler)
+    }
+
+    pub fn ws<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Fn(Message) -> Option<Message> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.ws_register(path, move |_ctx| {
+            let handler = Arc::clone(&handler);
+            WebSocket::new(move |message| (*handler)(message))
+        })
+    }
+
+    pub fn ws_with<H>(self, path: &str, config: WebSocketConfig, handler: H) -> Self
+    where
+        H: Fn(Message) -> Option<Message> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.ws_register(path, move |_ctx| {
+            let config = config.clone();
+            let handler = Arc::clone(&handler);
+            WebSocket::with_config(config, move |message| (*handler)(message))
+        })
+    }
+
+    pub fn ws_ctx<H>(self, path: &str, handler: H) -> Self
+    where
+        H: Fn(&RequestContext, Message) -> Option<Message> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.ws_register(path, move |ctx| {
+            let handler = Arc::clone(&handler);
+            WebSocket::with_context(ctx, move |context, message| (*handler)(context, message))
+        })
+    }
+
+    pub fn ws_ctx_with<H>(self, path: &str, config: WebSocketConfig, handler: H) -> Self
+    where
+        H: Fn(&RequestContext, Message) -> Option<Message> + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.ws_register(path, move |ctx| {
+            let config = config.clone();
+            let handler = Arc::clone(&handler);
+            WebSocket::with_context_config(config, ctx, move |context, message| {
+                (*handler)(context, message)
+            })
+        })
+    }
+
+    pub fn ws_service(self, path: &str, service: Arc<dyn WebSocketService>) -> Self {
+        self.ws_register(path, move |_ctx| {
+            WebSocket::with_service(Arc::clone(&service))
+        })
+    }
+
+    pub fn ws_service_with(
+        self,
+        path: &str,
+        config: WebSocketConfig,
+        service: Arc<dyn WebSocketService>,
+    ) -> Self {
+        self.ws_register(path, move |_ctx| {
+            WebSocket::with_service_config(config.clone(), Arc::clone(&service))
+        })
+    }
+
+    fn ws_register<F>(self, path: &str, build: F) -> Self
+    where
+        F: Fn(RequestContext) -> WebSocket + Send + Sync + 'static,
+    {
+        self.get(path, move |ctx: RequestContext| {
+            let websocket = build(ctx);
+            async move { websocket }
+        })
     }
 
     pub fn with_middleware<M>(mut self, middleware: M) -> Self

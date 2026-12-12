@@ -23,6 +23,7 @@ mod router;
 mod state;
 mod url;
 pub mod validation;
+mod websocket;
 
 pub use app::{App, Controller};
 pub use auth::{
@@ -50,12 +51,18 @@ pub use ratelimit::{
 pub use request_id::{generate_request_id, RequestId, REQUEST_ID_HEADER};
 pub use response::{Html, IntoResponse, Json};
 pub use router::{RoutePattern, Segment};
-pub use silent_app_macros::{controller, delete, get, injectable, patch, post, put, Validate};
+pub use silent_app_macros::{controller, delete, get, injectable, patch, post, put, ws, Validate};
 pub use silent_http::{
     BodyKind, HeaderName, HeaderValue, Headers, Method, RequestHead, StatusCode, Version,
 };
-pub use silent_httpd::{Request, Response, Service};
+pub use silent_httpd::{
+    EchoService, Request, Response, Service, WebSocketConfig, WebSocketService, WebSocketUpgrade,
+};
+pub use silent_ws::{
+    CloseCode, CloseFrame, Extensions, Message, MessageKind, PerMessageDeflateConfig, WsConfig,
+};
 pub use state::{State, StateMap};
 pub use validation::{Validate, Validated, ValidatedQuery, ValidationError, ValidationErrors};
+pub use websocket::{WebSocket, Ws, WsContextHandler, WsMessageHandler};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
