@@ -100,6 +100,17 @@ impl Http3Server {
         self
     }
 
+    /// 0-RTT по умолчанию выключен. `SafeMethodsOnly` отвечает 425 на ранние
+    /// неидемпотентные запросы; `Allow` принимает любой метод и допускает replay.
+    pub fn zero_rtt(mut self, policy: EarlyDataPolicy) -> Self {
+        self.early_data = policy;
+        self
+    }
+
+    pub fn zero_rtt_policy(&self) -> EarlyDataPolicy {
+        self.early_data
+    }
+
     pub fn retry(mut self, config: RetryConfig) -> Self {
         self.retry = Some(config);
         self
@@ -280,6 +291,7 @@ struct Entry {
     goaway_sent: bool,
     last_request_stream: u64,
     early_data: EarlyDataPolicy,
+    pending_reads: BTreeSet<u64>,
 }
 
 impl Entry {
@@ -308,6 +320,7 @@ impl Entry {
             goaway_sent: false,
             last_request_stream: 0,
             early_data,
+            pending_reads: BTreeSet::new(),
         }
     }
 
@@ -318,11 +331,10 @@ impl Entry {
         let requests = self.collect_requests()?;
         for request in requests {
             self.last_request_stream = self.last_request_stream.max(request.stream_id);
-            if self.early_data == EarlyDataPolicy::SafeMethodsOnly
-                && self
-                    .connection
-                    .is_early_stream(StreamId::from_raw(request.stream_id))
-                && !request.request.method().is_safe()
+            if self
+                .connection
+                .is_early_stream(StreamId::from_raw(request.stream_id))
+                && !self.early_data.accepts(request.request.method().is_safe())
             {
                 let _ = self
                     .session
@@ -390,10 +402,20 @@ impl Entry {
 
     fn collect_requests(&mut self) -> Result<Vec<Http3Request>, DriveError> {
         let mut requests = Vec::new();
+        if self.session.is_started() {
+            let pending = std::mem::take(&mut self.pending_reads);
+            for raw in pending {
+                self.read_stream(raw, &mut requests)?;
+            }
+        }
         while let Some(event) = self.connection.poll_event() {
             match event {
                 ConnectionEvent::StreamReadable(id) => {
-                    self.read_stream(id.raw(), &mut requests)?;
+                    if self.session.is_started() {
+                        self.read_stream(id.raw(), &mut requests)?;
+                    } else {
+                        self.pending_reads.insert(id.raw());
+                    }
                 }
                 ConnectionEvent::StreamReset { id, .. } => {
                     self.session.abort(id.raw());
@@ -627,6 +649,7 @@ impl Entry {
     fn is_drain_complete(&self) -> bool {
         self.pending.is_empty()
             && self.streams.is_empty()
+            && self.pending_reads.is_empty()
             && !self.session.has_outbound()
             && !self.session.has_pending_requests()
     }

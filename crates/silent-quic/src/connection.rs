@@ -19,6 +19,7 @@ use crate::packet_number;
 use crate::path::{NetworkPath, PathState, PATH_CHALLENGE_LEN};
 use crate::recovery::{LossRecovery, SentFrame, SentPacket, TimeoutEvent};
 use crate::retry::{RetryConfig, RetryTokenManager};
+use crate::session::ClientSessionCache;
 use crate::stream::{Stream, StreamId, StreamWrite, MAX_SEND_BUFFER};
 use crate::tls::{self, Level};
 use crate::transport_params::{PreferredAddress, TransportParameters};
@@ -80,18 +81,21 @@ pub enum State {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EarlyDataPolicy {
+pub enum ZeroRttPolicy {
     #[default]
     Disabled,
     SafeMethodsOnly,
     Allow,
 }
 
-impl EarlyDataPolicy {
+pub type EarlyDataPolicy = ZeroRttPolicy;
+
+impl ZeroRttPolicy {
     pub const fn enabled(self) -> bool {
         !matches!(self, Self::Disabled)
     }
 
+    /// RFC 9001 §4.6.1 допускает для QUIC только 0 или 2^32-1.
     pub const fn max_early_data_size(self) -> u32 {
         if self.enabled() {
             u32::MAX
@@ -99,11 +103,20 @@ impl EarlyDataPolicy {
             0
         }
     }
+
+    /// Транспорт не разбирает HTTP-метод; решение принимает прикладной слой.
+    pub const fn accepts(self, safe_method: bool) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::SafeMethodsOnly => safe_method,
+            Self::Allow => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
-    pub early_data: EarlyDataPolicy,
+    pub early_data: ZeroRttPolicy,
     pub retry: Option<RetryConfig>,
     pub peer_address: Option<SocketAddr>,
 }
@@ -111,7 +124,7 @@ pub struct ServerOptions {
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
-            early_data: EarlyDataPolicy::Disabled,
+            early_data: ZeroRttPolicy::Disabled,
             retry: None,
             peer_address: None,
         }
@@ -134,6 +147,19 @@ impl From<ServerOptions> for ServerOptionsWithPreferredAddress {
 }
 
 impl ServerOptions {
+    pub const fn zero_rtt(mut self, policy: ZeroRttPolicy) -> Self {
+        self.early_data = policy;
+        self
+    }
+    pub const fn zero_rtt_policy(&self) -> ZeroRttPolicy {
+        self.early_data
+    }
+
+    pub const fn with_peer_address(mut self, address: SocketAddr) -> Self {
+        self.peer_address = Some(address);
+        self
+    }
+
     pub fn with_preferred_address(
         self,
         ipv4: Option<SocketAddrV4>,
@@ -279,6 +305,9 @@ pub struct Connection {
     early_active: bool,
     early_accepted: Option<bool>,
     early_streams: BTreeSet<StreamId>,
+    early_data_sent: bool,
+    early_data_received: bool,
+    server_name: Option<String>,
     key_phase: bool,
     next_rtt_secrets: Option<quic::Secrets>,
     next_rtt_packet_keys: Option<quic::PacketKeySet>,
@@ -332,6 +361,7 @@ impl Connection {
             ));
         }
         parameters.initial_source_connection_id = Some(local_cid);
+        let server_name_text = server_name.to_str().into_owned();
         let tls = tls::Session::client(config, server_name, &parameters)?;
         let mut connection = Self::new(
             Role::Client,
@@ -342,6 +372,7 @@ impl Connection {
             parameters,
             connection_config,
         )?;
+        connection.server_name = Some(server_name_text);
         connection.pump_tls()?;
         connection.zero_rtt_keys = connection.tls.zero_rtt_keys();
         Ok(connection)
@@ -558,6 +589,9 @@ impl Connection {
             early_active: false,
             early_accepted: None,
             early_streams: BTreeSet::new(),
+            early_data_sent: false,
+            early_data_received: false,
+            server_name: None,
             key_phase: false,
             next_rtt_secrets: None,
             next_rtt_packet_keys: None,
@@ -665,6 +699,18 @@ impl Connection {
         self.key_update_count
     }
 
+    pub const fn zero_rtt_policy(&self) -> ZeroRttPolicy {
+        self.early_data_policy
+    }
+
+    pub fn zero_rtt_capable(&self) -> bool {
+        self.role == Role::Client && self.zero_rtt_keys.is_some() && self.one_rtt_keys.is_none()
+    }
+
+    pub fn early_data_allowed_for(&self, safe_method: bool) -> bool {
+        self.early_data_policy.accepts(safe_method)
+    }
+
     pub fn early_data_available(&self) -> bool {
         self.role == Role::Client
             && self.zero_rtt_keys.is_some()
@@ -676,8 +722,82 @@ impl Connection {
         self.early_accepted
     }
 
+    pub const fn early_data_sent(&self) -> bool {
+        self.early_data_sent
+    }
+
+    pub const fn early_data_received(&self) -> bool {
+        self.early_data_received
+    }
+
     pub fn is_early_stream(&self, id: StreamId) -> bool {
         self.early_streams.contains(&id)
+    }
+
+    pub fn reject_early_data(&mut self) {
+        if self.role == Role::Server {
+            self.tls.reject_early_data();
+            self.zero_rtt_keys = None;
+        }
+    }
+
+    pub fn save_session(&self, cache: &ClientSessionCache, alpn: &[u8]) -> Result<()> {
+        if self.role != Role::Client || self.state != State::Established {
+            return Err(Error::InvalidState(
+                "сессию можно сохранить только после handshake",
+            ));
+        }
+        let server_name = self
+            .server_name
+            .as_deref()
+            .ok_or(Error::InvalidState("неизвестно имя сервера"))?;
+        let parameters = self
+            .peer_parameters
+            .clone()
+            .ok_or(Error::InvalidState("нет transport parameters сервера"))?;
+        if self
+            .alpn_protocol()
+            .is_some_and(|negotiated| negotiated != alpn)
+        {
+            return Err(Error::InvalidState("ALPN сессии не совпадает"));
+        }
+        cache.insert(server_name, alpn, parameters, Instant::now());
+        Ok(())
+    }
+
+    pub fn resume_early_data(&mut self, cache: &ClientSessionCache, alpn: &[u8]) -> Result<bool> {
+        if self.role != Role::Client || self.state == State::Established {
+            return Err(Error::InvalidState("0-RTT доступен только клиенту"));
+        }
+        if self.zero_rtt_keys.is_none() {
+            return Ok(false);
+        }
+        let Some(server_name) = self.server_name.clone() else {
+            return Ok(false);
+        };
+        let Some(session) = cache.take(&server_name, alpn, Instant::now()) else {
+            return Ok(false);
+        };
+        self.enable_early_data(session.parameters())?;
+        Ok(true)
+    }
+
+    pub fn enable_early_data(&mut self, remembered: &TransportParameters) -> Result<()> {
+        if self.role != Role::Client {
+            return Err(Error::InvalidState("0-RTT доступен только клиенту"));
+        }
+        if self.state == State::Established || self.one_rtt_keys.is_some() {
+            return Err(Error::InvalidState("рукопожатие уже завершено"));
+        }
+        if self.zero_rtt_keys.is_none() {
+            return Err(Error::InvalidState("нет 0-RTT ключей"));
+        }
+        self.send_max_data = remembered.initial_max_data.unwrap_or(0);
+        self.peer_max_streams_bidi = remembered.initial_max_streams_bidi.unwrap_or(0);
+        self.peer_max_streams_uni = remembered.initial_max_streams_uni.unwrap_or(0);
+        self.early_peer_parameters = Some(remembered.clone());
+        self.early_active = true;
+        Ok(())
     }
 
     /// Явно задаёт активный адрес пира без PATH_CHALLENGE (single-path режим).
@@ -807,24 +927,6 @@ impl Connection {
         };
         self.preferred_probe_attempted = true;
         self.probe_path_inner(preferred, true)
-    }
-
-    pub fn enable_early_data(&mut self, remembered: &TransportParameters) -> Result<()> {
-        if self.role != Role::Client {
-            return Err(Error::InvalidState("0-RTT доступен только клиенту"));
-        }
-        if self.state == State::Established || self.one_rtt_keys.is_some() {
-            return Err(Error::InvalidState("рукопожатие уже завершено"));
-        }
-        if self.zero_rtt_keys.is_none() {
-            return Err(Error::InvalidState("нет 0-RTT ключей"));
-        }
-        self.send_max_data = remembered.initial_max_data.unwrap_or(0);
-        self.peer_max_streams_bidi = remembered.initial_max_streams_bidi.unwrap_or(0);
-        self.peer_max_streams_uni = remembered.initial_max_streams_uni.unwrap_or(0);
-        self.early_peer_parameters = Some(remembered.clone());
-        self.early_active = true;
-        Ok(())
     }
 
     pub fn initiate_key_update(&mut self) -> Result<()> {
@@ -2670,6 +2772,9 @@ impl Connection {
         if payload.len() < MIN_ONE_RTT_PAYLOAD {
             payload.resize(MIN_ONE_RTT_PAYLOAD, 0);
         }
+        if level == Level::ZeroRtt {
+            self.early_data_sent = true;
+        }
         let space = level.index();
         let number = self.packet_number[space];
         self.packet_number[space] = number.checked_add(1).ok_or(Error::PacketNumberTooLarge)?;
@@ -2922,6 +3027,7 @@ impl Connection {
                 else {
                     return Ok(());
                 };
+                self.early_data_received = true;
                 (number, plaintext, false)
             }
             Level::OneRtt => {
@@ -3472,6 +3578,9 @@ impl Connection {
                                 .rtt_mut()
                                 .set_max_ack_delay(Duration::from_millis(max_ack_delay));
                         }
+                        if self.role == Role::Client {
+                            self.validate_early_parameters(&parameters)?;
+                        }
                         self.peer_parameters = Some(parameters);
                     }
                 }
@@ -3486,6 +3595,65 @@ impl Connection {
             self.ensure_spare_cid();
         }
         self.maybe_probe_preferred_address()?;
+        Ok(())
+    }
+
+    fn validate_early_parameters(&self, parameters: &TransportParameters) -> Result<()> {
+        if !self.early_data_sent || self.early_accepted != Some(true) {
+            return Ok(());
+        }
+        let Some(remembered) = self.early_peer_parameters.as_ref() else {
+            return Ok(());
+        };
+        let limits = [
+            (
+                remembered.initial_max_data,
+                parameters.initial_max_data,
+                "initial_max_data",
+            ),
+            (
+                remembered.initial_max_stream_data_bidi_local,
+                parameters.initial_max_stream_data_bidi_local,
+                "initial_max_stream_data_bidi_local",
+            ),
+            (
+                remembered.initial_max_stream_data_bidi_remote,
+                parameters.initial_max_stream_data_bidi_remote,
+                "initial_max_stream_data_bidi_remote",
+            ),
+            (
+                remembered.initial_max_stream_data_uni,
+                parameters.initial_max_stream_data_uni,
+                "initial_max_stream_data_uni",
+            ),
+            (
+                remembered.initial_max_streams_bidi,
+                parameters.initial_max_streams_bidi,
+                "initial_max_streams_bidi",
+            ),
+            (
+                remembered.initial_max_streams_uni,
+                parameters.initial_max_streams_uni,
+                "initial_max_streams_uni",
+            ),
+            (
+                remembered.max_datagram_frame_size,
+                parameters.max_datagram_frame_size,
+                "max_datagram_frame_size",
+            ),
+            (
+                remembered.active_connection_id_limit,
+                parameters.active_connection_id_limit,
+                "active_connection_id_limit",
+            ),
+        ];
+        for (remembered, current, _name) in limits {
+            if current.unwrap_or(0) < remembered.unwrap_or(0) {
+                return Err(Error::ProtocolViolation(
+                    "сервер снизил transport parameter после 0-RTT",
+                ));
+            }
+        }
         Ok(())
     }
 }

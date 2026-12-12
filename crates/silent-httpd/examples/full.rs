@@ -5,6 +5,7 @@ use bytes::Bytes;
 use silent_http::StatusCode;
 use silent_httpd::{Http3Server, HttpServer, Request, Response, Service, WebTransportEcho};
 use silent_io::Runtime;
+use silent_quic::ZeroRttPolicy;
 use silent_tls::TlsAcceptor;
 
 #[derive(Clone, Copy)]
@@ -37,6 +38,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new()?;
     let http = HttpServer::bind(tcp_addr)?.tls(acceptor.clone());
     let h3 = Http3Server::bind(udp_addr, acceptor)?;
+    let h3 = match std::env::var("ZERO_RTT").as_deref() {
+        Ok("safe") => h3.zero_rtt(ZeroRttPolicy::SafeMethodsOnly),
+        Ok("allow") => h3.zero_rtt(ZeroRttPolicy::Allow),
+        _ => h3,
+    };
     let h3 = if std::env::var("WT").as_deref() == Ok("1") {
         h3.webtransport(Arc::new(WebTransportEcho))
     } else {

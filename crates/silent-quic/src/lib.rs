@@ -73,6 +73,7 @@ pub mod path;
 pub mod protection;
 pub mod recovery;
 pub mod retry;
+pub mod session;
 pub mod stream;
 pub mod tls;
 pub mod transport_params;
@@ -85,7 +86,7 @@ pub use congestion::{
 };
 pub use connection::{
     AddressedTransmit, Connection, ConnectionConfig, ConnectionEvent, EarlyDataPolicy, Role,
-    ServerOptions, ServerOptionsWithPreferredAddress, State,
+    ServerOptions, ServerOptionsWithPreferredAddress, State, ZeroRttPolicy,
 };
 pub use crypto::{
     client_initial_secret, derive_initial, hkdf_expand, hkdf_expand_label, hkdf_extract,
@@ -106,6 +107,10 @@ pub use recovery::{
     TimeoutEvent,
 };
 pub use retry::{RetryConfig, RetryTokenManager};
+pub use session::{
+    ClientSession, ClientSessionCache, DEFAULT_MAX_SESSION_AGE, DEFAULT_SESSION_CACHE_CAPACITY,
+    MAX_SESSION_CACHE_CAPACITY,
+};
 pub use stream::{Stream, StreamId, StreamWrite};
 pub use tls::Level;
 pub use transport_params::{PreferredAddress, TransportParameters, UnknownTransportParameter};
