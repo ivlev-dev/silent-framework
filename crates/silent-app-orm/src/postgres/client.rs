@@ -1,8 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use silent_io::{Shutdown, TcpStream};
+use silent_tls::TlsConnector;
 
 use crate::postgres::auth::{md5_password, ScramClient};
 use crate::postgres::codec;
@@ -16,7 +18,7 @@ use crate::postgres::message::{
 use crate::postgres::param::PgParam;
 use crate::postgres::portal::PgPortalStream;
 use crate::postgres::stream::PgRowStream;
-use crate::postgres::transport::PgTransport;
+use crate::postgres::transport::{self, PgTransport};
 
 const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const MAX_COPY_CHUNK_SIZE: usize = 1024 * 1024;
@@ -50,13 +52,21 @@ pub struct PgClient {
 
 impl PgClient {
     pub async fn connect(config: PgConfig) -> Result<Self, PgError> {
-        let address = config.resolve()?;
+        let tls = transport::build_tls(&config).await?;
+        Self::connect_with(config, tls).await
+    }
+
+    pub(crate) async fn connect_with(
+        config: PgConfig,
+        tls: Option<Arc<TlsConnector>>,
+    ) -> Result<Self, PgError> {
+        let address = config.resolve_async().await?;
         let stream = match config.connect_timeout {
-            Some(timeout) => TcpStream::connect_timeout(address, timeout).await,
+            Some(limit) => TcpStream::connect_timeout(address, limit).await,
             None => TcpStream::connect(address).await,
         }
         .map_err(PgError::Io)?;
-        let transport = open_transport(stream, &config).await?;
+        let transport = Box::pin(open_transport(stream, &config, tls)).await?;
         let mut client = Self {
             transport,
             address,
@@ -75,17 +85,31 @@ impl PgClient {
             transaction_depth: 0,
             pending_rollback: false,
         };
-        client.startup().await?;
+        match client.config.startup_timeout {
+            Some(limit) => match silent_io::timeout(limit, Box::pin(client.startup())).await {
+                Ok(result) => result?,
+                Err(silent_io::Error::TimedOut) => return Err(PgError::Timeout),
+                Err(error) => return Err(PgError::Io(error)),
+            },
+            None => Box::pin(client.startup()).await?,
+        }
         Ok(client)
     }
 
     async fn startup(&mut self) -> Result<(), PgError> {
-        let params = [
+        let options = self
+            .config
+            .statement_timeout
+            .map(|limit| format!("-c statement_timeout={}", limit.as_millis().max(1)));
+        let mut params = vec![
             ("user", self.config.user.as_str()),
             ("database", self.config.database.as_str()),
             ("client_encoding", "UTF8"),
             ("application_name", self.config.application_name.as_str()),
         ];
+        if let Some(options) = options.as_deref() {
+            params.push(("options", options));
+        }
         let startup = codec::startup(&params)?;
         self.send(&startup).await?;
         self.authenticate().await
@@ -1266,7 +1290,11 @@ impl CancelToken {
     }
 }
 
-async fn open_transport(stream: TcpStream, config: &PgConfig) -> Result<PgTransport, PgError> {
+async fn open_transport(
+    stream: TcpStream,
+    config: &PgConfig,
+    tls: Option<Arc<TlsConnector>>,
+) -> Result<PgTransport, PgError> {
     if config.sslmode == SslMode::Disable {
         return Ok(PgTransport::plain(stream));
     }
@@ -1289,7 +1317,10 @@ async fn open_transport(stream: TcpStream, config: &PgConfig) -> Result<PgTransp
     match response[0] {
         b'N' if config.sslmode == SslMode::Prefer => Ok(PgTransport::plain(stream)),
         b'N' => Err(PgError::TlsUnsupported),
-        b'S' => PgTransport::upgrade(stream, config).await,
+        b'S' => match tls {
+            Some(connector) => PgTransport::upgrade(stream, config, connector).await,
+            None => Err(PgError::TlsUnsupported),
+        },
         _ => Err(PgError::protocol("неожиданный ответ на SSLRequest")),
     }
 }

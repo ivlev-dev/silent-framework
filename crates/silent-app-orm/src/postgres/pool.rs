@@ -2,15 +2,18 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use silent_io::timeout;
+use silent_tls::TlsConnector;
 
 use crate::postgres::client::PgClient;
 use crate::postgres::config::PgConfig;
 use crate::postgres::error::PgError;
 use crate::postgres::transaction::PgTransaction;
+use crate::postgres::transport;
 
 const MAX_POOL_SIZE: usize = 1024;
 const HEALTH_CHECK_SQL: &str = "SELECT 1";
@@ -111,6 +114,7 @@ struct PoolState {
 struct PoolInner {
     config: PgConfig,
     options: PgPoolConfig,
+    tls: Option<Arc<TlsConnector>>,
     state: RefCell<PoolState>,
 }
 
@@ -126,10 +130,14 @@ impl PgPool {
 
     pub async fn with_config(config: PgConfig, options: PgPoolConfig) -> Result<Self, PgError> {
         options.validate()?;
+        let mut config = config;
+        config.address = Some(config.resolve_async().await?);
+        let tls = transport::build_tls(&config).await?;
         let pool = Self {
             inner: Rc::new(PoolInner {
                 config,
                 options: options.clone(),
+                tls,
                 state: RefCell::new(PoolState {
                     idle: VecDeque::with_capacity(options.min_idle),
                     total: 0,
@@ -142,7 +150,7 @@ impl PgPool {
             }),
         };
         for _ in 0..options.min_idle {
-            match PgClient::connect(pool.inner.config.clone()).await {
+            match pool.open_connection().await {
                 Ok(client) => {
                     let now = Instant::now();
                     let mut state = pool.inner.state.borrow_mut();
@@ -163,14 +171,22 @@ impl PgPool {
         Ok(pool)
     }
 
+    async fn open_connection(&self) -> Result<PgClient, PgError> {
+        Box::pin(PgClient::connect_with(
+            self.inner.config.clone(),
+            self.inner.tls.clone(),
+        ))
+        .await
+    }
+
     pub async fn acquire(&self) -> Result<PgConnection, PgError> {
         match self.inner.options.acquire_timeout {
-            Some(duration) => match timeout(duration, self.acquire_inner()).await {
+            Some(duration) => match timeout(duration, Box::pin(self.acquire_inner())).await {
                 Ok(result) => result,
                 Err(silent_io::Error::TimedOut) => Err(PgError::Timeout),
                 Err(error) => Err(PgError::Io(error)),
             },
-            None => self.acquire_inner().await,
+            None => Box::pin(self.acquire_inner()).await,
         }
     }
 
@@ -200,7 +216,7 @@ impl PgPool {
             }
             if self.reserve()? {
                 let reservation = Reservation::new(self);
-                match PgClient::connect(self.inner.config.clone()).await {
+                match self.open_connection().await {
                     Ok(client) => {
                         reservation.commit();
                         self.record_created();

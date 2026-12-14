@@ -2,6 +2,8 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use silent_io::spawn_blocking;
+
 use crate::postgres::error::PgError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,7 +45,10 @@ pub struct PgConfig {
     pub ssl_client_cert: Option<(PathBuf, PathBuf)>,
     pub ssl_server_name: Option<String>,
     pub connect_timeout: Option<Duration>,
+    pub startup_timeout: Option<Duration>,
+    pub statement_timeout: Option<Duration>,
     pub application_name: String,
+    pub address: Option<SocketAddr>,
 }
 
 impl PgConfig {
@@ -59,7 +64,10 @@ impl PgConfig {
             ssl_client_cert: None,
             ssl_server_name: None,
             connect_timeout: None,
+            startup_timeout: None,
+            statement_timeout: None,
             application_name: "silent-app-orm".to_owned(),
+            address: None,
         }
     }
 
@@ -116,12 +124,32 @@ impl PgConfig {
         self
     }
 
+    pub fn startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = Some(timeout);
+        self
+    }
+
+    pub fn statement_timeout(mut self, timeout: Duration) -> Self {
+        self.statement_timeout = Some(timeout);
+        self
+    }
+
+    pub fn address(mut self, address: SocketAddr) -> Self {
+        self.address = Some(address);
+        self
+    }
+
     pub fn application_name(mut self, name: impl Into<String>) -> Self {
         self.application_name = name.into();
         self
     }
 
+    /// Синхронный резолв адреса. `getaddrinfo` блокирует вызывающий поток;
+    /// в асинхронном коде используйте [`PgConfig::resolve_async`].
     pub fn resolve(&self) -> Result<SocketAddr, PgError> {
+        if let Some(address) = self.address {
+            return Ok(address);
+        }
         if let Ok(ip) = self.host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, self.port));
         }
@@ -129,6 +157,26 @@ impl PgConfig {
             .to_socket_addrs()
             .map_err(|_| PgError::Config("не удалось разрешить адрес сервера"))?;
         addresses
+            .next()
+            .ok_or(PgError::Config("хост не вернул ни одного адреса"))
+    }
+
+    /// Резолв адреса без блокировки reactor-потока: `getaddrinfo` выполняется
+    /// в пуле [`silent_io::spawn_blocking`]. Заданный `address` возвращается сразу.
+    pub async fn resolve_async(&self) -> Result<SocketAddr, PgError> {
+        if let Some(address) = self.address {
+            return Ok(address);
+        }
+        if let Ok(ip) = self.host.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, self.port));
+        }
+        let host = self.host.clone();
+        let port = self.port;
+        let addresses = spawn_blocking(move || (host.as_str(), port).to_socket_addrs())
+            .await
+            .map_err(|_| PgError::Config("не удалось разрешить адрес сервера"))?;
+        addresses
+            .into_iter()
             .next()
             .ok_or(PgError::Config("хост не вернул ни одного адреса"))
     }
@@ -149,6 +197,30 @@ mod tests {
             Ok(SslMode::VerifyFull)
         ));
         assert!(SslMode::parse("on").is_err());
+    }
+
+    #[test]
+    fn address_overrides_host_without_dns() {
+        let address: SocketAddr = "127.0.0.1:6543".parse().unwrap();
+        let config = PgConfig::new("user", "db")
+            .host("unresolvable.invalid")
+            .address(address);
+        assert_eq!(config.resolve().unwrap(), address);
+        assert_eq!(
+            silent_io::block_on(config.resolve_async())
+                .unwrap()
+                .unwrap(),
+            address
+        );
+    }
+
+    #[test]
+    fn resolve_async_uses_resolver_pool_for_hostname() {
+        let config = PgConfig::new("user", "db").host("localhost");
+        let address = silent_io::block_on(config.resolve_async())
+            .unwrap()
+            .unwrap();
+        assert_eq!(address.port(), 5432);
     }
 
     #[test]

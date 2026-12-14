@@ -5769,3 +5769,88 @@ fn integration_migrations_checksum_and_concurrent_apply() {
         })
         .unwrap();
 }
+
+#[test]
+fn address_skips_dns_resolution() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+    });
+    let config = PgConfig::new("postgres", "app")
+        .host("unresolvable.invalid")
+        .password("secret")
+        .address(address);
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            PgClient::connect(config).await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn pool_uses_preconfigured_address_without_dns() {
+    let address = spawn_pool_server(1);
+    let config = PgConfig::new("postgres", "app")
+        .host("unresolvable.invalid")
+        .password("secret")
+        .address(address);
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let pool = PgPool::with_config(config, PgPoolConfig::new(1)).await?;
+            let connection = pool.acquire().await?;
+            drop(connection);
+            pool.close();
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn startup_timeout_reports_timeout_for_silent_server() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_secs(2));
+            drop(stream);
+        }
+    });
+    let config = config(address).startup_timeout(Duration::from_millis(100));
+
+    let runtime = Runtime::new().unwrap();
+    let error = runtime.run(async move { PgClient::connect(config).await });
+    assert!(matches!(error, Err(PgError::Timeout)), "{error:?}");
+}
+
+#[test]
+fn statement_timeout_is_sent_as_startup_option() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let address = spawn_server(move |stream| {
+        let params = read_startup(stream);
+        sender.send(params).unwrap();
+        send_handshake_ok(stream);
+    });
+    let config = config(address).statement_timeout(Duration::from_millis(1500));
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            PgClient::connect(config).await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+
+    let params = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("параметры startup");
+    let options = params
+        .iter()
+        .find(|(name, _)| name == "options")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(options, Some("-c statement_timeout=1500"));
+}

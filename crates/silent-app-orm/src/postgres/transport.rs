@@ -1,11 +1,12 @@
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
 use rustls::pki_types::CertificateDer;
 use silent_io::{Shutdown, TcpStream};
 use silent_tls::{ReadOutcome, TlsClientSession, TlsConnector, TlsError};
 
-use crate::postgres::config::PgConfig;
+use crate::postgres::config::{PgConfig, SslMode};
 use crate::postgres::error::PgError;
 
 const TLS_PLAINTEXT_BUFFER: usize = 16 * 1024;
@@ -27,8 +28,11 @@ impl PgTransport {
         Self::Plain(stream)
     }
 
-    pub(crate) async fn upgrade(stream: TcpStream, config: &PgConfig) -> Result<Self, PgError> {
-        let connector = connector(config)?;
+    pub(crate) async fn upgrade(
+        stream: TcpStream,
+        config: &PgConfig,
+        connector: Arc<TlsConnector>,
+    ) -> Result<Self, PgError> {
         let server_name = config.ssl_server_name.as_deref().unwrap_or(&config.host);
         let session = connector.connect(server_name).map_err(PgError::Tls)?;
         let mut tls = TlsStream {
@@ -169,10 +173,15 @@ impl TlsStream {
     }
 }
 
-fn connector(config: &PgConfig) -> Result<TlsConnector, PgError> {
+pub(crate) async fn build_tls(config: &PgConfig) -> Result<Option<Arc<TlsConnector>>, PgError> {
+    if config.sslmode == SslMode::Disable {
+        return Ok(None);
+    }
     let verifying = config.sslmode.verifies_certificate();
     let mut connector = match &config.ssl_root_cert {
-        Some(path) => TlsConnector::from_der(load_certificates(path)?).map_err(PgError::Tls)?,
+        Some(path) => {
+            TlsConnector::from_der(load_certificates(path).await?).map_err(PgError::Tls)?
+        }
         None if verifying => match TlsConnector::from_native_roots() {
             Ok(connector) => connector,
             Err(_) => TlsConnector::from_webpki_roots(),
@@ -180,18 +189,35 @@ fn connector(config: &PgConfig) -> Result<TlsConnector, PgError> {
         None => TlsConnector::insecure_for_tests(),
     };
     if let Some((certificate, key)) = &config.ssl_client_cert {
-        let certificate =
-            std::fs::read(certificate).map_err(|error| PgError::Tls(TlsError::Io(error)))?;
-        let key = std::fs::read(key).map_err(|error| PgError::Tls(TlsError::Io(error)))?;
+        let certificate = read_file(certificate).await?;
+        let key = read_file(key).await?;
         connector = connector
             .with_client_auth(&certificate, &key)
             .map_err(PgError::Tls)?;
     }
-    Ok(connector)
+    Ok(Some(Arc::new(connector)))
 }
 
-fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, PgError> {
-    let data = std::fs::read(path).map_err(|error| PgError::Tls(TlsError::Io(error)))?;
+async fn read_file(path: &Path) -> Result<Vec<u8>, PgError> {
+    let file = silent_io::File::open(path).await.map_err(tls_io)?;
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buffer).await.map_err(tls_io)?;
+        if read == 0 {
+            let _ = file.close();
+            return Ok(data);
+        }
+        data.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn tls_io(error: silent_io::Error) -> PgError {
+    PgError::Tls(TlsError::Io(error.into()))
+}
+
+async fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, PgError> {
+    let data = read_file(path).await?;
     let certificates = rustls_pemfile::certs(&mut Cursor::new(data))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| PgError::Tls(TlsError::Io(error)))?;
@@ -211,6 +237,10 @@ mod tests {
         PgConfig::new("user", "db").sslmode(mode)
     }
 
+    fn build(config: &PgConfig) -> Result<Option<Arc<TlsConnector>>, PgError> {
+        silent_io::block_on(build_tls(config)).expect("runtime")
+    }
+
     #[test]
     fn modes_without_roots_build_connector() {
         for mode in [
@@ -220,7 +250,7 @@ mod tests {
             SslMode::VerifyCa,
             SslMode::VerifyFull,
         ] {
-            assert!(connector(&config_without_roots(mode)).is_ok());
+            assert!(build(&config_without_roots(mode)).is_ok());
         }
     }
 
@@ -233,7 +263,7 @@ mod tests {
         let config = PgConfig::new("user", "db")
             .sslmode(SslMode::VerifyFull)
             .ssl_root_cert(&path);
-        assert!(matches!(connector(&config), Err(PgError::Tls(_))));
+        assert!(matches!(build(&config), Err(PgError::Tls(_))));
     }
 
     #[test]
@@ -251,7 +281,7 @@ mod tests {
         let config = PgConfig::new("user", "db")
             .sslmode(SslMode::VerifyFull)
             .ssl_root_cert(&path);
-        assert!(connector(&config).is_ok());
+        assert!(build(&config).is_ok());
         let _ = std::fs::remove_file(&path);
     }
 }
