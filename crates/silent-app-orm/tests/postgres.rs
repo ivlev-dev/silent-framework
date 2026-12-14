@@ -4054,14 +4054,14 @@ fn integration_listener_receives_notify() {
     runtime
         .run(async {
             let mut listener = PgListener::connect(real_pg_config()).await?;
-            listener.listen("silent_events").await?;
+            listener.listen("silent_events_listener").await?;
             let mut notifier = PgClient::connect(real_pg_config()).await?;
-            notifier.notify("silent_events", "payload").await?;
+            notifier.notify("silent_events_listener", "payload").await?;
             let notification = listener
                 .next(Some(Duration::from_secs(5)))
                 .await?
                 .ok_or_else(|| PgError::Conversion("уведомление не получено"))?;
-            assert_eq!(notification.channel, "silent_events");
+            assert_eq!(notification.channel, "silent_events_listener");
             assert_eq!(notification.payload, "payload");
             listener.unlisten_all().await?;
             listener.terminate().await?;
@@ -5853,4 +5853,37 @@ fn statement_timeout_is_sent_as_startup_option() {
         .find(|(name, _)| name == "options")
         .map(|(_, value)| value.as_str());
     assert_eq!(options, Some("-c statement_timeout=1500"));
+}
+
+#[test]
+fn ensure_table_tolerates_concurrent_create() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert!(
+            expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
+        );
+        send(
+            stream,
+            b'E',
+            &server_error(
+                "23505",
+                "duplicate key value violates unique constraint \"pg_type_typname_nsp_index\"",
+            ),
+        );
+        send_ready(stream, b'I');
+        assert!(expect_simple(stream).starts_with("ALTER TABLE \"_silent_migrations\""));
+        send_command(stream, "ALTER TABLE", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut runner = MigrationRunner::new(&mut client);
+            runner.ensure_table().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
 }

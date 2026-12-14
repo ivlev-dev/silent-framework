@@ -190,7 +190,7 @@ impl PgClient {
     pub async fn simple_query(&mut self, sql: &str) -> Result<QueryResult, PgError> {
         self.ready_for_command().await?;
         self.send(&message::simple_query(sql)?).await?;
-        self.collect_results().await
+        Box::pin(self.collect_results()).await
     }
 
     pub async fn query_params(

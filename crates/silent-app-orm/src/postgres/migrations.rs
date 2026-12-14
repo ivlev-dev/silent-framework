@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use ring::digest::{digest, SHA256};
 
 use crate::postgres::client::PgClient;
-use crate::postgres::error::PgError;
+use crate::postgres::error::{PgError, SqlState};
 use crate::postgres::message::PgValue;
 use crate::postgres::transaction::PgTransaction;
 
@@ -76,7 +76,13 @@ impl<'a> MigrationRunner<'a> {
     }
 
     pub async fn ensure_table(&mut self) -> Result<(), PgError> {
-        self.client.simple_query(CREATE_TABLE_SQL).await?;
+        match self.client.simple_query(CREATE_TABLE_SQL).await {
+            Ok(_) => {}
+            Err(PgError::Server(error))
+                if error.code == SqlState::UNIQUE_VIOLATION
+                    && error.message.contains("pg_type_typname_nsp_index") => {}
+            Err(error) => return Err(error),
+        }
         self.client.simple_query(ADD_CHECKSUM_SQL).await?;
         Ok(())
     }
@@ -102,7 +108,7 @@ impl<'a> MigrationRunner<'a> {
     pub async fn apply(&mut self, migrations: &[Migration]) -> Result<ApplyReport, PgError> {
         let ordered = validated(migrations)?;
         self.lock().await?;
-        let result = self.apply_locked(&ordered).await;
+        let result = Box::pin(self.apply_locked(&ordered)).await;
         let unlock = self.unlock().await;
         match result {
             Ok(report) => {
@@ -137,7 +143,7 @@ impl<'a> MigrationRunner<'a> {
                 report.skipped.push(migration.version);
                 continue;
             }
-            self.apply_one(migration).await?;
+            Box::pin(self.apply_one(migration)).await?;
             report.applied.push(migration.version);
         }
         Ok(report)
@@ -167,12 +173,12 @@ impl<'a> MigrationRunner<'a> {
     }
 
     async fn apply_one(&mut self, migration: &Migration) -> Result<(), PgError> {
-        let mut transaction = self.client.begin().await?;
-        if let Err(error) = run_migration(&mut transaction, migration).await {
-            let _ = transaction.rollback().await;
+        let mut transaction = Box::pin(self.client.begin()).await?;
+        if let Err(error) = Box::pin(run_migration(&mut transaction, migration)).await {
+            let _ = Box::pin(transaction.rollback()).await;
             return Err(error);
         }
-        transaction.commit().await
+        Box::pin(transaction.commit()).await
     }
 }
 

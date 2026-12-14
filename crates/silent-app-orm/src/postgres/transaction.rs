@@ -373,7 +373,7 @@ impl PgClient {
             ));
         }
         let sql = options.begin_sql();
-        self.simple_query(&sql).await?;
+        Box::pin(self.simple_query(&sql)).await?;
         self.enter_transaction();
         Ok(PgTransaction::new(self, options))
     }
