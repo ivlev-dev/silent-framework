@@ -9,7 +9,7 @@ use crate::middleware::{Middleware, Next};
 pub struct LogEntry<'a> {
     pub request_id: Option<&'a str>,
     pub method: &'a str,
-    pub path: &'a str,
+    pub route: &'a str,
     pub status: u16,
     pub latency_us: u64,
     pub bytes_out: u64,
@@ -36,7 +36,7 @@ impl LogSink for NoopSink {
 pub struct LogRecord {
     pub request_id: Option<String>,
     pub method: String,
-    pub path: String,
+    pub route: String,
     pub status: u16,
     pub latency_us: u64,
     pub bytes_out: u64,
@@ -83,7 +83,7 @@ impl LogSink for CapturingSink {
         let record = LogRecord {
             request_id: entry.request_id.map(str::to_owned),
             method: entry.method.to_owned(),
-            path: entry.path.to_owned(),
+            route: entry.route.to_owned(),
             status: entry.status,
             latency_us: entry.latency_us,
             bytes_out: entry.bytes_out,
@@ -120,7 +120,7 @@ impl Middleware for AccessLog {
         let sink = Arc::clone(&self.sink);
         let started = Instant::now();
         let method = ctx.method().as_str().to_owned();
-        let path = String::from_utf8_lossy(ctx.path()).into_owned();
+        let route = ctx.route_template().unwrap_or("unmatched").to_owned();
         let request_id = ctx.request_id().map(str::to_owned);
         Box::pin(async move {
             let response = next.run(ctx).await;
@@ -128,7 +128,7 @@ impl Middleware for AccessLog {
             sink.log(&LogEntry {
                 request_id: request_id.as_deref(),
                 method: &method,
-                path: &path,
+                route: &route,
                 status: response.status.as_u16(),
                 latency_us,
                 bytes_out: response.body.len() as u64,

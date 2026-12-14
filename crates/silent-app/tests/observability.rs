@@ -437,7 +437,7 @@ fn access_log_records_request_id_statuses_and_bytes() {
 
     assert_eq!(entries[0].request_id.as_deref(), Some("abc-123"));
     assert_eq!(entries[0].method, "GET");
-    assert_eq!(entries[0].path, "/ok");
+    assert_eq!(entries[0].route, "/ok");
     assert_eq!(entries[0].status, 200);
     assert_eq!(entries[0].bytes_out, ok.body.len() as u64);
     assert_eq!(header(&ok, "x-request-id").as_deref(), Some("abc-123"));

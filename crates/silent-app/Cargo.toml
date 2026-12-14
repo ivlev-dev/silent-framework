@@ -17,6 +17,7 @@ serde_json.workspace = true
 serde_urlencoded = "0.7"
 silent-http.workspace = true
 silent-httpd.workspace = true
+silent-io.workspace = true
 silent-ssr.workspace = true
 silent-app-macros.workspace = true
 silent-ws.workspace = true
@@ -30,7 +31,6 @@ name = "ssr"
 required-features = ["tsx"]
 
 [dev-dependencies]
-silent-io.workspace = true
 silent-app-events.workspace = true
 silent-app-orm.workspace = true
 tempfile = "3"

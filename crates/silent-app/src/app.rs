@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
@@ -9,6 +10,8 @@ use silent_httpd::{Message, Request, Response, Service, WebSocketConfig, WebSock
 
 use crate::config::{Config, ConfigError};
 use crate::context::RequestContext;
+use crate::cors::{Cors, CorsConfig};
+use crate::csrf::{Csrf, CsrfConfig};
 use crate::di::{AppContext, DiError, Injectable};
 use crate::error::AppError;
 use crate::handler::{BoxFuture, Handler, StaticHandler};
@@ -17,8 +20,10 @@ use crate::lifecycle::{Lifecycle, LifecycleErrors};
 use crate::metrics::{Metrics, MetricsMiddleware};
 use crate::middleware::{run_chain, Middleware};
 use crate::router::RoutePattern;
+use crate::security_headers::{SecurityHeaders, SecurityHeadersConfig};
 use crate::session::{MemorySessionStore, SessionConfig, SessionMiddleware, SessionStore};
 use crate::state::StateMap;
+use crate::timeout::Timeout;
 use crate::url::{join_paths, parse_query};
 use crate::websocket::WebSocket;
 
@@ -39,7 +44,7 @@ impl Route {
     }
 }
 
-type Resolved = (u32, HashMap<String, String>, Arc<dyn Handler>);
+type Resolved = (u32, HashMap<String, String>, Arc<dyn Handler>, Arc<str>);
 
 pub trait Controller {
     fn register(self, app: App) -> App;
@@ -402,6 +407,22 @@ impl App {
         self.with_metrics_instance(Metrics::new())
     }
 
+    pub fn with_csrf(self, config: CsrfConfig) -> Self {
+        self.with_middleware(Csrf::new(config))
+    }
+
+    pub fn with_security_headers(self, config: SecurityHeadersConfig) -> Self {
+        self.with_middleware(SecurityHeaders::new(config))
+    }
+
+    pub fn with_cors(self, config: CorsConfig) -> Self {
+        self.with_middleware(Cors::new(config))
+    }
+
+    pub fn with_timeout(self, duration: Duration) -> Self {
+        self.with_middleware(Timeout::new(duration))
+    }
+
     pub fn with_metrics_instance(self, metrics: Metrics) -> Self {
         let middleware = MetricsMiddleware::new(metrics.clone());
         self.with_state(metrics).with_middleware(middleware)
@@ -476,9 +497,14 @@ impl App {
                     let score = route.pattern.specificity();
                     if matched
                         .as_ref()
-                        .is_none_or(|(current, _, _)| score > *current)
+                        .is_none_or(|(current, _, _, _)| score > *current)
                     {
-                        matched = Some((score, params, Arc::clone(&route.handler)));
+                        matched = Some((
+                            score,
+                            params,
+                            Arc::clone(&route.handler),
+                            Arc::from(route.pattern.raw()),
+                        ));
                     }
                 }
             }
@@ -491,22 +517,24 @@ impl App {
                         let score = route.pattern.specificity();
                         if matched
                             .as_ref()
-                            .is_none_or(|(current, _, _)| score > *current)
+                            .is_none_or(|(current, _, _, _)| score > *current)
                         {
-                            matched = Some((score, params, Arc::clone(&route.handler)));
+                            matched = Some((
+                                score,
+                                params,
+                                Arc::clone(&route.handler),
+                                Arc::from(route.pattern.raw()),
+                            ));
                         }
                     }
                 }
             }
         }
 
-        if let Some((_, params, handler)) = matched {
-            return run_chain(
-                self.middleware.clone(),
-                0,
-                handler,
-                RequestContext::new(request, params, query, self.state.clone()),
-            );
+        if let Some((_, params, handler, template)) = matched {
+            let mut context = RequestContext::new(request, params, query, self.state.clone());
+            context.set_route_template(template);
+            return run_chain(self.middleware.clone(), 0, handler, context);
         }
 
         if allowed.contains("GET") {
@@ -534,12 +562,9 @@ impl App {
             Arc::new(StaticHandler(Response::not_found()))
         };
 
-        run_chain(
-            self.middleware.clone(),
-            0,
-            terminal,
-            RequestContext::new(request, HashMap::new(), query, self.state.clone()),
-        )
+        let mut context = RequestContext::new(request, HashMap::new(), query, self.state.clone());
+        context.set_route_template("unmatched");
+        run_chain(self.middleware.clone(), 0, terminal, context)
     }
 }
 

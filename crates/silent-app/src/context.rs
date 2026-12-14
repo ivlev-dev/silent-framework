@@ -19,6 +19,7 @@ pub struct RequestContext {
     state: StateMap,
     extensions: StateMap,
     request_id: Option<Arc<str>>,
+    route_template: Option<Arc<str>>,
 }
 
 impl RequestContext {
@@ -35,6 +36,7 @@ impl RequestContext {
             state,
             extensions: StateMap::new(),
             request_id: None,
+            route_template: None,
         }
     }
 
@@ -44,6 +46,14 @@ impl RequestContext {
 
     pub fn path(&self) -> &[u8] {
         self.request.path()
+    }
+
+    pub fn route_template(&self) -> Option<&str> {
+        self.route_template.as_deref()
+    }
+
+    pub fn set_route_template(&mut self, template: impl Into<Arc<str>>) {
+        self.route_template = Some(template.into());
     }
 
     pub fn body(&self) -> &[u8] {
