@@ -1,6 +1,6 @@
 # Silent Framework — архитектура backend-фреймворка (ADR)
 
-Статус: предложено. Дата: 2026-12-12. Область: крейты `silent-app`, `silent-app-macros`, `silent-app-orm`, `silent-app-events`, `silent-ssr`.
+Статус: принято, реализуется. Дата: 2026-12-12. Область: крейты `silent-app`, `silent-app-macros`, `silent-app-orm`, `silent-app-events`, `silent-ssr`.
 
 Документ фиксирует устройство backend-направления Silent Framework поверх готового `silent-httpd`. Транспорт, протоколы и `Service` описаны в `docs/server/architecture.md`; SSR — в `docs/backend/ssr.md`. Код в этом документе не проектируется: фиксируются контракты, границы и порядок работ.
 
@@ -440,6 +440,8 @@ uow.commit().await?;
 
 Состояние соединения — sans-io автомат; `silent-io` предоставляет чтение, запись, таймеры и отмену. Это позволяет тестировать протокол на записанных байтах и переиспользовать его в бенчмарках.
 
+DNS-резолв не выполняется на reactor-потоке: `resolve_async` уводит `getaddrinfo` в `silent-io::spawn_blocking` (ограниченный пул потоков), а `PgPool::with_config` резолвит адрес один раз при создании и передаёт готовый `SocketAddr` новым соединениям (`PgConfig::address`).
+
 ### 5.4. Пул, подготовленные запросы и кэш
 
 - Пул — per-worker, ограниченный `max_connections`, `min_idle`, `acquire_timeout`, `max_lifetime`. Соединения не мигрируют между reactor'ами.
@@ -449,6 +451,8 @@ uow.commit().await?;
 - Кэш результатов — только явный, с ключом `(sql, params, auth_scope)`, TTL и инвалидацией через события. По умолчанию выключен.
 - Health check: `SELECT 1` при выдаче из пула после простоя; повторное подключение с backoff и лимитом.
 - Очередь ожидания соединения ограничена; при переполнении — `503`, а не рост памяти.
+- TLS-конфигурация собирается один раз на пул; сертификаты читаются асинхронно через `silent-io::File`, без `std::fs` на reactor-потоке.
+- Таймауты: `connect_timeout` на TCP-подключение, `startup_timeout` на handshake и аутентификацию, `statement_timeout` уходит серверу как `options=-c statement_timeout=...`.
 - Метрики: время ожидания, занятость пула, ошибки, отмены, размер statement cache.
 
 ### 5.5. Транзакции, повторы и outbox
@@ -589,9 +593,9 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 | B3 | готово | `#[derive(Validate)]`, `Validated`/`ValidatedQuery`, 422 JSON, `Bearer`/`Basic`/`Auth<T>` | content negotiation |
 | B4 | частично | MVC-контроллеры, application service в примере `examples/full.rs`, `MemoryRepository`/`UnitOfWork` | формальный каталог DDD-модулей, кэш, спека репозиториев |
 | B5 | частично | typed `EventBus`, envelope/meta, изоляция паник, `MemoryOutbox` + `PersistentBus` (at-least-once, backoff) | внешний брокер, межпроцессная доставка, таймеры handler'ов |
-| B6 | частично | metrics, rate limit, health, access log, graceful shutdown (SIGINT/SIGTERM, drain, `ServerStats`) | Prometheus/OTLP-экспорт, распределённый rate limit |
-| B7 | частично | wire v3, TLS, пул, `PgRepository`, COPY IN/OUT (text и binary), LISTEN/NOTIFY + `PgListener` с reconnect, binary-результаты/параметры (arrays/json), portal suspend, advisory locks, streaming rows, миграции; проверено на `postgres:16` | внешний ticket store, LISTEN в нескольких воркерах, checksums миграций |
-| B8 | частично | native Rust SSR, `SsrEngine` (worker-affine), TSX→QuickJS→HTTP, streaming HTML, `HydrationManifest` с nonce/modulepreload, пример полного приложения | progressive SSR, production-бенчмарки SSR, Vite-манифест/импорт-карты |
+| B6 | частично | metrics, rate limit, health, access log, graceful shutdown (SIGINT/SIGTERM, drain, `ServerStats`), JWT (`JwtAuth`, HS256, iss/aud/leeway), cookie-сессии с HMAC-подписью и `MemorySessionStore` | CSRF, Prometheus/OTLP-экспорт, внешний session store, распределённый rate limit |
+| B7 | частично | wire v3, TLS, пул с `min_idle`/`acquire_timeout`/`idle_timeout`/`max_lifetime`/`health_check`, `PgRepository`, COPY IN/OUT (text и binary), LISTEN/NOTIFY + `PgListener` с reconnect, binary-результаты/параметры (arrays/json), portal suspend, advisory locks, streaming rows, транзакции с isolation/savepoints, checksums миграций, неблокирующий DNS и кэш TLS; проверено на `postgres:16` | внешний ticket store, LISTEN в нескольких воркерах |
+| B8 | частично | native Rust SSR, `SsrEngine` (worker-affine), TSX→QuickJS→HTTP, streaming HTML, `HydrationManifest` с nonce/modulepreload, адаптер Vite (`from_vite`/`from_vite_file`), пример полного приложения | progressive SSR, production-бенчмарки SSR |
 
 Проверки: `cargo test` по backend-крейтам, `clippy -D warnings`, `fmt --check`; серверные conformance-наборы не затронуты.
 
@@ -627,8 +631,9 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 
 ## 11. Текущий статус
 
-- `silent-app`, `silent-app-macros`, `silent-app-orm`, `silent-app-events`, `silent-ssr` созданы как скелеты; публичных контрактов пока нет.
-- `silent-app-macros` содержит только заглушку `#[controller]`.
-- `silent-httpd` предоставляет `Service`, `Request`, `Response`, WebSocket upgrade и worker-модель; streaming-тел и фабрики сервиса на worker пока нет.
-- Серверное направление прошло M0–M9; M10 в предварительных замерах, как описано в `docs/server/architecture.md`. Backend использует сервер как транспорт, не меняя протоколы.
-- Следующий шаг — B0: зафиксировать этот ADR, `docs/backend/ssr.md`, скелеты API и example, затем B1.
+- Этапы B0–B8 закрыты в объёме, зафиксированном в §9.1; B2, B4–B8 остаются частичными по пунктам «Осталось».
+- `silent-app` даёт `App`/`Service`, router, extractors, validation, middleware, JWT, cookie-сессии, metrics, rate limit, health и graceful shutdown.
+- `silent-app-orm` работает с Postgres по wire protocol на io_uring без Tokio: пул, транзакции/savepoints, миграции с checksums, COPY, LISTEN/NOTIFY, streaming rows.
+- `silent-ssr` исполняет Rust/TSX и JS-бандлы в процессе, поддерживает streaming HTML и Vite-манифест для гидрации.
+- `silent-io` дополнительно предоставляет `spawn_blocking` — ограниченный пул потоков для DNS и других блокирующих вызовов.
+- Серверное направление прошло M0–M9; M10 в предварительных замерах, как описано в `docs/server/architecture.md`.
