@@ -621,8 +621,7 @@ impl Core {
     fn poll_task(&self, key: u64) {
         let index = (key & 0xffff_ffff) as usize;
         let generation = (key >> 32) as u32;
-        let Some((mut future, waker)) =
-            self.sched.borrow_mut().take_for_poll(index, generation)
+        let Some((mut future, waker)) = self.sched.borrow_mut().take_for_poll(index, generation)
         else {
             return;
         };
