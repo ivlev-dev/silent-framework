@@ -12,7 +12,7 @@ use silent_h3::{
     Connection as H3Connection, ControlStream, Encoder, Field, Frame, FrameType, Http3Event,
     Limits as H3Limits, Settings,
 };
-use silent_httpd::{Http3Server, Request, Response, Service, WebTransportEcho};
+use silent_httpd::{Http3Server, Request, Response, Service, WebTransportConfig, WebTransportEcho};
 use silent_io::Runtime;
 use silent_quic::frame::Direction;
 use silent_quic::{
@@ -46,7 +46,7 @@ fn start_server() -> (SocketAddr, CertificateDer<'static>) {
         let runtime = Runtime::new().unwrap();
         let server = Http3Server::bind("127.0.0.1:0".parse().unwrap(), acceptor)
             .unwrap()
-            .webtransport(Arc::new(WebTransportEcho));
+            .webtransport_with(Arc::new(WebTransportEcho), WebTransportConfig::any_origin());
         sender.send(server.local_addr()).unwrap();
         runtime
             .block_on(async move { server.serve(TestService).await })

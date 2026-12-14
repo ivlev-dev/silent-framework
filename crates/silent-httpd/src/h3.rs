@@ -243,11 +243,21 @@ impl Http3Session {
         data: &[u8],
         end_stream: bool,
     ) -> Result<Vec<Http3Request>, SessionError> {
+        self.feed_stream_with(stream_id, data, end_stream, false)
+    }
+
+    pub fn feed_stream_with(
+        &mut self,
+        stream_id: u64,
+        data: &[u8],
+        end_stream: bool,
+        early: bool,
+    ) -> Result<Vec<Http3Request>, SessionError> {
         if !self.started {
             return Err(SessionError::NotStarted);
         }
         let route = match self.webtransport.as_mut() {
-            Some(webtransport) => webtransport.feed_stream(stream_id, data, end_stream)?,
+            Some(webtransport) => webtransport.feed_stream(stream_id, data, end_stream, early)?,
             None => Route::Http(None),
         };
         let buffered: Vec<u8>;
@@ -267,7 +277,7 @@ impl Http3Session {
         for event in events {
             match event {
                 Http3Event::Headers { stream_id, fields } => {
-                    if self.handle_webtransport_headers(stream_id, &fields)? {
+                    if self.handle_webtransport_headers(stream_id, &fields, early)? {
                         continue;
                     }
                     let head = decode_request(&fields, &self.limits)?;
@@ -453,6 +463,7 @@ impl Http3Session {
         &mut self,
         stream_id: u64,
         fields: &[Field],
+        early: bool,
     ) -> Result<bool, SessionError> {
         let Some(webtransport) = self.webtransport.as_mut() else {
             return Ok(false);
@@ -460,6 +471,10 @@ impl Http3Session {
         let Ok(request) = WebTransportRequest::parse(fields) else {
             return Ok(false);
         };
+        if early {
+            let _ = self.respond(stream_id, &Response::empty(StatusCode::TOO_EARLY));
+            return Ok(true);
+        }
         let decision = webtransport.start_session(stream_id, &request);
         match decision {
             ConnectDecision::Accepted(fields) => {

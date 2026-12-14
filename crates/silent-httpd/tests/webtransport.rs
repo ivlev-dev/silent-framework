@@ -17,6 +17,7 @@ use silent_webtransport::{
 struct Recorder {
     streams: Mutex<Vec<(u64, Vec<u8>)>>,
     datagrams: Mutex<Vec<Vec<u8>>>,
+    controls: Mutex<Vec<String>>,
     closed: AtomicUsize,
 }
 
@@ -36,6 +37,13 @@ impl WebTransportService for Recorder {
 
     fn on_close(&self, _session: SessionId) {
         self.closed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_control(&self, _session: SessionId, capsule: &ControlCapsule) {
+        self.controls
+            .lock()
+            .expect("lock")
+            .push(format!("{capsule:?}"));
     }
 }
 
@@ -80,9 +88,19 @@ fn headers_frame(iterator: &mut Encoder, stream_id: u64, fields: &[Field]) -> Ve
 }
 
 fn open_session(session: &mut Http3Session, origin: &str) -> (u16, Option<String>, bool) {
+    open_session_with(session, origin, false)
+}
+
+fn open_session_with(
+    session: &mut Http3Session,
+    origin: &str,
+    early: bool,
+) -> (u16, Option<String>, bool) {
     let mut encoder = Encoder::new(0);
     let bytes = headers_frame(&mut encoder, 0, &connect_fields(origin));
-    let requests = session.feed_stream(0, &bytes, false).expect("connect");
+    let requests = session
+        .feed_stream_with(0, &bytes, false, early)
+        .expect("connect");
     assert!(requests.is_empty());
     let frames = drain(session);
     let response = frames
@@ -133,7 +151,7 @@ fn data_bytes(kind: StreamKind, session: SessionId, payload: &[u8]) -> Vec<u8> {
 fn extended_connect_returns_200_and_negotiates_protocol() {
     let mut session = session_with(
         Arc::new(WebTransportEcho),
-        WebTransportConfig::default().protocols(["chat".to_string()]),
+        WebTransportConfig::any_origin().protocols(["chat".to_string()]),
     );
     let (status, protocol, fin) = open_session(&mut session, "https://example.com");
     assert_eq!(status, 200);
@@ -146,7 +164,7 @@ fn settings_advertise_webtransport() {
     let mut session = Http3Session::webtransport(
         Limits::default(),
         Arc::new(WebTransportEcho),
-        WebTransportConfig::default(),
+        WebTransportConfig::any_origin(),
     );
     session
         .start(ServerStreams {
@@ -178,7 +196,7 @@ fn settings_advertise_webtransport() {
 #[test]
 fn bilateral_stream_is_echoed() {
     let recorder = Arc::new(Recorder::default());
-    let mut session = session_with(recorder.clone(), WebTransportConfig::default());
+    let mut session = session_with(recorder.clone(), WebTransportConfig::any_origin());
     let (status, _, _) = open_session(&mut session, "https://example.com");
     assert_eq!(status, 200);
 
@@ -200,7 +218,7 @@ fn bilateral_stream_is_echoed() {
 #[test]
 fn unidirectional_stream_reaches_handler() {
     let recorder = Arc::new(Recorder::default());
-    let mut session = session_with(recorder.clone(), WebTransportConfig::default());
+    let mut session = session_with(recorder.clone(), WebTransportConfig::any_origin());
     open_session(&mut session, "https://example.com");
 
     let wire = data_bytes(StreamKind::Unidirectional, SessionId(0), b"uni");
@@ -215,7 +233,7 @@ fn unidirectional_stream_reaches_handler() {
 #[test]
 fn datagram_is_echoed() {
     let recorder = Arc::new(Recorder::default());
-    let mut session = session_with(recorder.clone(), WebTransportConfig::default());
+    let mut session = session_with(recorder.clone(), WebTransportConfig::any_origin());
     open_session(&mut session, "https://example.com");
 
     let mut wire = Vec::new();
@@ -235,7 +253,7 @@ fn datagram_is_echoed() {
 #[test]
 fn close_capsule_ends_session_and_resets_streams() {
     let recorder = Arc::new(Recorder::default());
-    let mut session = session_with(recorder.clone(), WebTransportConfig::default());
+    let mut session = session_with(recorder.clone(), WebTransportConfig::any_origin());
     open_session(&mut session, "https://example.com");
 
     let wire = data_bytes(StreamKind::Bidirectional, SessionId(0), b"open");
@@ -264,7 +282,7 @@ fn close_capsule_ends_session_and_resets_streams() {
 #[test]
 fn drain_capsule_is_acknowledged() {
     let recorder = Arc::new(Recorder::default());
-    let mut session = session_with(recorder.clone(), WebTransportConfig::default());
+    let mut session = session_with(recorder.clone(), WebTransportConfig::any_origin());
     open_session(&mut session, "https://example.com");
 
     let mut bytes = Vec::new();
@@ -277,6 +295,34 @@ fn drain_capsule_is_acknowledged() {
     assert_eq!(recorder.closed.load(Ordering::SeqCst), 0);
     assert!(recorder.streams.lock().expect("lock").is_empty());
     assert!(std::iter::from_fn(|| session.poll_reset()).any(|reset| reset.stream_id == 12));
+    assert!(recorder
+        .controls
+        .lock()
+        .expect("lock")
+        .iter()
+        .any(|capsule| capsule.contains("DrainSession")));
+}
+
+#[test]
+fn origin_is_denied_by_default() {
+    let recorder = Arc::new(Recorder::default());
+    let mut session = session_with(recorder.clone(), WebTransportConfig::default());
+    let (status, protocol, fin) = open_session(&mut session, "https://example.com");
+    assert_eq!(status, 403);
+    assert_eq!(protocol, None);
+    assert!(fin);
+    assert_eq!(recorder.closed.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn early_connect_is_rejected() {
+    let recorder = Arc::new(Recorder::default());
+    let mut session = session_with(recorder.clone(), WebTransportConfig::any_origin());
+    let (status, protocol, fin) = open_session_with(&mut session, "https://example.com", true);
+    assert_eq!(status, 425);
+    assert_eq!(protocol, None);
+    assert!(fin);
+    assert_eq!(recorder.closed.load(Ordering::SeqCst), 0);
 }
 
 #[test]

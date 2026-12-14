@@ -24,6 +24,7 @@ pub const STREAM_SIGNAL_BIDI: u64 = 0x41;
 
 pub const WT_CLOSE_SESSION: u64 = 0x2843;
 pub const WT_DRAIN_SESSION: u64 = 0x78ae;
+pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994bd84;
 pub const WT_MAX_DATA: u64 = 0x190b4d3d;
 pub const WT_MAX_STREAMS_BIDI: u64 = 0x190b4d3f;
 pub const WT_MAX_STREAMS_UNI: u64 = 0x190b4d40;

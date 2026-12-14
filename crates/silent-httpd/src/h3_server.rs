@@ -481,7 +481,8 @@ impl Entry {
         fin: bool,
         requests: &mut Vec<Http3Request>,
     ) -> Result<bool, DriveError> {
-        match self.session.feed_stream(raw, data, fin) {
+        let early = self.connection.is_early_stream(StreamId::from_raw(raw));
+        match self.session.feed_stream_with(raw, data, fin, early) {
             Ok(items) => {
                 requests.extend(items);
                 Ok(true)
