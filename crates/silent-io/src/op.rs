@@ -11,6 +11,7 @@ use io_uring::{opcode, squeue, types};
 
 use crate::error::{Error, Result};
 use crate::runtime::{self, with_current};
+use crate::waker::WakeTarget;
 
 const MAX_RETRIES: usize = 8;
 const POLLIN: u32 = libc::POLLIN as u32;
@@ -22,7 +23,7 @@ pub(crate) struct Completion {
 
 struct CompletionState {
     result: Option<i32>,
-    waker: Option<Waker>,
+    target: WakeTarget,
 }
 
 impl Completion {
@@ -30,18 +31,21 @@ impl Completion {
         Rc::new(Self {
             state: RefCell::new(CompletionState {
                 result: None,
-                waker: None,
+                target: WakeTarget::idle(),
             }),
         })
     }
 
-    pub(crate) fn complete(&self, result: i32) -> Option<Waker> {
-        let mut state = self.state.borrow_mut();
-        if state.result.is_some() {
-            return None;
-        }
-        state.result = Some(result);
-        state.waker.take()
+    pub(crate) fn complete(&self, result: i32) {
+        let target = {
+            let mut state = self.state.borrow_mut();
+            if state.result.is_some() {
+                return;
+            }
+            state.result = Some(result);
+            std::mem::replace(&mut state.target, WakeTarget::idle())
+        };
+        target.wake();
     }
 
     pub(crate) fn take(&self) -> Option<i32> {
@@ -53,10 +57,7 @@ impl Completion {
         if state.result.is_some() {
             return true;
         }
-        match &state.waker {
-            Some(existing) if existing.will_wake(waker) => {}
-            _ => state.waker = Some(waker.clone()),
-        }
+        state.target.store(waker);
         false
     }
 }

@@ -5,7 +5,7 @@ use std::os::fd::RawFd;
 use std::pin::{pin, Pin};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -17,7 +17,7 @@ use crate::reactor::Reactor;
 use crate::slab::Slab;
 use crate::tcp::listener::AcceptSlot;
 use crate::tcp::recv::RecvSlot;
-use crate::waker::{self, WakeKey, WakeQueue};
+use crate::waker::{self, TaskTag, WakeKey, WakeQueue};
 
 const DEFAULT_ENTRIES: u32 = 128;
 
@@ -51,6 +51,29 @@ pub(crate) fn cancel_op(runtime: u64, id: usize) {
     if let Some(core) = target {
         // SAFETY: same guarantee as above; the pointer stays valid for the call.
         unsafe { core.as_ref() }.cancel(id);
+    }
+}
+
+pub(crate) fn wake_task(task: TaskTag) {
+    if let Some(true) = with_current(|core| {
+        if core.id() == task.runtime {
+            core.wake_task(task.key);
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
+    let target = LIVE.with(|live| {
+        live.borrow().iter().copied().find(|core| {
+            // SAFETY: live entries are removed before the owning runtime is freed.
+            unsafe { core.as_ref() }.id() == task.runtime
+        })
+    });
+    if let Some(core) = target {
+        // SAFETY: same guarantee as above; the pointer stays valid for the call.
+        unsafe { core.as_ref() }.wake_task(task.key);
     }
 }
 
@@ -270,10 +293,10 @@ struct TaskEntry {
     generation: u32,
     future: Option<Pin<Box<dyn Future<Output = ()>>>>,
     waker: Option<Waker>,
-    queued: Arc<AtomicBool>,
+    queued: bool,
 }
 
-type PollTask = (Pin<Box<dyn Future<Output = ()>>>, Waker, Arc<AtomicBool>);
+type PollTask = (Pin<Box<dyn Future<Output = ()>>>, Waker);
 
 struct Scheduler {
     tasks: Slab<TaskEntry>,
@@ -295,18 +318,18 @@ impl Scheduler {
     fn spawn(&mut self, future: Pin<Box<dyn Future<Output = ()>>>) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let queued = Arc::new(AtomicBool::new(true));
         let index = self.tasks.insert(TaskEntry {
             generation,
             future: Some(future),
             waker: None,
-            queued: Arc::clone(&queued),
+            queued: true,
         });
         let key = ((generation as u64) << 32) | (index as u64 & 0xffff_ffff);
-        let waker = waker::create_task(&self.wake, WakeKey::Task(key), queued);
+        let waker = waker::create(&self.wake, WakeKey::Task(key));
         if let Some(entry) = self.tasks.get_mut(index) {
             entry.waker = Some(waker);
         }
+        self.ready.push_back(key);
         key
     }
 
@@ -317,7 +340,7 @@ impl Scheduler {
         }
         let future = entry.future.take()?;
         let waker = entry.waker.take()?;
-        Some((future, waker, Arc::clone(&entry.queued)))
+        Some((future, waker))
     }
 
     fn put(&mut self, index: usize, future: Pin<Box<dyn Future<Output = ()>>>, waker: Waker) {
@@ -325,6 +348,37 @@ impl Scheduler {
             entry.future = Some(future);
             entry.waker = Some(waker);
         }
+    }
+
+    fn push_ready(&mut self, key: u64) {
+        let index = (key & 0xffff_ffff) as usize;
+        let generation = (key >> 32) as u32;
+        {
+            let Some(entry) = self.tasks.get_mut(index) else {
+                return;
+            };
+            if entry.generation != generation || entry.queued {
+                return;
+            }
+            entry.queued = true;
+        }
+        self.ready.push_back(key);
+    }
+
+    fn pop_ready(&mut self) -> Option<u64> {
+        while let Some(key) = self.ready.pop_front() {
+            let index = (key & 0xffff_ffff) as usize;
+            let generation = (key >> 32) as u32;
+            let Some(entry) = self.tasks.get_mut(index) else {
+                continue;
+            };
+            if entry.generation != generation {
+                continue;
+            }
+            entry.queued = false;
+            return Some(key);
+        }
+        None
     }
 
     fn remove(&mut self, index: usize) {
@@ -496,9 +550,12 @@ impl Core {
             let output = future.await;
             guard.complete(output);
         };
-        let key = self.sched.borrow_mut().spawn(Box::pin(task));
-        self.sched.borrow_mut().ready.push_back(key);
+        self.sched.borrow_mut().spawn(Box::pin(task));
         JoinHandle { state }
+    }
+
+    fn wake_task(&self, key: u64) {
+        self.sched.borrow_mut().push_ready(key);
     }
 
     fn shutdown(&self) {
@@ -517,7 +574,7 @@ impl Core {
         for &key in local.iter() {
             match key {
                 WakeKey::Main => self.main_ready.set(true),
-                WakeKey::Task(key) => self.sched.borrow_mut().ready.push_back(key),
+                WakeKey::Task(key) => self.sched.borrow_mut().push_ready(key),
             }
         }
     }
@@ -554,7 +611,7 @@ impl Core {
 
     fn run_tasks(&self) {
         loop {
-            let Some(key) = self.sched.borrow_mut().ready.pop_front() else {
+            let Some(key) = self.sched.borrow_mut().pop_ready() else {
                 return;
             };
             self.poll_task(key);
@@ -564,14 +621,19 @@ impl Core {
     fn poll_task(&self, key: u64) {
         let index = (key & 0xffff_ffff) as usize;
         let generation = (key >> 32) as u32;
-        let Some((mut future, waker, queued)) =
+        let Some((mut future, waker)) =
             self.sched.borrow_mut().take_for_poll(index, generation)
         else {
             return;
         };
-        queued.store(false, Ordering::Release);
         let mut context = Context::from_waker(&waker);
-        let done = future.as_mut().poll(&mut context).is_ready();
+        let done = {
+            let _task = waker::TaskTagGuard::enter(TaskTag {
+                runtime: self.id,
+                key,
+            });
+            future.as_mut().poll(&mut context).is_ready()
+        };
         if done {
             self.sched.borrow_mut().remove(index);
             drop(future);

@@ -34,7 +34,6 @@ enum OpKind {
 }
 
 enum Action {
-    Request(Rc<Completion>),
     ZeroCopy {
         completion: Rc<Completion>,
         state: Rc<ZcState>,
@@ -308,9 +307,15 @@ impl Reactor {
             return;
         }
         let id = user_data as usize;
+        if matches!(self.ops.get(id), Some(OpKind::Request(_))) {
+            if let Some(OpKind::Request(completion)) = self.ops.remove(id) {
+                completion.complete(result);
+            }
+            return;
+        }
         let action = match self.ops.get(id) {
             None => return,
-            Some(OpKind::Request(completion)) => Action::Request(Rc::clone(completion)),
+            Some(OpKind::Request(_)) => return,
             Some(OpKind::ZeroCopy { completion, state }) => Action::ZeroCopy {
                 completion: Rc::clone(completion),
                 state: Rc::clone(state),
@@ -321,26 +326,16 @@ impl Reactor {
             Some(OpKind::Wake) => Action::Wake,
         };
         match action {
-            Action::Request(completion) => {
-                self.ops.remove(id);
-                if let Some(waker) = completion.complete(result) {
-                    waker.wake();
-                }
-            }
             Action::ZeroCopy { completion, state } => {
                 if cqueue::notif(flags) {
                     self.ops.remove(id);
                     let result = state.sent().unwrap_or(0);
-                    if let Some(waker) = completion.complete(result) {
-                        waker.wake();
-                    }
+                    completion.complete(result);
                 } else {
                     state.set_sent(result);
                     if !cqueue::more(flags) {
                         self.ops.remove(id);
-                        if let Some(waker) = completion.complete(result) {
-                            waker.wake();
-                        }
+                        completion.complete(result);
                     }
                 }
             }

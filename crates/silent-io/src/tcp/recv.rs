@@ -9,6 +9,7 @@ use io_uring::cqueue;
 
 use crate::error::{Error, Result};
 use crate::provided::BufferPool;
+use crate::waker::WakeTarget;
 
 pub(crate) const MAX_QUEUED_CHUNKS: usize = 16;
 pub(crate) const MAX_SPILL_BYTES: usize = 256 * 1024;
@@ -28,7 +29,7 @@ struct RecvState {
     runtime: Option<u64>,
     queue: VecDeque<Chunk>,
     spilled_bytes: usize,
-    waiter: Option<Waker>,
+    waiter: WakeTarget,
     eof: bool,
     error: Option<Error>,
     waiting: bool,
@@ -51,7 +52,7 @@ impl RecvSlot {
                 runtime: None,
                 queue: VecDeque::with_capacity(MAX_QUEUED_CHUNKS),
                 spilled_bytes: 0,
-                waiter: None,
+                waiter: WakeTarget::idle(),
                 eof: false,
                 error: None,
                 waiting: false,
@@ -191,10 +192,10 @@ impl RecvSlot {
     }
 
     fn wake(&self) {
-        let state = self.state.borrow();
-        if let Some(waiter) = state.waiter.as_ref() {
-            waiter.wake_by_ref();
-        }
+        let mut state = self.state.borrow_mut();
+        let waiter = std::mem::replace(&mut state.waiter, WakeTarget::idle());
+        drop(state);
+        waiter.wake();
     }
 
     pub(crate) fn poll_read(
@@ -341,14 +342,7 @@ impl RecvSlot {
 }
 
 fn store_waiter(state: &mut RecvState, waker: &Waker) {
-    if state
-        .waiter
-        .as_ref()
-        .is_some_and(|existing| existing.will_wake(waker))
-    {
-        return;
-    }
-    state.waiter = Some(waker.clone());
+    state.waiter.store(waker);
 }
 
 impl Drop for RecvSlot {

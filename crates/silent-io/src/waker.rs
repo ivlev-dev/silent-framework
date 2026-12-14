@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -10,6 +10,7 @@ use std::thread::{self, ThreadId};
 thread_local! {
     static LOCAL_WAKES: RefCell<Vec<(usize, WakeKey)>> = const { RefCell::new(Vec::new()) };
     static THREAD_ID: ThreadId = thread::current().id();
+    static CURRENT_TASK: Cell<Option<TaskTag>> = const { Cell::new(None) };
 }
 
 fn current_thread_id() -> ThreadId {
@@ -20,6 +21,67 @@ fn current_thread_id() -> ThreadId {
 pub(crate) enum WakeKey {
     Main,
     Task(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TaskTag {
+    pub(crate) runtime: u64,
+    pub(crate) key: u64,
+}
+
+pub(crate) fn current_task() -> Option<TaskTag> {
+    CURRENT_TASK.with(Cell::get)
+}
+
+pub(crate) struct TaskTagGuard {
+    previous: Option<TaskTag>,
+}
+
+impl TaskTagGuard {
+    pub(crate) fn enter(tag: TaskTag) -> Self {
+        let previous = CURRENT_TASK.with(|current| current.replace(Some(tag)));
+        Self { previous }
+    }
+}
+
+impl Drop for TaskTagGuard {
+    fn drop(&mut self) {
+        CURRENT_TASK.with(|current| current.set(self.previous));
+    }
+}
+
+pub(crate) enum WakeTarget {
+    Idle,
+    Direct(Waker),
+    Task(TaskTag),
+}
+
+impl WakeTarget {
+    pub(crate) const fn idle() -> Self {
+        Self::Idle
+    }
+
+    pub(crate) fn store(&mut self, waker: &Waker) {
+        match current_task() {
+            Some(task) => {
+                if !matches!(self, Self::Task(existing) if *existing == task) {
+                    *self = Self::Task(task);
+                }
+            }
+            None => match self {
+                Self::Direct(existing) if existing.will_wake(waker) => {}
+                _ => *self = Self::Direct(waker.clone()),
+            },
+        }
+    }
+
+    pub(crate) fn wake(self) {
+        match self {
+            Self::Idle => {}
+            Self::Direct(waker) => waker.wake(),
+            Self::Task(task) => crate::runtime::wake_task(task),
+        }
+    }
 }
 
 pub(crate) struct WakeQueue {
@@ -111,17 +173,11 @@ impl WakeQueue {
 struct TaskWaker {
     queue: Arc<WakeQueue>,
     key: WakeKey,
-    queued: Option<Arc<AtomicBool>>,
 }
 
 impl TaskWaker {
     fn schedule(&self) {
         if self.queue.is_local() {
-            if let Some(queued) = &self.queued {
-                if queued.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-            }
             push_local(&self.queue, self.key);
             return;
         }
@@ -167,15 +223,6 @@ pub(crate) fn create(queue: &Arc<WakeQueue>, key: WakeKey) -> Waker {
     Waker::from(Arc::new(TaskWaker {
         queue: Arc::clone(queue),
         key,
-        queued: None,
-    }))
-}
-
-pub(crate) fn create_task(queue: &Arc<WakeQueue>, key: WakeKey, queued: Arc<AtomicBool>) -> Waker {
-    Waker::from(Arc::new(TaskWaker {
-        queue: Arc::clone(queue),
-        key,
-        queued: Some(queued),
     }))
 }
 
