@@ -19,14 +19,14 @@
 
 ## 2. WebTransport
 
-- [ ] **P0** Origin по умолчанию: `OriginPolicy::default()` сейчас `Any`. Сделать безопасный дефолт (deny без allow-list) и задокументировать.
+- [x] **P0** Origin по умолчанию: `OriginPolicy::Deny`, разрешение только явно (`any_origin`/allow-list).
 - [ ] **P1** Interop: Chromium, `webtransport-go`, `quic-go`, WPT-сценарии; добавить прогон в `scripts/server-conformance.sh`. Сейчас есть только unit/h3-тесты и UDP echo.
-- [ ] **P1** Объявлять `reset_stream_at` в QUIC transport parameters.
-- [ ] **P1** Применять flow-control капсулы `WT_MAX_DATA`, `WT_MAX_STREAMS`, `WT_DATA_BLOCKED`, `WT_STREAMS_BLOCKED`: сейчас парсятся и игнорируются в `silent-httpd`.
-- [ ] **P1** Ограничить исходящую очередь datagrams и задать политику переполнения (drop oldest/reject); сейчас `VecDeque` без лимита.
-- [ ] **P1** Лимиты частоты открытия streams и datagram-флуда на сессию и соединение.
-- [ ] **P1** Буферизация streams до ответа `2xx` и `WT_BUFFERED_STREAM_REJECTED`; сейчас неизвестная сессия сбрасывается с `SESSION_GONE`.
-- [ ] **P1** Запрет WebTransport CONNECT при включённом 0-RTT early data (по умолчанию 0-RTT выключен, но гарантии в WT-слое нет).
+- [ ] **P1** Объявлять `reset_stream_at` в QUIC transport parameters — блокировано отсутствием кадра `RESET_STREAM_AT`: объявлять TP без поддержки кадра нельзя.
+- [ ] **P1** Полный flow control по draft-17: объявлять `SETTINGS_WT_INITIAL_MAX_*`, учитывать кредиты `WT_MAX_DATA`/`WT_MAX_STREAMS`, слать blocked-капсулы. Сейчас flow control не включается, поэтому капсулы по спецификации игнорируются; `on_control` уже доставляет их сервису.
+- [x] **P1** Ограничить исходящую очередь datagrams: `max_queued_datagrams` + `DropOldest`/`DropNewest` + счётчик dropped.
+- [x] **P1** Лимиты частоты: сессии/streams/datagrams в секунду (token bucket), `429`/reset/drop при превышении.
+- [x] **P1** Буферизация streams/datagrams до `2xx` с лимитами и `WT_BUFFERED_STREAM_REJECTED`.
+- [x] **P1** WebTransport CONNECT из 0-RTT отклоняется с `425 Too Early`.
 - [ ] **P1** API серверного push: серверные uni-streams, отправка datagrams из приложения, асинхронные хендлеры; сейчас только синхронные ответы `on_stream`/`on_datagram`.
 - [ ] **P2** Интеграция в `silent-app`: `App::webtransport`/маршруты и общий `Service`-контракт.
 - [ ] **P2** Бенчмарк WebTransport: echo stream/datagram, p99, лимиты.
@@ -52,16 +52,16 @@
 
 ## 5. Безопасность
 
-- [ ] **P0** CSRF-middleware для cookie-сессий (double-submit или HMAC-токен, SameSite как дополнительный слой).
-- [ ] **P0** Postgres: безопасные дефолты — `sslmode = verify-full` (или `require`) вне localhost и отказ от `md5`/cleartext-аутентификации. Сейчас дефолт `Disable`, а клиент принимает `md5` и cleartext вопреки ADR.
-- [ ] **P0** Security headers middleware: HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy.
-- [ ] **P1** CORS-middleware с явной политикой origin/methods/headers/credentials.
-- [ ] **P1** AccessLog: логировать шаблон маршрута, а не сырой path; исключить секреты из URL.
+- [x] **P0** CSRF-middleware для cookie-сессий: токен в сессии, header/форма, constant-time сравнение, exempt-пути.
+- [x] **P0** Postgres: `Require` для не-loopback хостов при неуказанном `sslmode`; `md5`/cleartext отклоняются без `allow_legacy_auth`.
+- [x] **P0** Security headers middleware: HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy.
+- [x] **P1** CORS-middleware: allow-list, preflight, credentials, `Vary: Origin`.
+- [x] **P1** AccessLog логирует шаблон маршрута (`/users/{id}`, `unmatched`) вместо сырого path.
 - [ ] **P1** JWT: асимметричные алгоритмы (RS256/ES256), JWKS, ротация ключей, отзыв; fail-fast при пустом secret в production.
 - [ ] **P1** Хэширование и проверка паролей (Argon2id/bcrypt) как публичный API; сейчас только извлечение `Basic`/`Bearer`.
 - [ ] **P1** Сессии: обязательный явный secret, внешний store, ротация при смене привилегий, idle-timeout отдельно от TTL.
 - [ ] **P1** Rate limit: подключаемое общее хранилище вместо per-process `HashMap`.
-- [ ] **P2** Request-timeout middleware на уровне `silent-app`.
+- [x] **P2** Request-timeout middleware (`Timeout`, `504`) на уровне `silent-app`.
 - [ ] **P2** Лимиты глубины и числа полей JSON (сейчас только размер тела).
 - [ ] **P2** Защита от brute force: lockout/backoff на неудачные попытки входа.
 - [ ] **P2** OAuth2/OIDC/WebAuthn — решить, входят ли в объём фреймворка.

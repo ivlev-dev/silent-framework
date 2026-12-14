@@ -210,10 +210,15 @@ Backpressure — сквозной, от сокета до приложения �
 
 ### 6.7. Ограничения и безопасность
 
-- Origin проверяется для браузерных клиентов; при отсутствии доверенного reverse proxy `:authority` не считается достаточной аутентификацией.
+- Origin по умолчанию запрещён: `OriginPolicy::Deny`. Разрешение выдаётся явно (`any_origin()` или allow-list); при отсутствии доверенного reverse proxy `:authority` не считается достаточной аутентификацией.
 - TLS 1.3 обязателен; сертификаты и ключи — через `silent-tls`.
-- Лимиты на количество сессий, streams, datagrams, размер capsule, скорость открытия stream'ов и datagram-флуд.
-- Буферизация streams/datagrams до установления сессии ограничена; превышение — reset stream или drop datagram.
+- Лимиты на количество сессий, streams на сессию, размер stream-буфера, datagram, capsule и размер очередей.
+- Лимиты частоты: сессии в секунду на соединение, streams и datagrams в секунду на сессию (token bucket, `0` — отключено). При превышении: `429` для сессии, reset stream или drop datagram.
+- Исходящая очередь datagrams и очередь до установления сессии ограничены; политика переполнения `DropOldest`/`DropNewest`, счётчик dropped.
+- Streams/datagrams, пришедшие до `2xx`, буферизуются в пределах лимитов; при переполнении stream сбрасывается с `WT_BUFFERED_STREAM_REJECTED` (0x3994bd84).
+- CONNECT из 0-RTT отклоняется с `425 Too Early` независимо от настроек early data.
+- Control-капсулы (`WT_MAX_DATA`, `WT_MAX_STREAMS`, blocked) передаются сервису через `on_control`. Flow control сейчас не включается: `SETTINGS_WT_INITIAL_MAX_*` не объявляются, поэтому по draft-17 капсулы корректно игнорируются; полноценный учёт кредитов — отдельная задача.
+- `reset_stream_at` transport parameter не объявляется: расширение требует поддержки кадра `RESET_STREAM_AT`, иначе peer может прислать незнакомый кадр. Появится вместе с поддержкой кадра.
 - WebTransport не даёт приложению доступ к ключам; keying material exporters, если понадобятся, реализуются через rustls с label `EXPORTER-WebTransport`.
 - qlog и метрики не должны логировать payload и заголовки, содержащие секреты.
 
@@ -353,7 +358,7 @@ M0 → M1 → M2 → M3 → M7 → M8 → M9 → M10
 - M4: WebSocket RFC 6455 + permessage-deflate RFC 7692; handshake, upgrade, echo, ping/pong, close, TLS, сжатие с context takeover; async-хендлеры (on_open/on_message/on_close, несколько ответов) без Tokio. Autobahn: 503 OK, 11 NON-STRICT, 0 failures.
 - M5: WebDAV RFC 4918; XML, in-memory и filesystem (`FsDav`: атомарные записи, ETag, traversal/symlink-защита) backends, `DavService`, HTTP-интеграция, locks/COPY/MOVE.
 - M6: QUIC v1; Initial crypto, header protection, handshake, streams, datagrams, RTT/loss recovery, NewReno + CUBIC, ECN на реальных UDP-сокетах (sendmsg/recvmsg), pacing, anti-amplification, Retry, 0-RTT policy, key update, path migration (PATH_CHALLENGE, CID rotation, NAT rebinding) и preferred address (RFC 9000 §9.6).
-- M7: HTTP/3 + QPACK + WebTransport over HTTP/3; happy path подтверждён curl и UDP-тестами. `h3spec` — 86 examples, 0 failures, 1 pending (0-RTT не поддерживается по умолчанию).
+- M7: HTTP/3 + QPACK + WebTransport over HTTP/3; happy path подтверждён curl и UDP-тестами. `h3spec` — 86 examples, 0 failures, 1 pending (0-RTT не поддерживается по умолчанию). Origin deny по умолчанию, bounded-очереди datagrams, rate limits, буферизация streams до `2xx` с `WT_BUFFERED_STREAM_REJECTED`, отказ 0-RTT CONNECT и `on_control` добавлены; interop с Chromium/webtransport-go и flow control остаются открытыми.
 - M8: единый `Service` API для HTTP/1.1, HTTP/2, HTTP/3, WebSocket, WebTransport и WebDAV; несколько worker'ов; graceful shutdown (`Shutdown`, drain по протоколам, GOAWAY), SIGINT/SIGTERM через signalfd, `ServerStats`; потоковые ответы (`BodyStream`, chunked/SSE, DATA в h2/h3), ECN в HTTP/3 и async WebSocket-хендлеры.
 - M9: HTTP/2 `h2spec` — 145/145 стабильно; HTTP/3 `h3spec` — 86/86 без pending при `ZERO_RTT=safe` (по умолчанию 0-RTT выключен, 1 pending), WebSocket Autobahn — 0 failures.
 - M10: `bench-report` (4 CPU сервер / 4 CPU клиент, 64 keep-alive, wrk, 3 прогона): silent 570–574k RPS (медиана 573k) против hyper/tokio 450–460k (медиана 454k) — 1.26×; p50 71 µs против 131 µs; p99 300 µs против 255 µs (у silent хуже на этой серии); RSS peak 4.39 MB против 4.54 MB — цель по памяти закрыта. Цель 1.5× RPS не закрыта: остаток — waker/Completion и submit-write в executor'е (~27k циклов на запрос против ~35k у hyper).
