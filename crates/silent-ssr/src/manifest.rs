@@ -1,4 +1,6 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +11,7 @@ pub const DEFAULT_STATE_GLOBAL: &str = "__SILENT_STATE__";
 pub const MAX_URL_BYTES: usize = 2048;
 pub const MAX_MODULES: usize = 256;
 pub const MAX_PRELOAD: usize = 256;
+pub const MAX_STYLES: usize = 256;
 pub const MAX_STATE_GLOBAL_BYTES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,8 +23,11 @@ pub enum HydrationError {
     TooManyUrls { field: &'static str, limit: usize },
     InvalidStateGlobal { value: String, reason: &'static str },
     InvalidBase { reason: &'static str },
+    MissingEntry { key: String },
+    InvalidManifest { reason: String },
     Json(String),
     Serialization(String),
+    Io(String),
 }
 
 impl fmt::Display for HydrationError {
@@ -59,6 +65,12 @@ impl fmt::Display for HydrationError {
             Self::InvalidBase { reason } => {
                 write!(formatter, "hydration manifest base is not valid: {reason}")
             }
+            Self::MissingEntry { key } => {
+                write!(formatter, "vite manifest has no entry for key: {key}")
+            }
+            Self::InvalidManifest { reason } => {
+                write!(formatter, "invalid vite manifest: {reason}")
+            }
             Self::Json(message) => write!(formatter, "invalid hydration manifest json: {message}"),
             Self::Serialization(message) => {
                 write!(
@@ -66,6 +78,7 @@ impl fmt::Display for HydrationError {
                     "hydration manifest serialization failed: {message}"
                 )
             }
+            Self::Io(message) => write!(formatter, "hydration manifest io error: {message}"),
         }
     }
 }
@@ -77,6 +90,7 @@ pub struct HydrationManifest {
     entry: String,
     modules: Vec<String>,
     preload: Vec<String>,
+    styles: Vec<String>,
     state_global: String,
     base: Option<String>,
 }
@@ -92,6 +106,7 @@ impl HydrationManifest {
             entry,
             modules: Vec::new(),
             preload: Vec::new(),
+            styles: Vec::new(),
             state_global: DEFAULT_STATE_GLOBAL.to_owned(),
             base: None,
         })
@@ -123,6 +138,19 @@ impl HydrationManifest {
         Ok(self)
     }
 
+    pub fn with_style(mut self, style: impl Into<String>) -> Result<Self, HydrationError> {
+        if self.styles.len() >= MAX_STYLES {
+            return Err(HydrationError::TooManyUrls {
+                field: "style",
+                limit: MAX_STYLES,
+            });
+        }
+        let style = style.into();
+        validate_url(&style, self.base.as_deref(), "style")?;
+        self.styles.push(style);
+        Ok(self)
+    }
+
     pub fn with_base(mut self, base: impl Into<String>) -> Result<Self, HydrationError> {
         let base = normalize_base(&base.into())?;
         validate_url(&self.entry, Some(&base), "entry")?;
@@ -131,6 +159,9 @@ impl HydrationManifest {
         }
         for preload in &self.preload {
             validate_url(preload, Some(&base), "preload")?;
+        }
+        for style in &self.styles {
+            validate_url(style, Some(&base), "style")?;
         }
         self.base = Some(base);
         Ok(self)
@@ -162,12 +193,102 @@ impl HydrationManifest {
         for preload in raw.preload {
             manifest = manifest.with_preload(preload)?;
         }
+        for style in raw.styles {
+            manifest = manifest.with_style(style)?;
+        }
         Ok(manifest)
     }
 
     pub fn to_json(&self) -> Result<String, HydrationError> {
         serde_json::to_string(self)
             .map_err(|error| HydrationError::Serialization(error.to_string()))
+    }
+
+    /// Builds a manifest from a Vite `manifest.json`.
+    ///
+    /// `entry_key` is matched against chunk keys, then `src`, then `name`; when it does not
+    /// match, the first chunk with `isEntry` is used. `base` is an optional relative prefix
+    /// such as `/` or `/app/`, normalized without duplicate slashes. Every asset URL is
+    /// rooted at `/` (or `base`) and validated with the same rules as [`HydrationManifest::new`].
+    ///
+    /// Static import chunks become `preload` entries, entry and imported CSS become `styles`.
+    /// `dynamicImports` are intentionally ignored: they belong to lazy routes and must not be
+    /// preloaded for the initial render, so `modules` stays empty.
+    pub fn from_vite(
+        manifest_json: &str,
+        entry_key: &str,
+        base: Option<&str>,
+    ) -> Result<Self, HydrationError> {
+        let chunks: BTreeMap<String, ViteChunk> = serde_json::from_str(manifest_json)
+            .map_err(|error| HydrationError::Json(error.to_string()))?;
+        let base = normalize_vite_base(base)?;
+        let entry_key = select_vite_entry(&chunks, entry_key)?;
+        let entry_chunk = chunks
+            .get(entry_key)
+            .ok_or_else(|| HydrationError::InvalidManifest {
+                reason: format!("entry chunk is missing: {entry_key}"),
+            })?;
+        let entry = vite_asset_url(base.as_deref(), &entry_chunk.file, "entry")?;
+
+        let mut manifest = Self::new(entry)?;
+        if let Some(base) = &base {
+            manifest = manifest.with_base(base)?;
+        }
+
+        let mut seen_urls = HashSet::from([manifest.entry().to_owned()]);
+        for css in &entry_chunk.css {
+            let url = vite_asset_url(base.as_deref(), css, "style")?;
+            if seen_urls.insert(url.clone()) {
+                manifest = manifest.with_style(url)?;
+            }
+        }
+
+        let mut seen_keys: HashSet<&str> = HashSet::from([entry_key]);
+        let mut queue: Vec<&str> = Vec::new();
+        for import in &entry_chunk.imports {
+            if seen_keys.insert(import.as_str()) {
+                queue.push(import.as_str());
+            }
+        }
+
+        let mut next = 0;
+        while next < queue.len() {
+            let key = queue[next];
+            next += 1;
+            let chunk = chunks
+                .get(key)
+                .ok_or_else(|| HydrationError::InvalidManifest {
+                    reason: format!("imports reference an unknown chunk: {key}"),
+                })?;
+            let url = vite_asset_url(base.as_deref(), &chunk.file, "preload")?;
+            if seen_urls.insert(url.clone()) {
+                manifest = manifest.with_preload(url)?;
+            }
+            for css in &chunk.css {
+                let url = vite_asset_url(base.as_deref(), css, "style")?;
+                if seen_urls.insert(url.clone()) {
+                    manifest = manifest.with_style(url)?;
+                }
+            }
+            for import in &chunk.imports {
+                if seen_keys.insert(import.as_str()) {
+                    queue.push(import.as_str());
+                }
+            }
+        }
+
+        Ok(manifest)
+    }
+
+    /// Reads a Vite `manifest.json` from disk and delegates to [`HydrationManifest::from_vite`].
+    pub fn from_vite_file(
+        path: impl AsRef<Path>,
+        entry_key: &str,
+        base: Option<&str>,
+    ) -> Result<Self, HydrationError> {
+        let json =
+            std::fs::read_to_string(path).map_err(|error| HydrationError::Io(error.to_string()))?;
+        Self::from_vite(&json, entry_key, base)
     }
 
     pub fn entry(&self) -> &str {
@@ -180,6 +301,10 @@ impl HydrationManifest {
 
     pub fn preload(&self) -> &[String] {
         &self.preload
+    }
+
+    pub fn styles(&self) -> &[String] {
+        &self.styles
     }
 
     pub fn state_global(&self) -> &str {
@@ -206,6 +331,18 @@ impl HydrationManifest {
             }
             seen.push(resolved.clone());
             output.push_str("<link rel=\"modulepreload\" href=\"");
+            escape_html_into(&mut output, &resolved);
+            output.push_str("\">");
+        }
+        for style in &self.styles {
+            let Some(resolved) = resolve_url(style, self.base.as_deref()) else {
+                continue;
+            };
+            if seen.iter().any(|seen: &String| seen == &resolved) {
+                continue;
+            }
+            seen.push(resolved.clone());
+            output.push_str("<link rel=\"stylesheet\" href=\"");
             escape_html_into(&mut output, &resolved);
             output.push_str("\">");
         }
@@ -251,9 +388,164 @@ struct ManifestJson {
     #[serde(default)]
     preload: Vec<String>,
     #[serde(default)]
+    styles: Vec<String>,
+    #[serde(default)]
     state_global: Option<String>,
     #[serde(default)]
     base: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViteChunk {
+    file: String,
+    #[serde(default)]
+    src: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    is_entry: bool,
+    #[serde(default)]
+    imports: Vec<String>,
+    #[serde(default)]
+    css: Vec<String>,
+}
+
+fn select_vite_entry<'a>(
+    chunks: &'a BTreeMap<String, ViteChunk>,
+    entry_key: &str,
+) -> Result<&'a str, HydrationError> {
+    let by_key = chunks.get_key_value(entry_key).map(|(key, _)| key.as_str());
+    if let Some(key) = by_key {
+        return Ok(key);
+    }
+
+    if !entry_key.is_empty() {
+        let by_src = chunks
+            .iter()
+            .find(|(_, chunk)| chunk.src.as_deref() == Some(entry_key))
+            .map(|(key, _)| key.as_str());
+        if let Some(key) = by_src {
+            return Ok(key);
+        }
+
+        let by_name = chunks
+            .iter()
+            .find(|(_, chunk)| chunk.name.as_deref() == Some(entry_key))
+            .map(|(key, _)| key.as_str());
+        if let Some(key) = by_name {
+            return Ok(key);
+        }
+    }
+
+    let by_entry = chunks
+        .iter()
+        .find(|(_, chunk)| chunk.is_entry)
+        .map(|(key, _)| key.as_str());
+    if let Some(key) = by_entry {
+        return Ok(key);
+    }
+
+    Err(HydrationError::MissingEntry {
+        key: entry_key.to_owned(),
+    })
+}
+
+fn normalize_vite_base(base: Option<&str>) -> Result<Option<String>, HydrationError> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let base = base.trim();
+    if base.is_empty() {
+        return Ok(None);
+    }
+    if base
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(HydrationError::InvalidBase {
+            reason: "base contains whitespace or control characters",
+        });
+    }
+    if base.len() > MAX_URL_BYTES {
+        return Err(HydrationError::UrlTooLong {
+            url: base.to_owned(),
+            limit: MAX_URL_BYTES,
+        });
+    }
+    if split_scheme(base).is_some() || base.starts_with("//") {
+        return Err(HydrationError::InvalidBase {
+            reason: "base must be a relative path",
+        });
+    }
+    if base.contains(['?', '#', '\\']) {
+        return Err(HydrationError::InvalidBase {
+            reason: "base must not contain a query, fragment or backslash",
+        });
+    }
+    let mut segments = Vec::new();
+    for part in base.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                return Err(HydrationError::InvalidBase {
+                    reason: "base escapes the root",
+                })
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    let normalized = format!("/{}", segments.join("/"));
+    normalize_base(&normalized)?;
+    Ok(Some(normalized))
+}
+
+fn vite_asset_url(
+    base: Option<&str>,
+    file: &str,
+    field: &'static str,
+) -> Result<String, HydrationError> {
+    let file = file.trim();
+    if file.is_empty() {
+        return Err(HydrationError::EmptyUrl { field });
+    }
+    validate_url(file, None, field)?;
+    if split_scheme(file).is_some() || file.starts_with('/') {
+        return Err(HydrationError::InvalidUrl {
+            url: file.to_owned(),
+            reason: "vite asset paths must be relative",
+        });
+    }
+
+    let mut path = String::with_capacity(file.len() + base.map_or(1, str::len) + 1);
+    if let Some(base) = base {
+        path.push_str(base);
+    }
+    path.push('/');
+    let mut first = true;
+    for part in file.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                return Err(HydrationError::InvalidUrl {
+                    url: file.to_owned(),
+                    reason: "path escapes the root",
+                })
+            }
+            other => {
+                if !first {
+                    path.push('/');
+                }
+                path.push_str(other);
+                first = false;
+            }
+        }
+    }
+    validate_url(&path, None, field)?;
+    Ok(path)
 }
 
 fn validate_url(

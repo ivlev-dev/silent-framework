@@ -2477,6 +2477,7 @@ dependencies = [
  "silent-httpd",
  "silent-io",
  "silent-transform",
+ "tempfile",
 ]
 
 [[package]]

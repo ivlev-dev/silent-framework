@@ -20,6 +20,7 @@ serde = { workspace = true }
 silent-http.workspace = true
 silent-httpd.workspace = true
 silent-io.workspace = true
+tempfile = "3"
 
 [[example]]
 name = "tsx"

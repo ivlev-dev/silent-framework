@@ -31,7 +31,7 @@ pub use js::{
 };
 pub use manifest::{
     HydrationError, HydrationManifest, DEFAULT_STATE_GLOBAL, MAX_MODULES, MAX_PRELOAD,
-    MAX_STATE_GLOBAL_BYTES, MAX_URL_BYTES,
+    MAX_STATE_GLOBAL_BYTES, MAX_STYLES, MAX_URL_BYTES,
 };
 pub use render::{render_with_limits, render_with_limits_to_writer, RenderContext, RenderLimits};
 #[cfg(feature = "tsx")]

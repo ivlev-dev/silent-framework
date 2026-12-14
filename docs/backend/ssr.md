@@ -39,7 +39,7 @@
 - feature `js-engine`: `JsRenderer`, `JsBundle` (script и in-memory ESM с allowlist), `precompile`, `StatePolicy`, `JsBundlePool` с очередью и poisoned-изолятами, `hydration_script` с безопасным JSON;
 - feature `tsx`: `TsxRenderer`/`TsxBundle` — end-to-end `TSX → silent-transform → JS → QuickJS → HTML` без Node.js; встроенный runtime-шим `@ivlev-dev/silent-core/jsx-runtime`, экранирование, списки, условия, вложенные компоненты, `spread`/`style`/динамические атрибуты;
 - `SsrEngine` — worker-affine пул (thread-local QuickJS), `App::ssr`/`ssr_stream`, buffered и chunked HTML, CSP nonce, ошибки 400/500/503/504;
-- `HydrationManifest`: entry/modulepreload, безопасная валидация URL, nonce для state-script, интеграция в buffered и streaming ответы;
+- `HydrationManifest`: entry/modulepreload/styles, безопасная валидация URL, nonce для state-script, интеграция в buffered и streaming ответы; адаптер Vite `from_vite`/`from_vite_file` с рекурсивными imports и CSS;
 - `TsxProject` — multi-module проект с относительными импортами, `For`/`Index`/`Show`/`Switch`, гидratационные маркеры и `RenderedPage { html, hydration_script }`;
 - пример `examples/tsx_server.rs` отдаёт TSX-страницу через `silent-httpd` на io_uring (без Node.js).
 
