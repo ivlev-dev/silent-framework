@@ -49,6 +49,8 @@ pub struct PgConfig {
     pub statement_timeout: Option<Duration>,
     pub application_name: String,
     pub address: Option<SocketAddr>,
+    pub allow_legacy_auth: bool,
+    pub sslmode_explicit: bool,
 }
 
 impl PgConfig {
@@ -68,6 +70,8 @@ impl PgConfig {
             statement_timeout: None,
             application_name: "silent-app-orm".to_owned(),
             address: None,
+            allow_legacy_auth: false,
+            sslmode_explicit: false,
         }
     }
 
@@ -98,6 +102,7 @@ impl PgConfig {
 
     pub fn sslmode(mut self, sslmode: SslMode) -> Self {
         self.sslmode = sslmode;
+        self.sslmode_explicit = true;
         self
     }
 
@@ -137,6 +142,24 @@ impl PgConfig {
     pub fn address(mut self, address: SocketAddr) -> Self {
         self.address = Some(address);
         self
+    }
+
+    pub fn allow_legacy_auth(mut self, value: bool) -> Self {
+        self.allow_legacy_auth = value;
+        self
+    }
+
+    /// Включает TLS по умолчанию для не-loopback хостов, если `sslmode`
+    /// не задан явно. Явный `SslMode::Disable` остаётся явным отказом.
+    pub fn effective_sslmode(&self) -> SslMode {
+        if self.sslmode_explicit || self.sslmode != SslMode::Disable {
+            return self.sslmode;
+        }
+        if host_is_loopback(&self.host) {
+            SslMode::Disable
+        } else {
+            SslMode::Require
+        }
     }
 
     pub fn application_name(mut self, name: impl Into<String>) -> Self {
@@ -182,6 +205,14 @@ impl PgConfig {
     }
 }
 
+fn host_is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +228,25 @@ mod tests {
             Ok(SslMode::VerifyFull)
         ));
         assert!(SslMode::parse("on").is_err());
+    }
+
+    #[test]
+    fn sslmode_requires_tls_for_remote_hosts_by_default() {
+        let local = PgConfig::new("user", "db");
+        assert_eq!(local.effective_sslmode(), SslMode::Disable);
+        let remote = PgConfig::new("user", "db").host("db.example.com");
+        assert_eq!(remote.effective_sslmode(), SslMode::Require);
+        let explicit = PgConfig::new("user", "db")
+            .host("db.example.com")
+            .sslmode(SslMode::Disable);
+        assert_eq!(explicit.effective_sslmode(), SslMode::Disable);
+    }
+
+    #[test]
+    fn legacy_auth_is_disabled_by_default() {
+        let config = PgConfig::new("user", "db");
+        assert!(!config.allow_legacy_auth);
+        assert!(config.allow_legacy_auth(true).allow_legacy_auth);
     }
 
     #[test]

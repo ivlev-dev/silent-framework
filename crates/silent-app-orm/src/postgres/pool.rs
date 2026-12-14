@@ -131,6 +131,7 @@ impl PgPool {
     pub async fn with_config(config: PgConfig, options: PgPoolConfig) -> Result<Self, PgError> {
         options.validate()?;
         let mut config = config;
+        config.sslmode = config.effective_sslmode();
         config.address = Some(config.resolve_async().await?);
         let tls = transport::build_tls(&config).await?;
         let pool = Self {

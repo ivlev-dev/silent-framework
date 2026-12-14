@@ -349,7 +349,7 @@ fn authenticates_with_md5() {
     let runtime = Runtime::new().unwrap();
     runtime
         .run(async move {
-            let client = PgClient::connect(config(address)).await?;
+            let client = PgClient::connect(config(address).allow_legacy_auth(true)).await?;
             assert_eq!(client.transaction_status(), Default::default());
             Ok::<_, PgError>(())
         })
@@ -372,11 +372,44 @@ fn authenticates_with_cleartext_password() {
     let runtime = Runtime::new().unwrap();
     runtime
         .run(async move {
-            let client = PgClient::connect(config(address)).await?;
+            let client = PgClient::connect(config(address).allow_legacy_auth(true)).await?;
             assert_eq!(client.parameter("server_version"), Some("16.0"));
             Ok::<_, PgError>(())
         })
         .unwrap();
+}
+
+#[test]
+fn rejects_md5_without_opt_in() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        let mut body = Vec::new();
+        put_i32(&mut body, 5);
+        body.extend_from_slice(&[1, 2, 3, 4]);
+        send(stream, b'R', &body);
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+    let runtime = Runtime::new().unwrap();
+    let error = runtime.run(async move { PgClient::connect(config(address)).await });
+    assert!(
+        matches!(error, Err(PgError::Authentication(_))),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn rejects_cleartext_without_opt_in() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_auth(stream, 3);
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+    let runtime = Runtime::new().unwrap();
+    let error = runtime.run(async move { PgClient::connect(config(address)).await });
+    assert!(
+        matches!(error, Err(PgError::Authentication(_))),
+        "{error:?}"
+    );
 }
 
 fn attribute(input: &str, key: char) -> Option<&str> {
@@ -465,7 +498,7 @@ fn authenticates_with_scram_sha_256() {
     let runtime = Runtime::new().unwrap();
     runtime
         .run(async move {
-            let client = PgClient::connect(config(address)).await?;
+            let client = PgClient::connect(config(address).allow_legacy_auth(true)).await?;
             assert_eq!(client.parameter("server_version"), Some("16.0"));
             Ok::<_, PgError>(())
         })
@@ -5779,7 +5812,8 @@ fn address_skips_dns_resolution() {
     let config = PgConfig::new("postgres", "app")
         .host("unresolvable.invalid")
         .password("secret")
-        .address(address);
+        .address(address)
+        .sslmode(SslMode::Disable);
 
     let runtime = Runtime::new().unwrap();
     runtime
@@ -5796,7 +5830,8 @@ fn pool_uses_preconfigured_address_without_dns() {
     let config = PgConfig::new("postgres", "app")
         .host("unresolvable.invalid")
         .password("secret")
-        .address(address);
+        .address(address)
+        .sslmode(SslMode::Disable);
 
     let runtime = Runtime::new().unwrap();
     runtime

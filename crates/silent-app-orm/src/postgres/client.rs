@@ -51,7 +51,8 @@ pub struct PgClient {
 }
 
 impl PgClient {
-    pub async fn connect(config: PgConfig) -> Result<Self, PgError> {
+    pub async fn connect(mut config: PgConfig) -> Result<Self, PgError> {
+        config.sslmode = config.effective_sslmode();
         let tls = transport::build_tls(&config).await?;
         Self::connect_with(config, tls).await
     }
@@ -123,8 +124,20 @@ impl PgClient {
                 BackendMessage::Authentication(request) => match request {
                     AuthenticationRequest::Ok => authenticated = true,
                     AuthenticationRequest::CleartextPassword => {
+                        if !self.config.allow_legacy_auth {
+                            return Err(PgError::Authentication(
+                                "сервер запросил cleartext-пароль; включите allow_legacy_auth"
+                                    .to_owned(),
+                            ));
+                        }
                         let password = self.password()?.to_owned();
                         self.send(&message::password_message(&password)?).await?;
+                    }
+                    AuthenticationRequest::Md5Password(_) if !self.config.allow_legacy_auth => {
+                        return Err(PgError::Authentication(
+                            "сервер запросил md5-аутентификацию; включите allow_legacy_auth"
+                                .to_owned(),
+                        ));
                     }
                     AuthenticationRequest::Md5Password(salt) => {
                         let user = self.config.user.clone();
