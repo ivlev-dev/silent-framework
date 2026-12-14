@@ -66,6 +66,13 @@ pub enum PgError {
     TlsUnsupported,
     Closed,
     PoolClosed,
+    Timeout,
+    Transaction(&'static str),
+    ChecksumMismatch {
+        version: i64,
+        expected: String,
+        actual: String,
+    },
 }
 
 impl PgError {
@@ -109,6 +116,16 @@ impl fmt::Display for PgError {
             Self::TlsUnsupported => formatter.write_str("TLS не поддерживается"),
             Self::Closed => formatter.write_str("соединение закрыто"),
             Self::PoolClosed => formatter.write_str("пул соединений закрыт"),
+            Self::Timeout => formatter.write_str("истекло время ожидания"),
+            Self::Transaction(message) => write!(formatter, "ошибка транзакции: {message}"),
+            Self::ChecksumMismatch {
+                version,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "контрольная сумма миграции {version} не совпадает: ожидалась {expected}, в базе {actual}"
+            ),
         }
     }
 }

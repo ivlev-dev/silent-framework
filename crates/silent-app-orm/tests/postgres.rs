@@ -8,9 +8,10 @@ use base64::Engine;
 use ring::digest;
 use ring::hmac;
 use silent_app_orm::postgres::{
-    ListenerOptions, Migration, MigrationRunner, PgClient, PgConfig, PgEntity, PgError, PgListener,
-    PgParam, PgPool, PgRepository, PgRow, PgType, PgValue, SqlState, SslMode,
-    COPY_BINARY_SIGNATURE, MAX_COPY_FIELDS, MAX_NOTIFICATION_PAYLOAD,
+    migration_checksum, IsolationLevel, ListenerOptions, Migration, MigrationRunner, PgClient,
+    PgConfig, PgEntity, PgError, PgListener, PgParam, PgPool, PgPoolConfig, PgRepository, PgRow,
+    PgType, PgValue, SqlState, SslMode, TransactionOptions, TxStatus, COPY_BINARY_SIGNATURE,
+    MAX_COPY_FIELDS, MAX_NOTIFICATION_PAYLOAD, MIGRATION_LOCK_KEY,
 };
 use silent_app_orm::{Entity, Query};
 use silent_io::Runtime;
@@ -240,8 +241,34 @@ fn send_rows(
     rows: &[Vec<Option<&str>>],
     tag: &str,
 ) {
+    send_rows_with_status(stream, columns, rows, tag, b'I');
+}
+
+fn send_rows_with_status(
+    stream: &mut StdStream,
+    columns: &[(&str, i32)],
+    rows: &[Vec<Option<&str>>],
+    tag: &str,
+    status: u8,
+) {
     send(stream, b'1', &[]);
     send(stream, b'2', &[]);
+    send(stream, b'T', &row_description(columns));
+    for row in rows {
+        send(stream, b'D', &data_row(row));
+    }
+    let mut command = Vec::new();
+    put_cstr(&mut command, tag);
+    send(stream, b'C', &command);
+    send_ready(stream, status);
+}
+
+fn send_simple_rows(
+    stream: &mut StdStream,
+    columns: &[(&str, i32)],
+    rows: &[Vec<Option<&str>>],
+    tag: &str,
+) {
     send(stream, b'T', &row_description(columns));
     for row in rows {
         send(stream, b'D', &data_row(row));
@@ -1405,11 +1432,24 @@ fn query_with_result_formats_rejects_unknown_code() {
 }
 
 fn expected_migration_select() -> &'static str {
-    "SELECT version, name FROM \"_silent_migrations\" ORDER BY version"
+    "SELECT version, name, checksum FROM \"_silent_migrations\" ORDER BY version"
 }
 
 fn migration_insert_sql() -> &'static str {
-    "INSERT INTO \"_silent_migrations\" (version, name) VALUES ($1, $2)"
+    "INSERT INTO \"_silent_migrations\" (version, name, checksum) VALUES ($1, $2, $3)"
+}
+
+fn expected_advisory_lock() -> String {
+    format!("SELECT pg_advisory_lock({MIGRATION_LOCK_KEY})")
+}
+
+fn expected_advisory_unlock() -> String {
+    format!("SELECT pg_advisory_unlock({MIGRATION_LOCK_KEY})")
+}
+
+fn expect_alter_table(stream: &mut StdStream) {
+    assert!(expect_simple(stream).starts_with("ALTER TABLE \"_silent_migrations\""));
+    send_command(stream, "ALTER TABLE", b'I');
 }
 
 #[test]
@@ -1417,15 +1457,23 @@ fn migrations_apply_in_version_order() {
     let address = spawn_server(|stream| {
         let _ = read_startup(stream);
         send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), expected_advisory_lock());
+        send_command(stream, "SELECT 1", b'I');
         assert!(
             expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
         );
         send_command(stream, "CREATE TABLE", b'I');
+        expect_alter_table(stream);
 
         let (sql, params) = read_extended_params(stream);
         assert_eq!(sql, expected_migration_select());
         assert!(params.is_empty());
-        send_rows(stream, &[("version", 20), ("name", 25)], &[], "SELECT 0");
+        send_rows(
+            stream,
+            &[("version", 20), ("name", 25), ("checksum", 25)],
+            &[],
+            "SELECT 0",
+        );
 
         for (version, sql_text) in [
             (1, "CREATE TABLE one (id int)"),
@@ -1439,6 +1487,10 @@ fn migrations_apply_in_version_order() {
             assert_eq!(sql, migration_insert_sql());
             let version_text = version.to_string();
             assert_eq!(params[0].as_deref(), Some(version_text.as_bytes()));
+            assert_eq!(
+                params[2].as_deref(),
+                Some(migration_checksum(sql_text).as_bytes())
+            );
             send(stream, b'1', &[]);
             send(stream, b'2', &[]);
             send(stream, b'n', &[]);
@@ -1446,6 +1498,8 @@ fn migrations_apply_in_version_order() {
             assert_eq!(expect_simple(stream), "COMMIT");
             send_command(stream, "COMMIT", b'I');
         }
+        assert_eq!(expect_simple(stream), expected_advisory_unlock());
+        send_command(stream, "SELECT 1", b'I');
         let _ = stream.read(&mut [0u8; 1]);
     });
 
@@ -1471,18 +1525,28 @@ fn migrations_second_run_is_idempotent() {
     let address = spawn_server(|stream| {
         let _ = read_startup(stream);
         send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), expected_advisory_lock());
+        send_command(stream, "SELECT 1", b'I');
         assert!(
             expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
         );
         send_command(stream, "CREATE TABLE", b'I');
+        expect_alter_table(stream);
         let (sql, _) = read_extended_params(stream);
         assert_eq!(sql, expected_migration_select());
+        let checksum_one = migration_checksum("SELECT 1");
+        let checksum_two = migration_checksum("SELECT 2");
         send_rows(
             stream,
-            &[("version", 20), ("name", 25)],
-            &[vec![Some("1"), Some("one")], vec![Some("2"), Some("two")]],
+            &[("version", 20), ("name", 25), ("checksum", 25)],
+            &[
+                vec![Some("1"), Some("one"), Some(checksum_one.as_str())],
+                vec![Some("2"), Some("two"), Some(checksum_two.as_str())],
+            ],
             "SELECT 2",
         );
+        assert_eq!(expect_simple(stream), expected_advisory_unlock());
+        send_command(stream, "SELECT 1", b'I');
         let _ = stream.read(&mut [0u8; 1]);
     });
 
@@ -1508,12 +1572,20 @@ fn migrations_roll_back_on_sql_error() {
     let address = spawn_server(|stream| {
         let _ = read_startup(stream);
         send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), expected_advisory_lock());
+        send_command(stream, "SELECT 1", b'I');
         assert!(
             expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
         );
         send_command(stream, "CREATE TABLE", b'I');
+        expect_alter_table(stream);
         let (_, _) = read_extended_params(stream);
-        send_rows(stream, &[("version", 20), ("name", 25)], &[], "SELECT 0");
+        send_rows(
+            stream,
+            &[("version", 20), ("name", 25), ("checksum", 25)],
+            &[],
+            "SELECT 0",
+        );
 
         assert_eq!(expect_simple(stream), "BEGIN");
         send_command(stream, "BEGIN", b'T');
@@ -1526,6 +1598,8 @@ fn migrations_roll_back_on_sql_error() {
         send_ready(stream, b'E');
         assert_eq!(expect_simple(stream), "ROLLBACK");
         send_command(stream, "ROLLBACK", b'I');
+        assert_eq!(expect_simple(stream), expected_advisory_unlock());
+        send_command(stream, "SELECT 1", b'I');
         let _ = stream.read(&mut [0u8; 1]);
     });
 
@@ -1556,11 +1630,12 @@ fn migration_status_lists_applied_and_pending() {
             expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
         );
         send_command(stream, "CREATE TABLE", b'I');
+        expect_alter_table(stream);
         let (_, _) = read_extended_params(stream);
         send_rows(
             stream,
-            &[("version", 20), ("name", 25)],
-            &[vec![Some("1"), Some("one")]],
+            &[("version", 20), ("name", 25), ("checksum", 25)],
+            &[vec![Some("1"), Some("one"), Some("stored-checksum")]],
             "SELECT 1",
         );
         let _ = stream.read(&mut [0u8; 1]);
@@ -1578,6 +1653,7 @@ fn migration_status_lists_applied_and_pending() {
             let status = runner.status(&migrations).await?;
             assert_eq!(status.applied.len(), 1);
             assert_eq!(status.applied[0].version, 1);
+            assert_eq!(status.applied[0].checksum, "stored-checksum");
             assert_eq!(status.pending.len(), 1);
             assert_eq!(status.pending[0].version, 2);
             Ok::<_, PgError>(())
@@ -4968,6 +5044,725 @@ fn integration_binary_copy_values() {
             drop(values_out);
             client
                 .simple_query("DROP TABLE IF EXISTS silent_binary_values")
+                .await?;
+            client.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn transaction_begin_query_commit() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "BEGIN");
+        send_command(stream, "BEGIN", b'T');
+        let (sql, params) = read_extended_params(stream);
+        assert_eq!(sql, "SELECT 1");
+        assert!(params.is_empty());
+        send_rows_with_status(
+            stream,
+            &[("value", 23)],
+            &[vec![Some("1")]],
+            "SELECT 1",
+            b'T',
+        );
+        assert_eq!(expect_simple(stream), "COMMIT");
+        send_command(stream, "COMMIT", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut transaction = client.begin().await?;
+            assert_eq!(transaction.transaction_status(), TxStatus::InTransaction);
+            assert_eq!(transaction.client().transaction_depth(), 1);
+            let result = transaction.query_params("SELECT 1", &[]).await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(1));
+            transaction.commit().await?;
+            assert_eq!(client.transaction_status(), TxStatus::Idle);
+            assert_eq!(client.transaction_depth(), 0);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn transaction_isolation_options_and_savepoints() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(
+            expect_simple(stream),
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY, DEFERRABLE"
+        );
+        send_command(stream, "BEGIN", b'T');
+        assert_eq!(expect_simple(stream), "SAVEPOINT \"sp1\"");
+        send_command(stream, "SAVEPOINT", b'T');
+        assert_eq!(expect_simple(stream), "ROLLBACK TO SAVEPOINT \"sp1\"");
+        send_command(stream, "ROLLBACK", b'T');
+        assert_eq!(expect_simple(stream), "RELEASE SAVEPOINT \"sp1\"");
+        send_command(stream, "RELEASE", b'T');
+        assert_eq!(expect_simple(stream), "COMMIT");
+        send_command(stream, "COMMIT", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut transaction = client
+                .begin_with_options(
+                    TransactionOptions::new()
+                        .isolation(IsolationLevel::RepeatableRead)
+                        .read_only(true)
+                        .deferrable(true),
+                )
+                .await?;
+            assert!(transaction.savepoint("bad name").await.is_err());
+            transaction.savepoint("sp1").await?;
+            assert_eq!(transaction.savepoint_depth(), 1);
+            transaction.rollback_to("sp1").await?;
+            transaction.release_savepoint("sp1").await?;
+            assert_eq!(transaction.savepoint_depth(), 0);
+            transaction.commit().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn transaction_failed_commit_defers_rollback_to_next_command() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "BEGIN");
+        send_command(stream, "BEGIN", b'T');
+        assert_eq!(expect_simple(stream), "SELECT * FROM missing");
+        send(
+            stream,
+            b'E',
+            &server_error("42P01", "relation does not exist"),
+        );
+        send_ready(stream, b'E');
+        assert_eq!(expect_simple(stream), "ROLLBACK");
+        send_command(stream, "ROLLBACK", b'I');
+        assert_eq!(expect_simple(stream), "SELECT 2");
+        send_rows(stream, &[("value", 23)], &[vec![Some("2")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut transaction = client.begin().await?;
+            let error = transaction.simple_query("SELECT * FROM missing").await;
+            assert!(matches!(error, Err(PgError::Server(_))));
+            assert_eq!(transaction.transaction_status(), TxStatus::Failed);
+            let error = transaction.commit().await;
+            assert!(matches!(error, Err(PgError::Transaction(_))));
+            assert!(client.has_pending_rollback());
+            let result = client.simple_query("SELECT 2").await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(2));
+            assert!(!client.has_pending_rollback());
+            assert_eq!(client.transaction_status(), TxStatus::Idle);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn transaction_rollback_after_failure_restores_connection() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "BEGIN");
+        send_command(stream, "BEGIN", b'T');
+        assert_eq!(expect_simple(stream), "SELECT * FROM missing");
+        send(
+            stream,
+            b'E',
+            &server_error("42P01", "relation does not exist"),
+        );
+        send_ready(stream, b'E');
+        assert_eq!(expect_simple(stream), "ROLLBACK");
+        send_command(stream, "ROLLBACK", b'I');
+        assert_eq!(expect_simple(stream), "SELECT 3");
+        send_rows(stream, &[("value", 23)], &[vec![Some("3")]], "SELECT 1");
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut transaction = client.begin().await?;
+            assert!(transaction
+                .simple_query("SELECT * FROM missing")
+                .await
+                .is_err());
+            transaction.rollback().await?;
+            assert_eq!(client.transaction_status(), TxStatus::Idle);
+            let result = client.simple_query("SELECT 3").await?;
+            assert_eq!(result.rows[0].get_i32(0)?, Some(3));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn transaction_drop_rolls_back_on_recover() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "BEGIN");
+        send_command(stream, "BEGIN", b'T');
+        assert_eq!(expect_simple(stream), "ROLLBACK");
+        send_command(stream, "ROLLBACK", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            {
+                let _transaction = client.begin().await?;
+            }
+            assert!(client.has_pending_rollback());
+            client.recover().await?;
+            assert!(!client.has_pending_rollback());
+            assert_eq!(client.transaction_status(), TxStatus::Idle);
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn transaction_nested_begin_is_rejected() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), "BEGIN");
+        send_command(stream, "BEGIN", b'T');
+        assert_eq!(expect_simple(stream), "ROLLBACK");
+        send_command(stream, "ROLLBACK", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let mut transaction = client.begin().await?;
+            {
+                let nested = transaction.client().begin().await;
+                assert!(matches!(nested, Err(PgError::Transaction(_))));
+            }
+            transaction.rollback().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn pool_with_config_reports_stats_and_closes_idle() {
+    let address = spawn_pool_server(2);
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let pool =
+                PgPool::with_config(config(address), PgPoolConfig::new(2).min_idle(2)).await?;
+            let stats = pool.stats();
+            assert_eq!(stats.size, 2);
+            assert_eq!(stats.idle, 2);
+            assert_eq!(stats.active, 0);
+            assert_eq!(stats.created, 2);
+            assert_eq!(stats.closed, 0);
+            assert_eq!(stats.errors, 0);
+            let connection = pool.acquire().await?;
+            assert_eq!(pool.stats().active, 1);
+            assert_eq!(pool.active(), 1);
+            drop(connection);
+            assert_eq!(pool.idle(), 2);
+            let closed = pool.close_idle();
+            assert_eq!(closed, 2);
+            assert_eq!(pool.size(), 0);
+            assert_eq!(pool.stats().closed, 2);
+            assert!(!pool.is_closed());
+            pool.close();
+            assert!(pool.is_closed());
+            assert!(matches!(pool.acquire().await, Err(PgError::PoolClosed)));
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn pool_acquire_timeout_returns_timeout() {
+    let address = spawn_pool_server(1);
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let pool = PgPool::with_config(
+                config(address),
+                PgPoolConfig::new(1).acquire_timeout(Duration::from_millis(100)),
+            )
+            .await?;
+            let connection = pool.acquire().await?;
+            let error = pool.acquire().await;
+            assert!(matches!(error, Err(PgError::Timeout)));
+            assert_eq!(pool.stats().active, 1);
+            drop(connection);
+            pool.close();
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn pool_health_check_discards_dead_connection_and_reconnects() {
+    let address = spawn_server_sequence(|index, stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        if index == 0 {
+            return;
+        }
+        loop {
+            let mut tag = [0u8; 1];
+            match stream.read(&mut tag) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let length = read_i32(stream) as usize;
+            let mut body = vec![0u8; length.saturating_sub(4)];
+            read_exact(stream, &mut body);
+            match tag[0] {
+                b'Q' => {
+                    let mut reader = BodyReader::new(&body);
+                    assert_eq!(reader.cstr(), "SELECT 1");
+                    send_simple_rows(stream, &[("?column?", 23)], &[vec![Some("1")]], "SELECT 1");
+                }
+                _ => return,
+            }
+        }
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let pool = PgPool::with_config(
+                config(address),
+                PgPoolConfig::new(1).min_idle(1).health_check(true),
+            )
+            .await?;
+            let mut connection = pool.acquire().await?;
+            connection.client()?.simple_query("SELECT 1").await?;
+            let stats = pool.stats();
+            assert_eq!(stats.size, 1);
+            assert_eq!(stats.created, 2);
+            assert_eq!(stats.closed, 1);
+            assert_eq!(stats.errors, 1);
+            drop(connection);
+            pool.close();
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn migrations_checksum_mismatch_reports_version_and_releases_lock() {
+    let address = spawn_server(|stream| {
+        let _ = read_startup(stream);
+        send_handshake_ok(stream);
+        assert_eq!(expect_simple(stream), expected_advisory_lock());
+        send_command(stream, "SELECT 1", b'I');
+        assert!(
+            expect_simple(stream).starts_with("CREATE TABLE IF NOT EXISTS \"_silent_migrations\"")
+        );
+        send_command(stream, "CREATE TABLE", b'I');
+        expect_alter_table(stream);
+        let (sql, _) = read_extended_params(stream);
+        assert_eq!(sql, expected_migration_select());
+        send_rows(
+            stream,
+            &[("version", 20), ("name", 25), ("checksum", 25)],
+            &[vec![Some("1"), Some("one"), Some("deadbeef")]],
+            "SELECT 1",
+        );
+        assert_eq!(expect_simple(stream), expected_advisory_unlock());
+        send_command(stream, "SELECT 1", b'I');
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config(address)).await?;
+            let migrations = vec![Migration::new(1, "one", "SELECT 1")];
+            let mut runner = MigrationRunner::new(&mut client);
+            let error = runner.apply(&migrations).await;
+            match error {
+                Err(PgError::ChecksumMismatch {
+                    version,
+                    expected,
+                    actual,
+                }) => {
+                    assert_eq!(version, 1);
+                    assert_eq!(expected, migration_checksum("SELECT 1"));
+                    assert_eq!(actual, "deadbeef");
+                }
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_transactions_savepoints_and_rollback() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let config = real_pg_config();
+            let mut admin = PgClient::connect(config.clone()).await?;
+            admin
+                .simple_query("DROP TABLE IF EXISTS silent_tx_demo")
+                .await?;
+            admin
+                .simple_query("CREATE TABLE silent_tx_demo (id int PRIMARY KEY, value text)")
+                .await?;
+            admin
+                .simple_query("INSERT INTO silent_tx_demo VALUES (1, 'a')")
+                .await?;
+
+            let mut client = PgClient::connect(config.clone()).await?;
+            {
+                let mut transaction = client.begin().await?;
+                transaction
+                    .execute("UPDATE silent_tx_demo SET value = 'b' WHERE id = 1", &[])
+                    .await?;
+                transaction.savepoint("sp1").await?;
+                transaction
+                    .execute("UPDATE silent_tx_demo SET value = 'c' WHERE id = 1", &[])
+                    .await?;
+                transaction.rollback_to("sp1").await?;
+                transaction.release_savepoint("sp1").await?;
+                let value = transaction
+                    .query_params("SELECT value FROM silent_tx_demo WHERE id = 1", &[])
+                    .await?;
+                assert_eq!(
+                    value
+                        .first()
+                        .ok_or(PgError::Conversion("нет строки"))?
+                        .get_str(0)?,
+                    "b"
+                );
+                transaction.commit().await?;
+            }
+
+            {
+                let mut transaction = client.begin().await?;
+                transaction
+                    .execute("UPDATE silent_tx_demo SET value = 'd' WHERE id = 1", &[])
+                    .await?;
+                transaction.rollback().await?;
+            }
+            let value = client
+                .query_params("SELECT value FROM silent_tx_demo WHERE id = 1", &[])
+                .await?;
+            assert_eq!(
+                value
+                    .first()
+                    .ok_or(PgError::Conversion("нет строки"))?
+                    .get_str(0)?,
+                "b"
+            );
+
+            {
+                let mut transaction = client.begin().await?;
+                transaction
+                    .execute("UPDATE silent_tx_demo SET value = 'e' WHERE id = 1", &[])
+                    .await?;
+            }
+            let value = client
+                .query_params("SELECT value FROM silent_tx_demo WHERE id = 1", &[])
+                .await?;
+            assert_eq!(
+                value
+                    .first()
+                    .ok_or(PgError::Conversion("нет строки"))?
+                    .get_str(0)?,
+                "b"
+            );
+
+            {
+                let mut transaction = client.begin().await?;
+                let error = transaction
+                    .simple_query("SELECT * FROM silent_missing_table")
+                    .await;
+                assert!(matches!(error, Err(PgError::Server(_))));
+                let error = transaction.commit().await;
+                assert!(matches!(error, Err(PgError::Transaction(_))));
+            }
+            let value = client
+                .query_params("SELECT value FROM silent_tx_demo WHERE id = 1", &[])
+                .await?;
+            assert_eq!(
+                value
+                    .first()
+                    .ok_or(PgError::Conversion("нет строки"))?
+                    .get_str(0)?,
+                "b"
+            );
+
+            client
+                .simple_query("DROP TABLE IF EXISTS silent_tx_demo")
+                .await?;
+            client.terminate().await?;
+            admin.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_serializable_conflict_between_connections() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let config = real_pg_config();
+            let mut admin = PgClient::connect(config.clone()).await?;
+            admin
+                .simple_query("DROP TABLE IF EXISTS silent_serializable_demo")
+                .await?;
+            admin
+                .simple_query(
+                    "CREATE TABLE silent_serializable_demo (id int PRIMARY KEY, value int)",
+                )
+                .await?;
+            admin
+                .simple_query("INSERT INTO silent_serializable_demo VALUES (1, 10)")
+                .await?;
+
+            let mut first = PgClient::connect(config.clone()).await?;
+            let mut second = PgClient::connect(config.clone()).await?;
+            let mut first_tx = first.begin_with(IsolationLevel::Serializable).await?;
+            let mut second_tx = second.begin_with(IsolationLevel::Serializable).await?;
+            first_tx
+                .query_params(
+                    "SELECT value FROM silent_serializable_demo WHERE id = 1",
+                    &[],
+                )
+                .await?;
+            second_tx
+                .query_params(
+                    "SELECT value FROM silent_serializable_demo WHERE id = 1",
+                    &[],
+                )
+                .await?;
+            first_tx
+                .execute(
+                    "UPDATE silent_serializable_demo SET value = value + 1 WHERE id = 1",
+                    &[],
+                )
+                .await?;
+            first_tx.commit().await?;
+
+            let mut conflict = false;
+            match second_tx
+                .execute(
+                    "UPDATE silent_serializable_demo SET value = value + 1 WHERE id = 1",
+                    &[],
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Err(error) = second_tx.commit().await {
+                        conflict = error.sql_state() == Some(SqlState::SERIALIZATION_FAILURE);
+                    }
+                }
+                Err(error) => {
+                    conflict = error.sql_state() == Some(SqlState::SERIALIZATION_FAILURE);
+                    let _ = second_tx.rollback().await;
+                }
+            }
+            assert!(conflict, "ожидалась ошибка сериализации");
+
+            let result = first
+                .query_params(
+                    "SELECT value FROM silent_serializable_demo WHERE id = 1",
+                    &[],
+                )
+                .await?;
+            assert_eq!(
+                result
+                    .first()
+                    .ok_or(PgError::Conversion("нет строки"))?
+                    .get_i32(0)?,
+                Some(11)
+            );
+            first
+                .simple_query("DROP TABLE IF EXISTS silent_serializable_demo")
+                .await?;
+            first.terminate().await?;
+            second.terminate().await?;
+            admin.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_pool_health_check_after_terminate_backend() {
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .run(async {
+            let config = real_pg_config();
+            let pool = PgPool::with_config(
+                config.clone(),
+                PgPoolConfig::new(2)
+                    .min_idle(1)
+                    .health_check(true)
+                    .acquire_timeout(Duration::from_secs(5)),
+            )
+            .await?;
+            let process_id = {
+                let mut connection = pool.acquire().await?;
+                let client = connection.client()?;
+                client
+                    .backend_key()
+                    .map(|(process_id, _)| process_id)
+                    .ok_or(PgError::Conversion("нет BackendKeyData"))?
+            };
+            let mut killer = PgClient::connect(config.clone()).await?;
+            killer
+                .query_params(
+                    "SELECT pg_terminate_backend($1)",
+                    &[PgValue::Int(i64::from(process_id))],
+                )
+                .await?;
+            let _ = silent_io::sleep(Duration::from_millis(200)).await;
+
+            let mut connection = pool.acquire().await?;
+            connection.client()?.simple_query("SELECT 1").await?;
+            let stats = pool.stats();
+            assert!(stats.created >= 2, "ожидалось переподключение: {stats:?}");
+            assert!(
+                stats.closed >= 1,
+                "ожидалось закрытие мёртвого соединения: {stats:?}"
+            );
+
+            drop(connection);
+            pool.close();
+            killer.terminate().await?;
+            Ok::<_, PgError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "требует запущенный postgres и переменные окружения SILENT_PG_*"]
+fn integration_migrations_checksum_and_concurrent_apply() {
+    let runtime = Runtime::new().unwrap();
+    let config = real_pg_config();
+    let version = 9_200_000_001i64;
+    let sql = "CREATE TABLE IF NOT EXISTS silent_migration_concurrent (id int)";
+
+    {
+        let config = config.clone();
+        runtime
+            .run(async move {
+                let mut client = PgClient::connect(config).await?;
+                {
+                    let mut runner = MigrationRunner::new(&mut client);
+                    runner.ensure_table().await?;
+                }
+                client
+                    .simple_query(&format!(
+                        "DELETE FROM \"_silent_migrations\" WHERE version = {version}"
+                    ))
+                    .await?;
+                client
+                    .simple_query("DROP TABLE IF EXISTS silent_migration_concurrent")
+                    .await?;
+                client.terminate().await?;
+                Ok::<_, PgError>(())
+            })
+            .unwrap();
+    }
+
+    let reports: Vec<(Vec<i64>, Vec<i64>)> = std::thread::scope(|scope| {
+        (0..2)
+            .map(|_| {
+                let config = config.clone();
+                scope.spawn(move || {
+                    let runtime = Runtime::new().unwrap();
+                    runtime
+                        .run(async move {
+                            let mut client = PgClient::connect(config).await?;
+                            let mut runner = MigrationRunner::new(&mut client);
+                            let report = runner
+                                .apply(&[Migration::new(version, "concurrent", sql)])
+                                .await?;
+                            client.terminate().await?;
+                            Ok::<_, PgError>((report.applied, report.skipped))
+                        })
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+
+    let applied: usize = reports.iter().map(|(applied, _)| applied.len()).sum();
+    let skipped: usize = reports.iter().map(|(_, skipped)| skipped.len()).sum();
+    assert_eq!(applied, 1);
+    assert_eq!(skipped, 1);
+
+    runtime
+        .run(async move {
+            let mut client = PgClient::connect(config).await?;
+            let mut runner = MigrationRunner::new(&mut client);
+            let status = runner
+                .status(&[Migration::new(version, "concurrent", sql)])
+                .await?;
+            assert_eq!(status.applied.len(), 1);
+            assert_eq!(status.applied[0].checksum, migration_checksum(sql));
+
+            let changed = Migration::new(version, "concurrent", "SELECT 1");
+            match runner.apply(&[changed]).await {
+                Err(PgError::ChecksumMismatch {
+                    version: mismatch, ..
+                }) => assert_eq!(mismatch, version),
+                other => panic!("неожиданный результат: {other:?}"),
+            }
+
+            let report = runner
+                .apply(&[Migration::new(version, "concurrent", sql)])
+                .await?;
+            assert!(report.applied.is_empty());
+            assert_eq!(report.skipped, vec![version]);
+
+            client
+                .simple_query(&format!(
+                    "DELETE FROM \"_silent_migrations\" WHERE version = {version}"
+                ))
+                .await?;
+            client
+                .simple_query("DROP TABLE IF EXISTS silent_migration_concurrent")
                 .await?;
             client.terminate().await?;
             Ok::<_, PgError>(())

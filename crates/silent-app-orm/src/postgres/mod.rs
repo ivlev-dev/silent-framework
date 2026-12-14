@@ -15,6 +15,7 @@ mod portal;
 mod repository;
 mod sql;
 mod stream;
+mod transaction;
 mod transport;
 
 pub use advisory::AdvisoryLockGuard;
@@ -38,11 +39,13 @@ pub use message::{
     MAX_CHANNEL_NAME, MAX_NOTIFICATION_PAYLOAD,
 };
 pub use migrations::{
-    AppliedMigration, ApplyReport, Migration, MigrationRunner, MigrationStatus, MIGRATIONS_TABLE,
+    migration_checksum, AppliedMigration, ApplyReport, Migration, MigrationRunner, MigrationStatus,
+    MIGRATIONS_TABLE, MIGRATION_LOCK_KEY,
 };
 pub use param::{PgParam, FORMAT_BINARY, FORMAT_TEXT};
-pub use pool::{PgConnection, PgPool};
+pub use pool::{PgConnection, PgPool, PgPoolConfig, PoolStats};
 pub use portal::{PgPortalStream, DEFAULT_BATCH_SIZE};
 pub use repository::{PgEntity, PgRepository};
 pub use sql::{quote_identifier, SqlBuilder, Table};
 pub use stream::{PgRowStream, DEFAULT_MAX_ROW_BYTES, DEFAULT_MAX_TOTAL_BYTES};
+pub use transaction::{IsolationLevel, PgTransaction, TransactionOptions};

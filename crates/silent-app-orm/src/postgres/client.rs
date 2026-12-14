@@ -44,6 +44,8 @@ pub struct PgClient {
     stream_active: bool,
     portal_active: bool,
     broken: bool,
+    transaction_depth: usize,
+    pending_rollback: bool,
 }
 
 impl PgClient {
@@ -70,6 +72,8 @@ impl PgClient {
             stream_active: false,
             portal_active: false,
             broken: false,
+            transaction_depth: 0,
+            pending_rollback: false,
         };
         client.startup().await?;
         Ok(client)
@@ -427,6 +431,7 @@ impl PgClient {
         if self.broken {
             return Err(PgError::protocol("соединение помечено как повреждённое"));
         }
+        self.flush_pending_transaction_rollback().await?;
         if !self.stream_active && !self.portal_active {
             return Ok(());
         }
@@ -585,7 +590,28 @@ impl PgClient {
 
     async fn ready_for_command(&mut self) -> Result<(), PgError> {
         self.ensure_ready()?;
+        self.flush_pending_transaction_rollback().await?;
         self.flush_pending_advisory_unlocks().await
+    }
+
+    async fn flush_pending_transaction_rollback(&mut self) -> Result<(), PgError> {
+        if !self.pending_rollback {
+            return Ok(());
+        }
+        self.pending_rollback = false;
+        self.transaction_depth = 0;
+        let message = message::simple_query("ROLLBACK")?;
+        if let Err(error) = self.send(&message).await {
+            self.broken = true;
+            return Err(error);
+        }
+        match self.drain_until_ready().await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.broken = true;
+                Err(error)
+            }
+        }
     }
 
     async fn flush_pending_advisory_unlocks(&mut self) -> Result<(), PgError> {
@@ -1085,8 +1111,45 @@ impl PgClient {
         self.broken = broken;
     }
 
+    pub(crate) fn finish_transaction(&mut self) {
+        self.transaction_depth = 0;
+        self.pending_rollback = false;
+    }
+
+    pub(crate) fn queue_transaction_rollback(&mut self) {
+        if self.transaction_depth > 0 {
+            self.pending_rollback = true;
+        }
+    }
+
+    pub(crate) fn enter_transaction(&mut self) {
+        self.transaction_depth = 1;
+        self.pending_rollback = false;
+    }
+
     pub fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    /// Число активных вложений `PgTransaction`. Значение больше нуля означает,
+    /// что новый `begin` будет отклонён до завершения текущей транзакции.
+    pub fn transaction_depth(&self) -> usize {
+        self.transaction_depth
+    }
+
+    /// Транзакция была оставлена без `commit`/`rollback`: перед следующей
+    /// командой или в `recover()` будет отправлен `ROLLBACK`.
+    pub fn has_pending_rollback(&self) -> bool {
+        self.pending_rollback
+    }
+
+    /// Соединение требует восстановления перед повторным использованием.
+    pub fn needs_recovery(&self) -> bool {
+        self.broken
+            || self.pending_rollback
+            || self.stream_active
+            || self.portal_active
+            || self.copy_state != CopyState::None
     }
 
     pub fn is_stream_active(&self) -> bool {
