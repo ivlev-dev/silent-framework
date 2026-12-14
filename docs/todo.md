@@ -1,0 +1,73 @@
+# TODO: протоколы, backend, безопасность
+
+Снимок на 2026-12-14. Источники: `docs/server/architecture.md`, `docs/backend/architecture.md`, аудит кода.
+Протокольные автоматы закрыты (M9), производительность M10 и прикладной слой — нет.
+
+Приоритеты: **P0** — безопасность или блокер, **P1** — обязательное закрытие этапа, **P2** — улучшение.
+
+## 1. Протоколы и HTTP-семантика
+
+- [ ] **P1** Content negotiation: `Accept`, `406`, выбор формата ответа. Сейчас в `silent-http` нет.
+- [ ] **P1** Conditional requests: `ETag`, `If-None-Match`, `If-Modified-Since`, `304`. Для обычного HTTP отсутствуют; `ETag` есть только у WebDAV.
+- [ ] **P1** Range-запросы: `Range`, `206`, `416`. Сейчас есть только статус `416`.
+- [ ] **P1** HTTP caching RFC 9111: freshness, validation, `Age`, `Vary`, инвалидация, подключаемое shared-хранилище. Реализации нет.
+- [ ] **P1** TLS tickets/resumption для TCP-TLS (`silent-tls`). В матриксе заявлено, API нет.
+- [ ] **P1** OCSP/CRL: проверка отзыва сертификатов или явная документированная политика отказа.
+- [ ] **P1** Решить судьбу RFC 8441 (WebSocket over HTTP/2): реализовать или зафиксировать как не-цель и убрать из открытых вопросов.
+- [ ] **P1** Заморозить публичный API серверных крейтов и ввести semver (сейчас API нестабилен до M9).
+- [ ] **P2** Зафиксировать политику 0-RTT для HTTP: разрешённые методы/пути, anti-replay, поведение при отказе.
+
+## 2. WebTransport
+
+- [ ] **P0** Origin по умолчанию: `OriginPolicy::default()` сейчас `Any`. Сделать безопасный дефолт (deny без allow-list) и задокументировать.
+- [ ] **P1** Interop: Chromium, `webtransport-go`, `quic-go`, WPT-сценарии; добавить прогон в `scripts/server-conformance.sh`. Сейчас есть только unit/h3-тесты и UDP echo.
+- [ ] **P1** Объявлять `reset_stream_at` в QUIC transport parameters.
+- [ ] **P1** Применять flow-control капсулы `WT_MAX_DATA`, `WT_MAX_STREAMS`, `WT_DATA_BLOCKED`, `WT_STREAMS_BLOCKED`: сейчас парсятся и игнорируются в `silent-httpd`.
+- [ ] **P1** Ограничить исходящую очередь datagrams и задать политику переполнения (drop oldest/reject); сейчас `VecDeque` без лимита.
+- [ ] **P1** Лимиты частоты открытия streams и datagram-флуда на сессию и соединение.
+- [ ] **P1** Буферизация streams до ответа `2xx` и `WT_BUFFERED_STREAM_REJECTED`; сейчас неизвестная сессия сбрасывается с `SESSION_GONE`.
+- [ ] **P1** Запрет WebTransport CONNECT при включённом 0-RTT early data (по умолчанию 0-RTT выключен, но гарантии в WT-слое нет).
+- [ ] **P1** API серверного push: серверные uni-streams, отправка datagrams из приложения, асинхронные хендлеры; сейчас только синхронные ответы `on_stream`/`on_datagram`.
+- [ ] **P2** Интеграция в `silent-app`: `App::webtransport`/маршруты и общий `Service`-контракт.
+- [ ] **P2** Бенчмарк WebTransport: echo stream/datagram, p99, лимиты.
+
+## 3. Производительность M10
+
+- [ ] **P1** Достичь цели ≥ 1.5× RPS против hyper/tokio: сейчас 1.26× (573k против 454k).
+- [ ] **P1** Вернуть p99 не хуже hyper/tokio: сейчас 300 µs против 255 µs в последней серии.
+- [ ] **P1** Снизить накладные waker/Completion и submit-write в executor'е (~27k циклов на запрос).
+- [ ] **P1** COW-заголовки и перекрытие write completion с чтением следующего запроса.
+- [ ] **P2** Фиксировать `bench-report` как артефакт CI с версиями ядра/rustc/окружения.
+
+## 4. Backend B2–B8
+
+- [ ] **P1** B2: фабрика worker-состояния, hot reload.
+- [ ] **P1** B3: content negotiation (см. §1).
+- [ ] **P1** B4: формальный каталог DDD-модулей, кэш, спецификация репозиториев.
+- [ ] **P1** B5: внешний брокер, межпроцессная доставка, таймеры handler'ов.
+- [ ] **P1** B6: CSRF, Prometheus/OTLP-экспорт, внешний session store, распределённый rate limit.
+- [ ] **P1** B7: внешний ticket store, LISTEN/NOTIFY в нескольких воркерах.
+- [ ] **P1** B8: progressive SSR, production-бенчмарки SSR.
+- [ ] **P2** Вести записи по backend-крейтам в `CHANGELOG.md` (сейчас их нет).
+
+## 5. Безопасность
+
+- [ ] **P0** CSRF-middleware для cookie-сессий (double-submit или HMAC-токен, SameSite как дополнительный слой).
+- [ ] **P0** Postgres: безопасные дефолты — `sslmode = verify-full` (или `require`) вне localhost и отказ от `md5`/cleartext-аутентификации. Сейчас дефолт `Disable`, а клиент принимает `md5` и cleartext вопреки ADR.
+- [ ] **P0** Security headers middleware: HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy.
+- [ ] **P1** CORS-middleware с явной политикой origin/methods/headers/credentials.
+- [ ] **P1** AccessLog: логировать шаблон маршрута, а не сырой path; исключить секреты из URL.
+- [ ] **P1** JWT: асимметричные алгоритмы (RS256/ES256), JWKS, ротация ключей, отзыв; fail-fast при пустом secret в production.
+- [ ] **P1** Хэширование и проверка паролей (Argon2id/bcrypt) как публичный API; сейчас только извлечение `Basic`/`Bearer`.
+- [ ] **P1** Сессии: обязательный явный secret, внешний store, ротация при смене привилегий, idle-timeout отдельно от TTL.
+- [ ] **P1** Rate limit: подключаемое общее хранилище вместо per-process `HashMap`.
+- [ ] **P2** Request-timeout middleware на уровне `silent-app`.
+- [ ] **P2** Лимиты глубины и числа полей JSON (сейчас только размер тела).
+- [ ] **P2** Защита от brute force: lockout/backoff на неудачные попытки входа.
+- [ ] **P2** OAuth2/OIDC/WebAuthn — решить, входят ли в объём фреймворка.
+
+## 6. Документация и инфраструктура
+
+- [ ] **P2** Синхронизировать `docs/server/architecture.md` с фактическим объёмом HTTP-семантики (content negotiation, range, conditional, caching).
+- [ ] **P2** Добавить в CI прогон интеграционных тестов ORM с `postgres:16` (`SILENT_PG_*`), сейчас они `#[ignore]`.
+- [ ] **P2** Зафиксировать в README актуальные ограничения: TLS 1.2/OCSP/CRL, WebTransport interop, M10.
