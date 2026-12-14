@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -34,6 +35,10 @@ impl Next {
 
 pub trait Middleware: Send + Sync + 'static {
     fn call(&self, ctx: RequestContext, next: Next) -> BoxFuture;
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
 }
 
 impl<F, Fut> Middleware for F

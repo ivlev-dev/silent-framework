@@ -12,10 +12,12 @@ use crate::context::RequestContext;
 use crate::di::{AppContext, DiError, Injectable};
 use crate::error::AppError;
 use crate::handler::{BoxFuture, Handler, StaticHandler};
+use crate::jwt::{Jwt, JwtAuth, JwtConfig};
 use crate::lifecycle::{Lifecycle, LifecycleErrors};
 use crate::metrics::{Metrics, MetricsMiddleware};
 use crate::middleware::{run_chain, Middleware};
 use crate::router::RoutePattern;
+use crate::session::{MemorySessionStore, SessionConfig, SessionMiddleware, SessionStore};
 use crate::state::StateMap;
 use crate::url::{join_paths, parse_query};
 use crate::websocket::WebSocket;
@@ -115,6 +117,59 @@ impl App {
             Some(config) => config.require(key),
             None => Err(ConfigError::invalid(key, "configuration is not registered")),
         }
+    }
+
+    pub fn with_sessions(self, config: SessionConfig) -> Self {
+        self.with_session_store(config, MemorySessionStore::new())
+    }
+
+    pub fn sessions(self, config: SessionConfig) -> Self {
+        self.with_sessions(config)
+    }
+
+    pub fn with_session_store<S>(mut self, config: SessionConfig, store: S) -> Self
+    where
+        S: SessionStore,
+    {
+        let store: Arc<dyn SessionStore> = Arc::new(store);
+        let middleware = SessionMiddleware::with_shared_store(config.clone(), store);
+        self.middleware.retain(|entry| {
+            !entry
+                .as_any()
+                .and_then(|value| value.downcast_ref::<SessionMiddleware>())
+                .is_some()
+        });
+        self.state.insert(config);
+        self.middleware.push(Arc::new(middleware));
+        self
+    }
+
+    pub fn session_store<S>(self, store: S) -> Self
+    where
+        S: SessionStore,
+    {
+        let config = match self.state::<SessionConfig>() {
+            Some(config) => (*config).clone(),
+            None => SessionConfig::default(),
+        };
+        self.with_session_store(config, store)
+    }
+
+    pub fn with_jwt(mut self, jwt: Jwt) -> Self {
+        let middleware = JwtAuth::new(jwt.clone());
+        self.middleware.retain(|entry| {
+            !entry
+                .as_any()
+                .and_then(|value| value.downcast_ref::<JwtAuth>())
+                .is_some()
+        });
+        self.state.insert(jwt);
+        self.middleware.push(Arc::new(middleware));
+        self
+    }
+
+    pub fn jwt(self, config: JwtConfig) -> Self {
+        self.with_jwt(Jwt::new(config))
     }
 
     pub fn on_startup<F, Fut>(mut self, hook: F) -> Self

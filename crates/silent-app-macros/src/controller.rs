@@ -470,7 +470,7 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
     let head = type_head(ty).ok_or_else(|| {
         syn::Error::new(
             argument.span,
-            "тип аргумента должен быть Path<T>, Json<T>, Form<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, Cookies, Bearer, Basic, Auth<T>, Authenticated<T> или RequestContext",
+            "тип аргумента должен быть Path<T>, Json<T>, Form<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, Cookies, Bearer, Basic, Auth<T>, Authenticated<T>, Session, JwtClaims или RequestContext",
         )
     })?;
 
@@ -528,6 +528,12 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
         }
         "Cookies" => {
             quote!(<::silent_app::Cookies as ::silent_app::FromRequest>::from_request(&__ctx)?)
+        }
+        "Session" => {
+            quote!(<::silent_app::Session as ::silent_app::FromRequest>::from_request(&__ctx)?)
+        }
+        "JwtClaims" => {
+            quote!(<::silent_app::JwtClaims as ::silent_app::FromRequest>::from_request(&__ctx)?)
         }
         "Bearer" => {
             quote!(<::silent_app::Bearer as ::silent_app::FromRequest>::from_request(&__ctx)?)
@@ -592,7 +598,7 @@ fn build_binding(argument: &Argument, param_names: &[String]) -> syn::Result<Tok
             return Err(syn::Error::new(
                 argument.span,
                 format!(
-                    "неизвестный экстрактор `{other}`: поддержаны Path<T>, Json<T>, Form<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, Cookies, Bearer, Basic, Auth<T>, Authenticated<T>, RequestContext"
+                    "неизвестный экстрактор `{other}`: поддержаны Path<T>, Json<T>, Form<T>, Validated<T>, ValidatedQuery<T>, Query<T>, State<T>, Header<T>, HeaderValue, Cookies, Bearer, Basic, Auth<T>, Authenticated<T>, Session, JwtClaims, RequestContext"
                 ),
             ));
         }

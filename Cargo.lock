@@ -2296,6 +2296,7 @@ version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "ring",
  "serde",
  "serde_json",
  "serde_urlencoded",
