@@ -7,10 +7,10 @@
 
 ## 1. Протоколы и HTTP-семантика
 
-- [ ] **P1** Content negotiation: `Accept`, `406`, выбор формата ответа. Сейчас в `silent-http` нет.
-- [ ] **P1** Conditional requests: `ETag`, `If-None-Match`, `If-Modified-Since`, `304`. Для обычного HTTP отсутствуют; `ETag` есть только у WebDAV.
-- [ ] **P1** Range-запросы: `Range`, `206`, `416`. Сейчас есть только статус `416`.
-- [ ] **P1** HTTP caching RFC 9111: freshness, validation, `Age`, `Vary`, инвалидация, подключаемое shared-хранилище. Реализации нет.
+- [x] **P1** Content negotiation: `Accept`, `406`, выбор формата ответа. Реализовано в `silent_http::negotiation` и интеграции `silent_httpd::content_negotiation`.
+- [x] **P1** Conditional requests: `ETag`, `If-None-Match`, `If-Modified-Since`, `If-Match`, `If-Unmodified-Since`, `304`/`412`, `If-Range`. Реализовано в `silent_http::conditional`; интеграция `silent_httpd::response_semantics`.
+- [x] **P1** Range-запросы: `Range`, `206`, `416`, multipart/byteranges, `If-Range`. Реализовано в `silent_http::range`.
+- [x] **P1** HTTP caching RFC 9111: freshness, validation, `Age`, `Vary`, инвалидация, подключаемое shared-хранилище. Реализовано в `silent_http::cache` и `silent_httpd::cache_service` (`CacheService`).
 - [ ] **P1** TLS tickets/resumption для TCP-TLS (`silent-tls`). В матриксе заявлено, API нет.
 - [ ] **P1** OCSP/CRL: проверка отзыва сертификатов или явная документированная политика отказа.
 - [ ] **P1** Решить судьбу RFC 8441 (WebSocket over HTTP/2): реализовать или зафиксировать как не-цель и убрать из открытых вопросов.
@@ -68,6 +68,6 @@
 
 ## 6. Документация и инфраструктура
 
-- [ ] **P2** Синхронизировать `docs/server/architecture.md` с фактическим объёмом HTTP-семантики (content negotiation, range, conditional, caching).
+- [x] **P2** Синхронизировать `docs/server/architecture.md` с фактическим объёмом HTTP-семантики (content negotiation, range, conditional, caching). Синхронизировано 2026-12-15.
 - [ ] **P2** Добавить в CI прогон интеграционных тестов ORM с `postgres:16` (`SILENT_PG_*`), сейчас они `#[ignore]`.
-- [ ] **P2** Зафиксировать в README актуальные ограничения: TLS 1.2/OCSP/CRL, WebTransport interop, M10.
+- [x] **P2** Зафиксировать в README актуальные ограничения: TLS 1.2/OCSP/CRL, WebTransport interop, M10.

@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 #![allow(async_fn_in_trait)]
 
+pub mod cache_service;
+pub mod content_negotiation;
 mod dav;
 mod drain;
 pub mod h2;
 mod h3;
 mod h3_server;
 mod http1;
+pub mod response_semantics;
 mod server;
 mod service;
 mod shutdown;

@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 
 mod body;
+pub mod cache;
+pub mod conditional;
 mod error;
 pub mod h2;
 mod header;
 mod headers;
 mod limits;
 mod method;
+pub mod negotiation;
+pub mod range;
+pub mod representation;
 mod request;
 mod response;
 mod status;
