@@ -69,6 +69,14 @@ silent-app-orm = { path = "crates/silent-app-orm" }
 silent-app-events = { path = "crates/silent-app-events" }
 silent-ssr = { path = "crates/silent-ssr" }
 
+[profile.dev]
+debug = false
+incremental = false
+
+[profile.test]
+debug = false
+incremental = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

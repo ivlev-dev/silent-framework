@@ -1,0 +1,13 @@
+[build]
+incremental = false
+
+[profile.dev]
+debug = false
+incremental = false
+
+[profile.test]
+debug = false
+incremental = false
+
+[alias]
+target-guard = "!bash scripts/target-guard.sh"
