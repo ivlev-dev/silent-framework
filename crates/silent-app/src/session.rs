@@ -22,7 +22,9 @@ use crate::response::IntoResponse;
 
 pub const DEFAULT_SESSION_COOKIE: &str = "silent_session";
 pub const DEFAULT_SESSION_DATA_LIMIT: usize = 4096;
+pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(1_800);
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(86_400);
+const DEFAULT_MIN_SECRET_LEN: usize = 0;
 const ID_BYTES: usize = 32;
 const MAX_ID_LEN: usize = 128;
 
@@ -31,6 +33,8 @@ pub struct SessionConfig {
     pub cookie_name: String,
     pub secret: Vec<u8>,
     pub ttl: Duration,
+    pub idle_timeout: Duration,
+    pub min_secret_len: usize,
     pub same_site: SameSite,
     pub secure: bool,
     pub http_only: bool,
@@ -45,6 +49,8 @@ impl fmt::Debug for SessionConfig {
             .field("cookie_name", &self.cookie_name)
             .field("secret", &"<redacted>")
             .field("ttl", &self.ttl)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("min_secret_len", &self.min_secret_len)
             .field("same_site", &self.same_site)
             .field("secure", &self.secure)
             .field("http_only", &self.http_only)
@@ -60,6 +66,8 @@ impl Default for SessionConfig {
             cookie_name: DEFAULT_SESSION_COOKIE.to_owned(),
             secret: Vec::new(),
             ttl: DEFAULT_SESSION_TTL,
+            idle_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
+            min_secret_len: DEFAULT_MIN_SECRET_LEN,
             same_site: SameSite::Lax,
             secure: true,
             http_only: true,
@@ -77,6 +85,18 @@ impl SessionConfig {
         }
     }
 
+    pub fn validate(&self) -> Result<(), SessionError> {
+        if self.secret.is_empty() {
+            return Err(SessionError::MissingSecret);
+        }
+        if self.min_secret_len > 0 && self.secret.len() < self.min_secret_len {
+            return Err(SessionError::WeakSecret {
+                min: self.min_secret_len,
+            });
+        }
+        Ok(())
+    }
+
     pub fn cookie_name(mut self, name: impl Into<String>) -> Self {
         self.cookie_name = name.into();
         self
@@ -89,6 +109,16 @@ impl SessionConfig {
 
     pub fn ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
+        self
+    }
+
+    pub fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn min_secret_len(mut self, min_secret_len: usize) -> Self {
+        self.min_secret_len = min_secret_len;
         self
     }
 
@@ -125,6 +155,8 @@ pub enum SessionError {
     DataTooLarge { limit: usize },
     Random(String),
     Store(String),
+    MissingSecret,
+    WeakSecret { min: usize },
 }
 
 impl SessionError {
@@ -137,6 +169,10 @@ impl SessionError {
             }
             Self::Random(error) => format!("session id generation failed: {error}"),
             Self::Store(error) => format!("session store failure: {error}"),
+            Self::MissingSecret => "session secret must not be empty; use try_new".to_owned(),
+            Self::WeakSecret { min } => {
+                format!("session secret must be at least {min} bytes")
+            }
         }
     }
 }
@@ -156,7 +192,10 @@ impl From<SessionError> for AppError {
             SessionError::Serialize(_) | SessionError::Deserialize(_) => {
                 Self::BadRequest(error.message())
             }
-            SessionError::Random(_) | SessionError::Store(_) => Self::Internal(error.message()),
+            SessionError::Random(_)
+            | SessionError::Store(_)
+            | SessionError::MissingSecret
+            | SessionError::WeakSecret { .. } => Self::Internal(error.message()),
         }
     }
 }
@@ -218,6 +257,12 @@ impl SessionData {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPolicy {
+    pub ttl: Duration,
+    pub idle_timeout: Duration,
+}
+
 pub trait SessionStore: Send + Sync + 'static {
     fn load(&self, id: &str) -> Option<SessionData>;
     fn save(&self, id: &str, data: SessionData, ttl: Duration);
@@ -232,12 +277,23 @@ pub trait SessionStore: Send + Sync + 'static {
             None => false,
         }
     }
+    fn load_with_policy(&self, id: &str, policy: SessionPolicy) -> Option<SessionData> {
+        let _ = policy;
+        self.load(id)
+    }
+    fn save_with_policy(&self, id: &str, data: SessionData, policy: SessionPolicy) {
+        self.save(id, data, policy.ttl);
+    }
+    fn touch(&self, id: &str, policy: SessionPolicy) -> bool {
+        self.load_with_policy(id, policy).is_some()
+    }
 }
 
 #[derive(Debug)]
 struct MemoryEntry {
     data: SessionData,
     expires_at: Instant,
+    idle_expires_at: Instant,
 }
 
 struct MemorySessionStoreInner {
@@ -294,7 +350,7 @@ impl MemorySessionStore {
     pub fn cleanup(&self) {
         let now = self.inner.clock.now();
         let mut entries = self.lock();
-        entries.retain(|_, entry| entry.expires_at > now);
+        entries.retain(|_, entry| is_alive(entry, now));
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, MemoryEntry>> {
@@ -305,7 +361,7 @@ impl MemorySessionStore {
     }
 
     fn make_room(&self, entries: &mut HashMap<String, MemoryEntry>, now: Instant) {
-        entries.retain(|_, entry| entry.expires_at > now);
+        entries.retain(|_, entry| is_alive(entry, now));
         if entries.len() < self.inner.max_entries {
             return;
         }
@@ -319,12 +375,37 @@ impl MemorySessionStore {
     }
 }
 
+fn is_alive(entry: &MemoryEntry, now: Instant) -> bool {
+    entry.expires_at > now && entry.idle_expires_at > now
+}
+
+fn deadline(now: Instant, lifetime: Duration) -> Instant {
+    now.checked_add(lifetime).unwrap_or(now)
+}
+
+fn idle_deadline(now: Instant, expires_at: Instant, idle_timeout: Duration) -> Instant {
+    if idle_timeout.is_zero() {
+        return expires_at;
+    }
+    deadline(now, idle_timeout).min(expires_at)
+}
+
+fn entry_alive_with_policy(entry: &MemoryEntry, now: Instant, policy: SessionPolicy) -> bool {
+    if entry.expires_at <= now {
+        return false;
+    }
+    if policy.idle_timeout.is_zero() {
+        return true;
+    }
+    entry.idle_expires_at > now
+}
+
 impl SessionStore for MemorySessionStore {
     fn load(&self, id: &str) -> Option<SessionData> {
         let now = self.inner.clock.now();
         let mut entries = self.lock();
         match entries.get(id) {
-            Some(entry) if entry.expires_at > now => Some(entry.data.clone()),
+            Some(entry) if is_alive(entry, now) => Some(entry.data.clone()),
             Some(_) => {
                 entries.remove(id);
                 None
@@ -339,12 +420,72 @@ impl SessionStore for MemorySessionStore {
         if !entries.contains_key(id) {
             self.make_room(&mut entries, now);
         }
-        let expires_at = now.checked_add(ttl).unwrap_or(now);
-        entries.insert(id.to_owned(), MemoryEntry { data, expires_at });
+        let expires_at = deadline(now, ttl);
+        entries.insert(
+            id.to_owned(),
+            MemoryEntry {
+                data,
+                expires_at,
+                idle_expires_at: expires_at,
+            },
+        );
     }
 
     fn destroy(&self, id: &str) {
         self.lock().remove(id);
+    }
+
+    fn load_with_policy(&self, id: &str, policy: SessionPolicy) -> Option<SessionData> {
+        let now = self.inner.clock.now();
+        let mut entries = self.lock();
+        match entries.get(id) {
+            Some(entry) if entry_alive_with_policy(entry, now, policy) => Some(entry.data.clone()),
+            Some(_) => {
+                entries.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn save_with_policy(&self, id: &str, data: SessionData, policy: SessionPolicy) {
+        let now = self.inner.clock.now();
+        let mut entries = self.lock();
+        let existing_alive = entries
+            .get(id)
+            .is_some_and(|entry| entry_alive_with_policy(entry, now, policy));
+        let expires_at = if existing_alive {
+            entries
+                .get(id)
+                .map(|entry| entry.expires_at)
+                .unwrap_or_else(|| deadline(now, policy.ttl))
+        } else {
+            self.make_room(&mut entries, now);
+            deadline(now, policy.ttl)
+        };
+        let idle_expires_at = idle_deadline(now, expires_at, policy.idle_timeout);
+        entries.insert(
+            id.to_owned(),
+            MemoryEntry {
+                data,
+                expires_at,
+                idle_expires_at,
+            },
+        );
+    }
+
+    fn touch(&self, id: &str, policy: SessionPolicy) -> bool {
+        let now = self.inner.clock.now();
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(id) else {
+            return false;
+        };
+        if !entry_alive_with_policy(entry, now, policy) {
+            entries.remove(id);
+            return false;
+        }
+        entry.idle_expires_at = idle_deadline(now, entry.expires_at, policy.idle_timeout);
+        true
     }
 }
 
@@ -468,6 +609,10 @@ impl Session {
         Ok(())
     }
 
+    pub fn rotate_for_privilege_change(&self) -> Result<(), SessionError> {
+        self.regenerate()
+    }
+
     pub fn destroy(&self) {
         let mut state = self.lock();
         state.destroyed = true;
@@ -526,14 +671,6 @@ pub fn generate_session_id() -> Result<String, SessionError> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn random_secret() -> Vec<u8> {
-    let mut bytes = [0u8; 32];
-    match SystemRandom::new().fill(&mut bytes) {
-        Ok(()) => bytes.to_vec(),
-        Err(_) => Vec::new(),
-    }
-}
-
 #[derive(Clone)]
 pub struct SessionMiddleware {
     config: SessionConfig,
@@ -542,27 +679,47 @@ pub struct SessionMiddleware {
 }
 
 impl SessionMiddleware {
+    pub fn try_new<S>(config: SessionConfig, store: S) -> Result<Self, SessionError>
+    where
+        S: SessionStore,
+    {
+        Self::try_with_shared_store(config, Arc::new(store))
+    }
+
+    pub fn try_with_shared_store(
+        config: SessionConfig,
+        store: Arc<dyn SessionStore>,
+    ) -> Result<Self, SessionError> {
+        config.validate()?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &config.secret);
+        Ok(Self {
+            config,
+            store,
+            key: Arc::new(key),
+        })
+    }
+
     pub fn new<S>(config: SessionConfig, store: S) -> Self
     where
         S: SessionStore,
     {
-        Self::with_shared_store(config, Arc::new(store))
+        Self::try_new(config, store).unwrap_or_else(|error| panic!("{}", error.message()))
     }
 
-    pub fn with_shared_store(mut config: SessionConfig, store: Arc<dyn SessionStore>) -> Self {
-        if config.secret.is_empty() {
-            config.secret = random_secret();
-        }
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &config.secret);
-        Self {
-            config,
-            store,
-            key: Arc::new(key),
-        }
+    pub fn with_shared_store(config: SessionConfig, store: Arc<dyn SessionStore>) -> Self {
+        Self::try_with_shared_store(config, store)
+            .unwrap_or_else(|error| panic!("{}", error.message()))
     }
 
     pub fn config(&self) -> &SessionConfig {
         &self.config
+    }
+
+    fn policy(&self) -> SessionPolicy {
+        SessionPolicy {
+            ttl: self.config.ttl,
+            idle_timeout: self.config.idle_timeout,
+        }
     }
 
     fn sign(&self, id: &str) -> String {
@@ -587,10 +744,13 @@ impl SessionMiddleware {
 
     fn load(&self, ctx: &RequestContext) -> Result<Session, SessionError> {
         let cookies = Cookies::from_request(ctx).unwrap_or_default();
+        let policy = self.policy();
         if let Some(value) = cookies.get(&self.config.cookie_name) {
             if let Some(id) = self.verify(value) {
-                if let Some(data) = self.store.load(&id) {
-                    return Ok(Session::new(id, data, false, self.config.max_data_size));
+                if let Some(data) = self.store.load_with_policy(&id, policy) {
+                    if self.store.touch(&id, policy) {
+                        return Ok(Session::new(id, data, false, self.config.max_data_size));
+                    }
                 }
             }
         }
@@ -636,7 +796,8 @@ impl SessionMiddleware {
                 limit: self.config.max_data_size,
             });
         }
-        self.store.save(&commit.id, data.clone(), self.config.ttl);
+        self.store
+            .save_with_policy(&commit.id, data.clone(), self.policy());
         for id in &commit.retired_ids {
             self.store.destroy(id);
         }

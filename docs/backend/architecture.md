@@ -583,7 +583,7 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 - B8 требует работающего SSR-этапа S2 из `docs/backend/ssr.md`; до этого HTML-ответы могут быть статическими.
 - Каждый этап закрывается тестами и example-приложением; «почти готово» не считается выходом.
 
-### 9.1. Текущий статус (2026-12-12)
+### 9.1. Текущий статус (2026-12-15)
 
 | Этап | Статус | Реализовано | Осталось |
 | --- | --- | --- | --- |
@@ -593,8 +593,8 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 | B3 | готово | `#[derive(Validate)]`, `Validated`/`ValidatedQuery`, 422 JSON, `Bearer`/`Basic`/`Auth<T>` | content negotiation |
 | B4 | частично | MVC-контроллеры, application service в примере `examples/full.rs`, `MemoryRepository`/`UnitOfWork` | формальный каталог DDD-модулей, кэш, спека репозиториев |
 | B5 | частично | typed `EventBus`, envelope/meta, изоляция паник, `MemoryOutbox` + `PersistentBus` (at-least-once, backoff) | внешний брокер, межпроцессная доставка, таймеры handler'ов |
-| B6 | частично | metrics, rate limit, health, access log по шаблону маршрута, timeout-middleware, CSRF, security headers, CORS, graceful shutdown (SIGINT/SIGTERM, drain, `ServerStats`), JWT (`JwtAuth`, HS256, iss/aud/leeway), cookie-сессии с HMAC-подписью и `MemorySessionStore` | Prometheus/OTLP-экспорт, внешний session store, распределённый rate limit, асимметричный JWT |
-| B7 | частично | wire v3, TLS, пул с `min_idle`/`acquire_timeout`/`idle_timeout`/`max_lifetime`/`health_check`, `PgRepository`, COPY IN/OUT (text и binary), LISTEN/NOTIFY + `PgListener` с reconnect, binary-результаты/параметры (arrays/json), portal suspend, advisory locks, streaming rows, транзакции с isolation/savepoints, checksums миграций, неблокирующий DNS и кэш TLS, запрет md5/cleartext по умолчанию, TLS `Require` для не-loopback хостов; проверено на `postgres:16` | внешний ticket store, LISTEN в нескольких воркерах |
+| B6 | частично | metrics, rate limit, health, access log по шаблону маршрута, timeout-middleware, CSRF, security headers, CORS, graceful shutdown (SIGINT/SIGTERM, drain, `ServerStats`); дополнено 2026-12-15: JWT — RS256/ES256 наряду с HS256 (`JwtAlgorithm`, `JwtKey`/`JwtSigningKey` из PKCS#8/PEM), JWKS (`JwtKeySet::from_jwks_json`, `JwtConfig::jwks`/`jwks_json`), ротация по `kid` (`keys` + `active_kid`), отзыв по `jti` (`RevocationStore`/`MemoryRevocationStore`, `Jwt::revoke`/`revoke_jti`) и fail-fast (`strict`/`require_key`, `Jwt::try_new` против эфемерного secret); публичный password API (`silent_app::password`: Argon2id и bcrypt, `hash`/`verify`/`needs_rehash`, `PasswordAlgorithm::identify`); cookie-сессии с HMAC-подписью — обязательный явный secret (`SessionConfig::validate`, `min_secret_len`), `idle_timeout` отдельно от TTL, внешний store через трейт `SessionStore` (`SessionMiddleware::with_shared_store`), `Session::rotate_for_privilege_change`; rate limit — подключаемое общее хранилище `RateLimitStore`/`MemoryRateLimitStore` (`with_store`/`with_shared_store`/`store_arc`), общий `Arc<dyn RateLimitStore>` делит лимиты между middleware и приложениями; JSON-лимиты глубины и числа полей (`JsonLimits`, `413` при превышении) вместо только лимита размера тела | Prometheus/OTLP-экспорт |
+| B7 | частично | wire v3, TLS, пул с `min_idle`/`acquire_timeout`/`idle_timeout`/`max_lifetime`/`health_check`, `PgRepository`, COPY IN/OUT (text и binary), LISTEN/NOTIFY + `PgListener` с reconnect, binary-результаты/параметры (arrays/json), portal suspend, advisory locks, streaming rows, транзакции с isolation/savepoints, checksums миграций, неблокирующий DNS и кэш TLS, запрет md5/cleartext по умолчанию, TLS `Require` для не-loopback хостов; проверено на `postgres:16`. TLS session ticket store API закрыт 2026-12-15 (resumption stateful): `TlsAcceptor::session_storage` подключает внешнее хранилище через `Arc<dyn StoresServerSessions>`, по умолчанию `ServerSessionMemoryCache` с `session_cache_capacity`, тикеты — `tls13_tickets`/`disable_tickets`, клиент — `TlsConnector::with_session_store`/`session_store_capacity`/`disable_resumption`, факт resumption — `handshake_kind` (`crates/silent-tls/tests/resumption.rs`) | LISTEN в нескольких воркерах |
 | B8 | частично | native Rust SSR, `SsrEngine` (worker-affine), TSX→QuickJS→HTTP, streaming HTML, `HydrationManifest` с nonce/modulepreload, адаптер Vite (`from_vite`/`from_vite_file`), пример полного приложения | progressive SSR, production-бенчмарки SSR |
 
 Проверки: `cargo test` по backend-крейтам, `clippy -D warnings`, `fmt --check`; серверные conformance-наборы не затронуты.
@@ -632,7 +632,7 @@ B0 → B1 → B2 → B3 → B4 → B5 → B6 → B8
 ## 11. Текущий статус
 
 - Этапы B0–B8 закрыты в объёме, зафиксированном в §9.1; B2, B4–B8 остаются частичными по пунктам «Осталось».
-- `silent-app` даёт `App`/`Service`, router, extractors, validation, middleware, JWT, cookie-сессии, metrics, rate limit, health и graceful shutdown.
+- `silent-app` даёт `App`/`Service`, router, extractors, validation, middleware, JWT (HS256/RS256/ES256, JWKS, ротация по `kid`, отзыв, strict fail-fast), password API (Argon2id/bcrypt), cookie-сессии с внешним `SessionStore` и idle-timeout, rate limit с подключаемым `RateLimitStore`, JSON-лимиты глубины/полей, metrics, health и graceful shutdown.
 - `silent-app-orm` работает с Postgres по wire protocol на io_uring без Tokio: пул, транзакции/savepoints, миграции с checksums, COPY, LISTEN/NOTIFY, streaming rows.
 - `silent-ssr` исполняет Rust/TSX и JS-бандлы в процессе, поддерживает streaming HTML и Vite-манифест для гидрации.
 - `silent-io` дополнительно предоставляет `spawn_blocking` — ограниченный пул потоков для DNS и других блокирующих вызовов.

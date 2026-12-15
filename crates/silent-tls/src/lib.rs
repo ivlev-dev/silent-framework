@@ -1,17 +1,19 @@
 use bytes::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{ClientConfig, ClientConnection};
+use rustls::client::{ClientConfig, ClientConnection, ClientSessionStore, Resumption};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::server::WebPkiClientVerifier;
+use rustls::server::{
+    NoServerSessionStorage, ServerSessionMemoryCache, StoresServerSessions, WebPkiClientVerifier,
+};
 use rustls::{
-    DigitallySignedStruct, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
-    SignatureScheme, SupportedCipherSuite,
+    DigitallySignedStruct, HandshakeKind, ProtocolVersion, RootCertStore, ServerConfig,
+    ServerConnection, SignatureScheme, SupportedCipherSuite,
 };
 use std::fmt;
 use std::io::{self, Cursor, Read};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -103,12 +105,20 @@ pub enum ClientAuth {
     Required,
 }
 
+const DEFAULT_SERVER_SESSION_CAPACITY: usize = 256;
+const DEFAULT_TLS13_TICKETS: usize = 4;
+const DEFAULT_CLIENT_SESSION_CAPACITY: usize = 256;
+
 struct AcceptorState {
     certificates: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     alpn: Vec<Vec<u8>>,
     client_ca: Option<RootCertStore>,
     client_auth: ClientAuth,
+    session_storage: Option<Arc<dyn StoresServerSessions>>,
+    session_cache_capacity: usize,
+    tls13_tickets: usize,
+    tickets_enabled: bool,
 }
 
 impl AcceptorState {
@@ -137,6 +147,16 @@ impl AcceptorState {
         let mut config =
             builder.with_single_cert(self.certificates.clone(), self.key.clone_key())?;
         config.alpn_protocols = self.alpn.clone();
+        if self.tickets_enabled && self.tls13_tickets > 0 {
+            config.send_tls13_tickets = self.tls13_tickets;
+            config.session_storage = match &self.session_storage {
+                Some(storage) => storage.clone(),
+                None => ServerSessionMemoryCache::new(self.session_cache_capacity),
+            };
+        } else {
+            config.send_tls13_tickets = 0;
+            config.session_storage = Arc::new(NoServerSessionStorage {});
+        }
         Ok(Arc::new(config))
     }
 
@@ -147,6 +167,10 @@ impl AcceptorState {
             alpn,
             client_ca: self.client_ca.clone(),
             client_auth: self.client_auth,
+            session_storage: self.session_storage.clone(),
+            session_cache_capacity: self.session_cache_capacity,
+            tls13_tickets: self.tls13_tickets,
+            tickets_enabled: self.tickets_enabled,
         }
     }
 
@@ -157,6 +181,10 @@ impl AcceptorState {
             alpn: self.alpn.clone(),
             client_ca: Some(client_ca),
             client_auth,
+            session_storage: self.session_storage.clone(),
+            session_cache_capacity: self.session_cache_capacity,
+            tls13_tickets: self.tls13_tickets,
+            tickets_enabled: self.tickets_enabled,
         }
     }
 }
@@ -207,6 +235,10 @@ impl TlsAcceptor {
             alpn: Vec::new(),
             client_ca: None,
             client_auth: ClientAuth::None,
+            session_storage: None,
+            session_cache_capacity: DEFAULT_SERVER_SESSION_CAPACITY,
+            tls13_tickets: DEFAULT_TLS13_TICKETS,
+            tickets_enabled: true,
         };
         let config = state.build()?;
         Ok(Self {
@@ -225,6 +257,57 @@ impl TlsAcceptor {
         self.state = Arc::new(self.state.clone_with_alpn(alpn));
         self.config = Arc::new(config);
         self
+    }
+
+    pub fn session_storage(mut self, storage: Arc<dyn StoresServerSessions>) -> Self {
+        let mut state = (*self.state).clone_with_alpn(self.state.alpn.clone());
+        state.session_storage = Some(storage);
+        state.tickets_enabled = true;
+        self.state = Arc::new(state);
+        self.apply_resumption();
+        self
+    }
+
+    pub fn session_cache_capacity(mut self, capacity: usize) -> Self {
+        let mut state = (*self.state).clone_with_alpn(self.state.alpn.clone());
+        state.session_storage = None;
+        state.session_cache_capacity = capacity;
+        state.tickets_enabled = capacity > 0 && state.tls13_tickets > 0;
+        self.state = Arc::new(state);
+        self.apply_resumption();
+        self
+    }
+
+    pub fn disable_tickets(mut self) -> Self {
+        let mut state = (*self.state).clone_with_alpn(self.state.alpn.clone());
+        state.tickets_enabled = false;
+        self.state = Arc::new(state);
+        self.apply_resumption();
+        self
+    }
+
+    pub fn tls13_tickets(mut self, count: u8) -> Self {
+        let mut state = (*self.state).clone_with_alpn(self.state.alpn.clone());
+        state.tls13_tickets = count as usize;
+        state.tickets_enabled = count > 0;
+        self.state = Arc::new(state);
+        self.apply_resumption();
+        self
+    }
+
+    fn apply_resumption(&mut self) {
+        let mut config = (*self.config).clone();
+        if self.state.tickets_enabled && self.state.tls13_tickets > 0 {
+            config.send_tls13_tickets = self.state.tls13_tickets;
+            config.session_storage = match &self.state.session_storage {
+                Some(storage) => storage.clone(),
+                None => ServerSessionMemoryCache::new(self.state.session_cache_capacity),
+            };
+        } else {
+            config.send_tls13_tickets = 0;
+            config.session_storage = Arc::new(NoServerSessionStorage {});
+        }
+        self.config = Arc::new(config);
     }
 
     /// Включает mTLS: доверяет клиентским сертификатам из `ca_pem` и применяет `mode`.
@@ -409,6 +492,10 @@ impl TlsSession {
         self.client_auth
     }
 
+    pub fn handshake_kind(&self) -> Option<HandshakeKind> {
+        self.connection.handshake_kind()
+    }
+
     /// Полная цепочка клиентских сертификатов, если клиент их прислал.
     pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
         self.connection.peer_certificates()
@@ -449,10 +536,17 @@ struct ClientCredentials {
     key: PrivateKeyDer<'static>,
 }
 
+enum ClientResumption {
+    Disabled,
+    Store(Arc<dyn ClientSessionStore>),
+}
+
 pub struct TlsConnector {
     roots: Option<RootCertStore>,
     alpn: Vec<Vec<u8>>,
     client_auth: Option<ClientCredentials>,
+    resumption: ClientResumption,
+    cached_config: Mutex<Option<Arc<ClientConfig>>>,
 }
 
 impl fmt::Debug for TlsConnector {
@@ -516,11 +610,38 @@ impl TlsConnector {
             roots: None,
             alpn: Vec::new(),
             client_auth: None,
+            resumption: Self::default_resumption(),
+            cached_config: Mutex::new(None),
         }
     }
 
     pub fn with_alpn(mut self, protocols: &[&[u8]]) -> Self {
         self.alpn = protocols.iter().map(|value| value.to_vec()).collect();
+        self.cached_config = Mutex::new(None);
+        self
+    }
+
+    pub fn with_session_store(mut self, store: Arc<dyn ClientSessionStore>) -> Self {
+        self.resumption = ClientResumption::Store(store);
+        self.cached_config = Mutex::new(None);
+        self
+    }
+
+    pub fn session_store_capacity(mut self, capacity: usize) -> Self {
+        self.resumption = if capacity == 0 {
+            ClientResumption::Disabled
+        } else {
+            ClientResumption::Store(Arc::new(rustls::client::ClientSessionMemoryCache::new(
+                capacity,
+            )))
+        };
+        self.cached_config = Mutex::new(None);
+        self
+    }
+
+    pub fn disable_resumption(mut self) -> Self {
+        self.resumption = ClientResumption::Disabled;
+        self.cached_config = Mutex::new(None);
         self
     }
 
@@ -535,17 +656,31 @@ impl TlsConnector {
         let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem))?
             .ok_or(TlsError::NoPrivateKey)?;
         self.client_auth = Some(ClientCredentials { certificates, key });
+        self.cached_config = Mutex::new(None);
         Ok(self)
     }
 
     pub fn connect(&self, server_name: &str) -> Result<TlsClientSession, TlsError> {
         let name = ServerName::try_from(server_name.to_owned())
             .map_err(|_| TlsError::InvalidServerName)?;
-        let config = self.build_config()?;
+        let config = self.config()?;
         Ok(TlsClientSession::new(
             ClientConnection::new(config, name)?,
             server_name,
         ))
+    }
+
+    fn config(&self) -> Result<Arc<ClientConfig>, TlsError> {
+        let mut cached = self
+            .cached_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(config) = cached.as_ref() {
+            return Ok(config.clone());
+        }
+        let config = self.build_config()?;
+        *cached = Some(config.clone());
+        Ok(config)
     }
 
     fn with_roots(roots: RootCertStore) -> Self {
@@ -553,7 +688,15 @@ impl TlsConnector {
             roots: Some(roots),
             alpn: Vec::new(),
             client_auth: None,
+            resumption: Self::default_resumption(),
+            cached_config: Mutex::new(None),
         }
+    }
+
+    fn default_resumption() -> ClientResumption {
+        ClientResumption::Store(Arc::new(rustls::client::ClientSessionMemoryCache::new(
+            DEFAULT_CLIENT_SESSION_CAPACITY,
+        )))
     }
 
     #[allow(deprecated)]
@@ -574,6 +717,10 @@ impl TlsConnector {
             None => builder.with_no_client_auth(),
         };
         config.alpn_protocols = self.alpn.clone();
+        config.resumption = match &self.resumption {
+            ClientResumption::Disabled => Resumption::disabled(),
+            ClientResumption::Store(store) => Resumption::store(store.clone()),
+        };
         Ok(Arc::new(config))
     }
 }
@@ -677,6 +824,10 @@ impl TlsClientSession {
 
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
         self.protocol
+    }
+
+    pub fn handshake_kind(&self) -> Option<HandshakeKind> {
+        self.connection.handshake_kind()
     }
 
     pub fn server_name(&self) -> &str {

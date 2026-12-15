@@ -7,6 +7,7 @@ use silent_http::{sse_body, BodyStream, SseEvent, StatusCode, StreamHandle};
 use silent_httpd::Response;
 
 use crate::error::AppError;
+use crate::json_limits::{deserialize_json_with_limits, JsonLimits};
 
 pub trait IntoResponse {
     fn into_response(self) -> Response;
@@ -162,7 +163,7 @@ pub(crate) fn deserialize_json<T>(body: &[u8]) -> Result<T, AppError>
 where
     T: DeserializeOwned,
 {
-    serde_json::from_slice(body).map_err(AppError::from)
+    deserialize_json_with_limits(body, JsonLimits::default())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

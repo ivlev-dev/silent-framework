@@ -64,6 +64,24 @@ pub enum RateLimitDecision {
     Deny { retry_after_secs: u64 },
 }
 
+pub trait RateLimitStore: Send + Sync {
+    fn check(&self, key: &str, config: &RateLimitConfig, now: Instant) -> RateLimitDecision;
+    fn reset(&self, key: &str);
+}
+
+impl<S> RateLimitStore for Arc<S>
+where
+    S: RateLimitStore + ?Sized,
+{
+    fn check(&self, key: &str, config: &RateLimitConfig, now: Instant) -> RateLimitDecision {
+        self.as_ref().check(key, config, now)
+    }
+
+    fn reset(&self, key: &str) {
+        self.as_ref().reset(key)
+    }
+}
+
 #[derive(Debug)]
 struct Bucket {
     tokens: f64,
@@ -71,73 +89,51 @@ struct Bucket {
     last_seen: Instant,
 }
 
-/// Per-key token bucket rate limiter.
-///
-/// `RequestContext` does not expose the peer address, so keys are derived from
-/// request data such as `Authorization`, `X-Api-Key`, or other headers. The
-/// bucket store is process-local; distributed limits need an external store.
-pub struct RateLimitMiddleware<F> {
-    config: RateLimitConfig,
-    key: F,
+#[derive(Debug, Clone, Default)]
+pub struct MemoryRateLimitStore {
     buckets: Arc<Mutex<HashMap<String, Bucket>>>,
-    clock: Arc<dyn Clock>,
-    missing_key: MissingKey,
 }
 
-impl<F> RateLimitMiddleware<F>
-where
-    F: Fn(&RequestContext) -> Option<String> + Send + Sync + 'static,
-{
-    pub fn new(config: RateLimitConfig, key: F) -> Self {
-        Self {
-            config,
-            key,
-            buckets: Arc::new(Mutex::new(HashMap::new())),
-            clock: Arc::new(SystemClock),
-            missing_key: MissingKey::Allow,
+impl MemoryRateLimitStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock_buckets().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn cleanup(&self, now: Instant, ttl: Duration) -> usize {
+        if ttl.is_zero() {
+            return 0;
+        }
+        let mut buckets = self.lock_buckets();
+        let before = buckets.len();
+        buckets.retain(|_, bucket| now.saturating_duration_since(bucket.last_seen) < ttl);
+        before - buckets.len()
+    }
+
+    fn lock_buckets(&self) -> MutexGuard<'_, HashMap<String, Bucket>> {
+        match self.buckets.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
+}
 
-    pub fn with_missing_key_policy(mut self, policy: MissingKey) -> Self {
-        self.missing_key = policy;
-        self
-    }
-
-    pub fn with_clock<C>(mut self, clock: C) -> Self
-    where
-        C: Clock + 'static,
-    {
-        self.clock = Arc::new(clock);
-        self
-    }
-
-    pub fn config(&self) -> &RateLimitConfig {
-        &self.config
-    }
-
-    pub fn check(&self, ctx: &RequestContext) -> RateLimitDecision {
-        match (self.key)(ctx) {
-            Some(key) => self.check_key(&key),
-            None => match self.missing_key {
-                MissingKey::Allow => RateLimitDecision::Allow {
-                    remaining: self.config.capacity,
-                },
-                MissingKey::Reject => RateLimitDecision::Deny {
-                    retry_after_secs: 1,
-                },
-            },
-        }
-    }
-
-    fn check_key(&self, key: &str) -> RateLimitDecision {
-        let now = self.clock.now();
-        let capacity = f64::from(self.config.capacity);
-        let refill = self.config.refill_per_second;
-        let ttl = self.config.ttl;
+impl RateLimitStore for MemoryRateLimitStore {
+    fn check(&self, key: &str, config: &RateLimitConfig, now: Instant) -> RateLimitDecision {
+        let capacity = f64::from(config.capacity);
+        let refill = config.refill_per_second;
+        let ttl = config.ttl;
         let mut buckets = self.lock_buckets();
 
         if !buckets.contains_key(key) {
-            make_room(&mut buckets, now, self.config.max_keys, ttl);
+            make_room(&mut buckets, now, config.max_keys, ttl);
         }
 
         let bucket = buckets.entry(key.to_owned()).or_insert_with(|| Bucket {
@@ -172,11 +168,94 @@ where
         }
     }
 
-    fn lock_buckets(&self) -> MutexGuard<'_, HashMap<String, Bucket>> {
-        match self.buckets.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+    fn reset(&self, key: &str) {
+        self.lock_buckets().remove(key);
+    }
+}
+
+/// Per-key token bucket rate limiter backed by a pluggable [`RateLimitStore`].
+///
+/// `RequestContext` does not expose the peer address, so keys are derived from
+/// request data such as `Authorization`, `X-Api-Key`, or other headers. The
+/// default store is process-local; pass a shared store to coordinate limits.
+pub struct RateLimitMiddleware<F> {
+    config: RateLimitConfig,
+    key: F,
+    store: Arc<dyn RateLimitStore>,
+    clock: Arc<dyn Clock>,
+    missing_key: MissingKey,
+}
+
+impl<F> RateLimitMiddleware<F>
+where
+    F: Fn(&RequestContext) -> Option<String> + Send + Sync + 'static,
+{
+    pub fn new(config: RateLimitConfig, key: F) -> Self {
+        Self::with_shared_store(config, key, Arc::new(MemoryRateLimitStore::new()))
+    }
+
+    pub fn with_store<S>(config: RateLimitConfig, key: F, store: S) -> Self
+    where
+        S: RateLimitStore + 'static,
+    {
+        Self::with_shared_store(config, key, Arc::new(store))
+    }
+
+    pub fn with_shared_store(
+        config: RateLimitConfig,
+        key: F,
+        store: Arc<dyn RateLimitStore>,
+    ) -> Self {
+        Self {
+            config,
+            key,
+            store,
+            clock: Arc::new(SystemClock),
+            missing_key: MissingKey::Allow,
         }
+    }
+
+    pub fn with_missing_key_policy(mut self, policy: MissingKey) -> Self {
+        self.missing_key = policy;
+        self
+    }
+
+    pub fn with_clock<C>(mut self, clock: C) -> Self
+    where
+        C: Clock + 'static,
+    {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    pub fn config(&self) -> &RateLimitConfig {
+        &self.config
+    }
+
+    pub fn store_arc(&self) -> Arc<dyn RateLimitStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn check(&self, ctx: &RequestContext) -> RateLimitDecision {
+        match (self.key)(ctx) {
+            Some(key) => self.check_key(&key),
+            None => match self.missing_key {
+                MissingKey::Allow => RateLimitDecision::Allow {
+                    remaining: self.config.capacity,
+                },
+                MissingKey::Reject => RateLimitDecision::Deny {
+                    retry_after_secs: 1,
+                },
+            },
+        }
+    }
+
+    pub fn check_key(&self, key: &str) -> RateLimitDecision {
+        self.store.check(key, &self.config, self.clock.now())
+    }
+
+    pub fn reset(&self, key: &str) {
+        self.store.reset(key);
     }
 }
 

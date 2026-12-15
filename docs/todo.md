@@ -1,6 +1,6 @@
 # TODO: протоколы, backend, безопасность
 
-Снимок на 2026-12-14. Источники: `docs/server/architecture.md`, `docs/backend/architecture.md`, аудит кода.
+Снимок на 2026-12-15 (обновлён после волны 3: TLS resumption и безопасность `silent-app`). Источники: `docs/server/architecture.md`, `docs/backend/architecture.md`, аудит кода.
 Протокольные автоматы закрыты (M9), производительность M10 и прикладной слой — нет.
 
 Приоритеты: **P0** — безопасность или блокер, **P1** — обязательное закрытие этапа, **P2** — улучшение.
@@ -11,7 +11,7 @@
 - [x] **P1** Conditional requests: `ETag`, `If-None-Match`, `If-Modified-Since`, `If-Match`, `If-Unmodified-Since`, `304`/`412`, `If-Range`. Реализовано в `silent_http::conditional`; интеграция `silent_httpd::response_semantics`.
 - [x] **P1** Range-запросы: `Range`, `206`, `416`, multipart/byteranges, `If-Range`. Реализовано в `silent_http::range`.
 - [x] **P1** HTTP caching RFC 9111: freshness, validation, `Age`, `Vary`, инвалидация, подключаемое shared-хранилище. Реализовано в `silent_http::cache` и `silent_httpd::cache_service` (`CacheService`).
-- [ ] **P1** TLS tickets/resumption для TCP-TLS (`silent-tls`). В матриксе заявлено, API нет.
+- [x] **P1** TLS tickets/resumption для TCP-TLS (`silent-tls`). Закрыто 2026-12-15: серверная сторона — `TlsAcceptor::session_storage` (`Arc<dyn StoresServerSessions>`, внешнее shared-хранилище tickets), `session_cache_capacity` (по умолчанию `ServerSessionMemoryCache`), `disable_tickets` и `tls13_tickets` (пишутся в `send_tls13_tickets`); клиентская — `TlsConnector::with_session_store`, `session_store_capacity`, `disable_resumption`. Факт повторного использования виден из `handshake_kind` (сервер и клиент). Тесты: `crates/silent-tls/tests/resumption.rs` (7, включая внешнее `StoresServerSessions` и `ClientSessionStore`). Resumption stateful; 0-RTT policy — отдельный пункт ниже.
 - [ ] **P1** OCSP/CRL: проверка отзыва сертификатов или явная документированная политика отказа.
 - [ ] **P1** Решить судьбу RFC 8441 (WebSocket over HTTP/2): реализовать или зафиксировать как не-цель и убрать из открытых вопросов.
 - [ ] **P1** Заморозить публичный API серверных крейтов и ввести semver (сейчас API нестабилен до M9).
@@ -45,8 +45,8 @@
 - [ ] **P1** B3: content negotiation (см. §1).
 - [ ] **P1** B4: формальный каталог DDD-модулей, кэш, спецификация репозиториев.
 - [ ] **P1** B5: внешний брокер, межпроцессная доставка, таймеры handler'ов.
-- [ ] **P1** B6: CSRF, Prometheus/OTLP-экспорт, внешний session store, распределённый rate limit.
-- [ ] **P1** B7: внешний ticket store, LISTEN/NOTIFY в нескольких воркерах.
+- [ ] **P1** B6: CSRF, Prometheus/OTLP-экспорт, внешний session store, распределённый rate limit. Из перечня закрыто 2026-12-15: внешний session store (`SessionStore` — API-примитив, `MemorySessionStore` или своя реализация) и распределённый rate limit (`RateLimitStore`/`MemoryRateLimitStore`); Prometheus/OTLP-экспорт не сделан, пункт остаётся открытым.
+- [ ] **P1** B7: внешний ticket store, LISTEN/NOTIFY в нескольких воркерах. Внешний ticket store для TLS закрыт 2026-12-15 на стороне `silent-tls` (`TlsAcceptor::session_storage` принимает `Arc<dyn StoresServerSessions>`); LISTEN/NOTIFY в нескольких воркерах не сделано, пункт остаётся открытым.
 - [ ] **P1** B8: progressive SSR, production-бенчмарки SSR.
 - [ ] **P2** Вести записи по backend-крейтам в `CHANGELOG.md` (сейчас их нет).
 
@@ -57,12 +57,12 @@
 - [x] **P0** Security headers middleware: HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy.
 - [x] **P1** CORS-middleware: allow-list, preflight, credentials, `Vary: Origin`.
 - [x] **P1** AccessLog логирует шаблон маршрута (`/users/{id}`, `unmatched`) вместо сырого path.
-- [ ] **P1** JWT: асимметричные алгоритмы (RS256/ES256), JWKS, ротация ключей, отзыв; fail-fast при пустом secret в production.
-- [ ] **P1** Хэширование и проверка паролей (Argon2id/bcrypt) как публичный API; сейчас только извлечение `Basic`/`Bearer`.
-- [ ] **P1** Сессии: обязательный явный secret, внешний store, ротация при смене привилегий, idle-timeout отдельно от TTL.
-- [ ] **P1** Rate limit: подключаемое общее хранилище вместо per-process `HashMap`.
+- [x] **P1** JWT: асимметричные алгоритмы (RS256/ES256), JWKS, ротация ключей, отзыв; fail-fast при пустом secret в production. Закрыто 2026-12-15: `JwtAlgorithm::{Hs256, Rs256, Es256}`, `JwtKey`/`JwtSigningKey` (`rs256`/`es256`, `*_with_kid`, `rs256_pem`/`es256_pem`, `from_pkcs8`/`from_pem`), `JwtKeySet` + JWKS (`from_jwks_json`, `JwtConfig::jwks`/`jwks_json`), ротация по `kid` (`keys`, `active_kid`, `verification_key`), отзыв по `jti` (`RevocationStore`/`MemoryRevocationStore`, `revoke`, `revoke_jti`, `revocation_store`, `cleanup`), fail-fast (`JwtConfig::strict`/`require_key` + `Jwt::try_new`/`validate` против генерации эфемерного secret). Код: `crates/silent-app/src/jwt.rs`, `src/jwt/{keys,jwks,revocation}.rs`; тесты: `tests/jwt.rs` (28).
+- [x] **P1** Хэширование и проверка паролей (Argon2id/bcrypt) как публичный API; раньше было только извлечение `Basic`/`Bearer`. Закрыто 2026-12-15: `silent_app::password` — `PasswordHasher` (`argon2id`/`bcrypt`/`with_algorithm`, `with_argon2_params`, `with_bcrypt_cost`, `hash`, `verify`, `needs_rehash`), `PasswordAlgorithm::identify` по PHC-префиксу, функции `hash_password`/`verify_password`; `PasswordError` покрывает слишком длинный пароль, битый хэш, неподдерживаемый алгоритм и недопустимые параметры. Код: `crates/silent-app/src/password.rs`; тесты: `tests/password.rs` (30).
+- [x] **P1** Сессии: обязательный явный secret, внешний store, ротация при смене привилегий, idle-timeout отдельно от TTL. Закрыто 2026-12-15: `SessionConfig::new`/`secret` с `min_secret_len` и ошибкой `MissingSecret` (+ `SessionConfig::validate`), `SessionStore` как трейт (`MemorySessionStore` либо внешний `SessionMiddleware::with_shared_store(Arc<dyn SessionStore>)`), `idle_timeout` независимо от TTL (`idle_deadline`, `PolicySnapshot`), `Session::rotate_for_privilege_change`. Тесты: `tests/session.rs` (24).
+- [x] **P1** Rate limit: подключаемое общее хранилище вместо per-process `HashMap`. Закрыто 2026-12-15: `RateLimitStore` (`check(key, config, now)` + `reset`) и `MemoryRateLimitStore` (`Clone`, `len`/`is_empty`/`cleanup`, bounded по `max_keys`/`ttl`), `RateLimitMiddleware::{with_store, with_shared_store, store_arc, check_key, reset}`; общий `Arc<dyn RateLimitStore>` делит лимиты между middleware и приложениями, время берётся из `Clock` middleware, поэтому внешний стор не привязан к системным часам. Атомарность read-modify-write для внешнего стора обеспечивает его реализация. Код: `crates/silent-app/src/ratelimit.rs`; тесты: `tests/ratelimit.rs` (17).
 - [x] **P2** Request-timeout middleware (`Timeout`, `504`) на уровне `silent-app`.
-- [ ] **P2** Лимиты глубины и числа полей JSON (сейчас только размер тела).
+- [x] **P2** Лимиты глубины и числа полей JSON (раньше — только размер тела). Закрыто 2026-12-15: `JsonLimits` (`new`/`unlimited`/`with_max_depth`/`with_max_fields`, дефолты `DEFAULT_JSON_MAX_DEPTH = 64` и `DEFAULT_JSON_MAX_FIELDS = 1024`, `0` = без лимита) и функции `validate_json_limits` (предварительный сканер тела), `parse_json_limited`, `deserialize_json_with_limits`; `deserialize_json` в `response.rs` применяет лимиты по умолчанию, превышение даёт `413 Payload Too Large`, структурно битый JSON — `400`. Код: `crates/silent-app/src/json_limits.rs`; тесты: `tests/json_limits.rs`.
 - [ ] **P2** Защита от brute force: lockout/backoff на неудачные попытки входа.
 - [ ] **P2** OAuth2/OIDC/WebAuthn — решить, входят ли в объём фреймворка.
 

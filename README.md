@@ -442,7 +442,7 @@ silent({
 
 Серверный стек (Rust-крейты `silent-*`), статус на 2026-12-15 — подробности в [`docs/server/architecture.md`](./docs/server/architecture.md) и [`docs/todo.md`](./docs/todo.md):
 
-- TLS: поддерживается только TLS 1.3 (rustls); TLS 1.2 не является целью. Проверка отзыва сертификатов OCSP/CRL не реализована — политика отказа требует явного выбора.
+- TLS: поддерживается только TLS 1.3 (rustls); TLS 1.2 не является целью. Session tickets и resumption для TCP-TLS реализованы (2026-12-15, stateful): серверное хранилище настраивается (`session_storage` с внешним `StoresServerSessions`, `session_cache_capacity`, `tls13_tickets`/`disable_tickets`), на клиенте — `with_session_store`/`disable_resumption`, факт повтора виден через `handshake_kind`. Проверка отзыва сертификатов OCSP/CRL не реализована — политика отказа требует явного выбора.
 - WebTransport: только over HTTP/3, базовая ревизия `draft-ietf-webtrans-http3-17`. Flow control по draft-17 (`SETTINGS_WT_INITIAL_MAX_*`, кредиты `WT_MAX_DATA`/`WT_MAX_STREAMS`, blocked-капсулы), `reset_stream_at` и серверный push API (uni-streams и datagrams из приложения, асинхронные хендлеры) реализованы (2026-12-15). Не закрыто: interop-прогон с Chromium, `webtransport-go`, `quic-go` и WPT-сценариями — харнес (`scripts/webtransport-interop.mjs` и секция WebTransport в `scripts/server-conformance.sh`) добавлен, но с внешними инструментами и доверенным CA в CI не выполнялся.
 - Производительность (M10): цель ≥ 1.5× RPS против hyper/tokio не достигнута — последняя серия 1.26× (медиана 573k против 454k); p99 хуже ориентира (300 µs против 255 µs). Цель по RSS выполнена.
 

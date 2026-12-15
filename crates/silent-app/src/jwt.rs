@@ -1,10 +1,13 @@
+mod jwks;
+mod keys;
+mod revocation;
+
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,10 +21,17 @@ use crate::handler::BoxFuture;
 use crate::middleware::{Middleware, Next};
 use crate::response::IntoResponse;
 
+pub use keys::{JwtAlgorithm, JwtKey, JwtKeySet, JwtSigningKey};
+pub use revocation::{MemoryRevocationStore, RevocationStore};
+
+use keys::{validate_kid, SigningKey, VerificationKey};
+
 pub const JWT_ALGORITHM: &str = "HS256";
 pub const BEARER_INVALID_TOKEN: &str = "Bearer error=\"invalid_token\"";
 const DEFAULT_LEEWAY: Duration = Duration::from_secs(60);
 const DEFAULT_LIFETIME_SECS: i64 = 3_600;
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct JwtConfig {
@@ -29,6 +39,12 @@ pub struct JwtConfig {
     pub issuer: Option<String>,
     pub audience: Option<String>,
     pub leeway: Duration,
+    algorithm: JwtAlgorithm,
+    signing_keys: Vec<JwtSigningKey>,
+    keys: JwtKeySet,
+    active_kid: Option<String>,
+    revocation_store: Option<Arc<dyn RevocationStore>>,
+    strict: bool,
 }
 
 impl fmt::Debug for JwtConfig {
@@ -39,6 +55,12 @@ impl fmt::Debug for JwtConfig {
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
             .field("leeway", &self.leeway)
+            .field("algorithm", &self.algorithm)
+            .field("signing_keys", &"<redacted>")
+            .field("keys", &self.keys)
+            .field("active_kid", &self.active_kid)
+            .field("revocation_store", &self.revocation_store.is_some())
+            .field("strict", &self.strict)
             .finish()
     }
 }
@@ -50,6 +72,12 @@ impl Default for JwtConfig {
             issuer: None,
             audience: None,
             leeway: DEFAULT_LEEWAY,
+            algorithm: JwtAlgorithm::Hs256,
+            signing_keys: Vec::new(),
+            keys: JwtKeySet::new(),
+            active_kid: None,
+            revocation_store: None,
+            strict: false,
         }
     }
 }
@@ -80,6 +108,81 @@ impl JwtConfig {
     pub fn leeway(mut self, leeway: Duration) -> Self {
         self.leeway = leeway;
         self
+    }
+
+    pub fn algorithm(mut self, algorithm: JwtAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
+    pub fn signing_key(mut self, key: JwtSigningKey) -> Self {
+        self.algorithm = key.algorithm();
+        self.signing_keys.push(key);
+        self
+    }
+
+    pub fn key(mut self, key: JwtKey) -> Self {
+        self.keys.insert(key);
+        self
+    }
+
+    pub fn keys(mut self, keys: JwtKeySet) -> Self {
+        for key in keys.into_keys() {
+            self.keys.insert(key);
+        }
+        self
+    }
+
+    pub fn jwks(self, keys: JwtKeySet) -> Self {
+        self.keys(keys)
+    }
+
+    pub fn jwks_json(mut self, json: &str) -> Result<Self, JwtError> {
+        let keys = JwtKeySet::from_jwks_json(json)?;
+        for key in keys.into_keys() {
+            self.keys.insert(key);
+        }
+        Ok(self)
+    }
+
+    pub fn active_kid(mut self, kid: impl Into<String>) -> Self {
+        self.active_kid = Some(kid.into());
+        self
+    }
+
+    pub fn revocation_store(mut self, store: Arc<dyn RevocationStore>) -> Self {
+        self.revocation_store = Some(store);
+        self
+    }
+
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    pub fn require_key(mut self, require: bool) -> Self {
+        self.strict = require;
+        self
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    pub fn configured_algorithm(&self) -> JwtAlgorithm {
+        self.algorithm
+    }
+
+    pub fn active_key_id(&self) -> Option<&str> {
+        self.active_kid.as_deref()
+    }
+
+    pub fn key_set(&self) -> &JwtKeySet {
+        &self.keys
+    }
+
+    pub fn validate(&self) -> Result<(), JwtError> {
+        JwtState::build(self).map(|_| ())
     }
 }
 
@@ -240,6 +343,17 @@ pub enum JwtError {
     InvalidIssuer,
     InvalidAudience,
     Serialization(String),
+    UnknownKid(String),
+    MissingKid,
+    MissingKey,
+    AlgorithmMismatch {
+        expected: JwtAlgorithm,
+        actual: JwtAlgorithm,
+    },
+    InvalidKey(String),
+    InvalidJwks(String),
+    Revoked,
+    SigningFailed,
 }
 
 impl JwtError {
@@ -259,6 +373,16 @@ impl JwtError {
             Self::InvalidIssuer => "JWT issuer does not match".to_owned(),
             Self::InvalidAudience => "JWT audience does not match".to_owned(),
             Self::Serialization(error) => format!("JWT serialization failed: {error}"),
+            Self::UnknownKid(kid) => format!("unknown JWT key id `{kid}`"),
+            Self::MissingKid => "JWT key id is required to select a key".to_owned(),
+            Self::MissingKey => "no JWT key is configured".to_owned(),
+            Self::AlgorithmMismatch { expected, actual } => {
+                format!("JWT algorithm `{expected}` does not match key algorithm `{actual}`")
+            }
+            Self::InvalidKey(error) => format!("invalid JWT key: {error}"),
+            Self::InvalidJwks(error) => format!("invalid JWKS: {error}"),
+            Self::Revoked => "JWT has been revoked".to_owned(),
+            Self::SigningFailed => "failed to sign JWT".to_owned(),
         }
     }
 }
@@ -282,46 +406,202 @@ struct Header {
     alg: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     typ: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
+}
+
+struct JwtState {
+    algorithm: JwtAlgorithm,
+    signing: Option<SigningKey>,
+    keys: Vec<VerificationKey>,
+}
+
+impl JwtState {
+    fn build(config: &JwtConfig) -> Result<Self, JwtError> {
+        if let Some(kid) = config.active_kid.as_deref() {
+            validate_kid(Some(kid))?;
+        }
+        let algorithm = config.algorithm;
+        if let Some(mismatch) = config
+            .signing_keys
+            .iter()
+            .find(|key| key.algorithm() != algorithm)
+        {
+            return Err(JwtError::AlgorithmMismatch {
+                expected: algorithm,
+                actual: mismatch.algorithm(),
+            });
+        }
+
+        let mut signing: Option<SigningKey> = None;
+        let mut derived_key: Option<JwtKey> = None;
+        if !config.signing_keys.is_empty() {
+            let selected = if let Some(kid) = config.active_kid.as_deref() {
+                config
+                    .signing_keys
+                    .iter()
+                    .find(|key| key.kid() == Some(kid))
+                    .ok_or_else(|| JwtError::UnknownKid(kid.to_owned()))?
+            } else if config.signing_keys.len() == 1 {
+                &config.signing_keys[0]
+            } else {
+                return Err(JwtError::MissingKid);
+            };
+            derived_key = Some(selected.verification_key());
+            signing = Some(selected.to_signing_key());
+        } else if algorithm == JwtAlgorithm::Hs256 && !config.secret.is_empty() {
+            let key = match config.active_kid.clone() {
+                Some(kid) => JwtKey::hs256_with_kid(kid, config.secret.clone())?,
+                None => JwtKey::hs256(config.secret.clone())?,
+            };
+            signing = key.to_signing_key();
+            derived_key = Some(key);
+        } else if algorithm == JwtAlgorithm::Hs256 {
+            let candidates = config.keys.keys_for(algorithm).collect::<Vec<_>>();
+            if !candidates.is_empty() {
+                let selected = if let Some(kid) = config.active_kid.as_deref() {
+                    candidates
+                        .iter()
+                        .find(|key| key.kid() == Some(kid))
+                        .copied()
+                        .ok_or_else(|| JwtError::UnknownKid(kid.to_owned()))?
+                } else if candidates.len() == 1 {
+                    candidates[0]
+                } else {
+                    return Err(JwtError::MissingKid);
+                };
+                derived_key = Some(selected.clone());
+                signing = selected.to_signing_key();
+            }
+        }
+
+        if let Some(signing) = &signing {
+            if signing.algorithm() != algorithm {
+                return Err(JwtError::AlgorithmMismatch {
+                    expected: algorithm,
+                    actual: signing.algorithm(),
+                });
+            }
+        }
+
+        let mut keys = config
+            .keys
+            .keys()
+            .iter()
+            .cloned()
+            .map(VerificationKey::from)
+            .collect::<Vec<_>>();
+        if let Some(derived) = derived_key {
+            push_unique_key(&mut keys, derived);
+        }
+        if algorithm == JwtAlgorithm::Hs256 && !config.secret.is_empty() {
+            let key = match config.active_kid.clone() {
+                Some(kid) => JwtKey::hs256_with_kid(kid, config.secret.clone())?,
+                None => JwtKey::hs256(config.secret.clone())?,
+            };
+            push_unique_key(&mut keys, key);
+        }
+
+        let has_key = signing.is_some() || keys.iter().any(|key| key.algorithm() == algorithm);
+        if !has_key {
+            return Err(JwtError::MissingKey);
+        }
+
+        Ok(Self {
+            algorithm,
+            signing,
+            keys,
+        })
+    }
+}
+
+fn push_unique_key(keys: &mut Vec<VerificationKey>, key: JwtKey) {
+    let duplicate = keys
+        .iter()
+        .any(|existing| existing.algorithm() == key.algorithm() && existing.kid() == key.kid());
+    if !duplicate {
+        keys.push(VerificationKey::from(key));
+    }
 }
 
 #[derive(Clone)]
 pub struct Jwt {
+    inner: Arc<JwtInner>,
+}
+
+struct JwtInner {
     config: Arc<JwtConfig>,
-    key: Arc<hmac::Key>,
+    state: Result<JwtState, JwtError>,
+    revocation: Arc<dyn RevocationStore>,
 }
 
 impl fmt::Debug for Jwt {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Jwt")
-            .field("issuer", &self.config.issuer)
-            .field("audience", &self.config.audience)
-            .field("leeway", &self.config.leeway)
+            .field("issuer", &self.inner.config.issuer)
+            .field("audience", &self.inner.config.audience)
+            .field("leeway", &self.inner.config.leeway)
+            .field("algorithm", &self.inner.config.algorithm)
             .finish_non_exhaustive()
     }
 }
 
 impl Jwt {
     pub fn new(config: JwtConfig) -> Self {
-        let mut config = config;
-        if config.secret.is_empty() {
+        Self::create(config, true)
+    }
+
+    pub fn try_new(config: JwtConfig) -> Result<Self, JwtError> {
+        let jwt = Self::create(config, false);
+        match &jwt.inner.state {
+            Ok(_) => Ok(jwt),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    fn create(mut config: JwtConfig, allow_ephemeral: bool) -> Self {
+        if allow_ephemeral
+            && !config.strict
+            && config.algorithm == JwtAlgorithm::Hs256
+            && config.secret.is_empty()
+            && config.signing_keys.is_empty()
+            && config.keys.is_empty()
+        {
             config.secret = random_secret();
         }
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &config.secret);
+        let revocation = config
+            .revocation_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(MemoryRevocationStore::new()));
+        let state = JwtState::build(&config);
         Self {
-            config: Arc::new(config),
-            key: Arc::new(key),
+            inner: Arc::new(JwtInner {
+                config: Arc::new(config),
+                state,
+                revocation,
+            }),
+        }
+    }
+
+    fn state(&self) -> Result<&JwtState, JwtError> {
+        match &self.inner.state {
+            Ok(state) => Ok(state),
+            Err(error) => Err(error.clone()),
         }
     }
 
     pub fn config(&self) -> &JwtConfig {
-        &self.config
+        &self.inner.config
     }
 
     pub fn encode(&self, claims: &JwtClaims) -> Result<String, JwtError> {
+        let state = self.state()?;
+        let signing = state.signing.as_ref().ok_or(JwtError::MissingKey)?;
         let header = Header {
-            alg: JWT_ALGORITHM.to_owned(),
+            alg: state.algorithm.as_str().to_owned(),
             typ: Some("JWT".to_owned()),
+            kid: signing.kid().map(str::to_owned),
         };
         let header_json = serde_json::to_vec(&header)
             .map_err(|error| JwtError::Serialization(error.to_string()))?;
@@ -332,14 +612,18 @@ impl Jwt {
             URL_SAFE_NO_PAD.encode(header_json),
             URL_SAFE_NO_PAD.encode(payload_json)
         );
-        let signature = hmac::sign(&self.key, signing_input.as_bytes());
+        let signature = signing.sign(signing_input.as_bytes())?;
         Ok(format!(
             "{signing_input}.{}",
-            URL_SAFE_NO_PAD.encode(signature.as_ref())
+            URL_SAFE_NO_PAD.encode(signature)
         ))
     }
 
     pub fn decode(&self, token: &str) -> Result<JwtClaims, JwtError> {
+        let state = self.state()?;
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(JwtError::Malformed);
+        }
         let mut parts = token.split('.');
         let Some(header_part) = parts.next() else {
             return Err(JwtError::Malformed);
@@ -354,6 +638,7 @@ impl Jwt {
             || header_part.is_empty()
             || payload_part.is_empty()
             || signature_part.is_empty()
+            || header_part.len() > MAX_HEADER_BYTES
         {
             return Err(JwtError::Malformed);
         }
@@ -363,7 +648,11 @@ impl Jwt {
             .map_err(|_| JwtError::InvalidBase64)?;
         let header: Header =
             serde_json::from_slice(&header_json).map_err(|_| JwtError::InvalidJson)?;
-        if header.alg != JWT_ALGORITHM {
+        let header_alg = match header.alg.parse::<JwtAlgorithm>() {
+            Ok(algorithm) => algorithm,
+            Err(_) => return Err(JwtError::UnsupportedAlgorithm(header.alg)),
+        };
+        if header_alg != state.algorithm {
             return Err(JwtError::UnsupportedAlgorithm(header.alg));
         }
         if let Some(typ) = &header.typ {
@@ -375,9 +664,25 @@ impl Jwt {
         let signature = URL_SAFE_NO_PAD
             .decode(signature_part)
             .map_err(|_| JwtError::InvalidBase64)?;
+        let candidates = state
+            .keys
+            .iter()
+            .filter(|key| key.algorithm() == header_alg)
+            .collect::<Vec<_>>();
+        let key = match header.kid.as_deref() {
+            Some(kid) => candidates
+                .iter()
+                .copied()
+                .find(|key| key.kid() == Some(kid))
+                .ok_or_else(|| JwtError::UnknownKid(kid.to_owned()))?,
+            None => match candidates.as_slice() {
+                [only] => *only,
+                [] => return Err(JwtError::MissingKey),
+                _ => return Err(JwtError::MissingKid),
+            },
+        };
         let signing_input = format!("{header_part}.{payload_part}");
-        hmac::verify(&self.key, signing_input.as_bytes(), &signature)
-            .map_err(|_| JwtError::InvalidSignature)?;
+        key.verify(signing_input.as_bytes(), &signature)?;
 
         let payload_json = URL_SAFE_NO_PAD
             .decode(payload_part)
@@ -395,7 +700,7 @@ impl Jwt {
 
     pub fn validate(&self, claims: &JwtClaims) -> Result<(), JwtError> {
         let now = unix_now();
-        let leeway = i64::try_from(self.config.leeway.as_secs()).unwrap_or(i64::MAX);
+        let leeway = i64::try_from(self.inner.config.leeway.as_secs()).unwrap_or(i64::MAX);
         if claims.exp.saturating_add(leeway) < now {
             return Err(JwtError::Expired);
         }
@@ -409,12 +714,12 @@ impl Jwt {
                 return Err(JwtError::IssuedInFuture);
             }
         }
-        if let Some(expected) = &self.config.issuer {
+        if let Some(expected) = &self.inner.config.issuer {
             if claims.iss.as_deref() != Some(expected.as_str()) {
                 return Err(JwtError::InvalidIssuer);
             }
         }
-        if let Some(expected) = &self.config.audience {
+        if let Some(expected) = &self.inner.config.audience {
             let matches = claims
                 .aud
                 .as_ref()
@@ -423,7 +728,30 @@ impl Jwt {
                 return Err(JwtError::InvalidAudience);
             }
         }
+        if let Some(jti) = claims.jti.as_deref() {
+            if self.inner.revocation.is_revoked(jti, now) {
+                return Err(JwtError::Revoked);
+            }
+        }
         Ok(())
+    }
+
+    pub fn revoke(&self, claims: &JwtClaims) -> Result<(), JwtError> {
+        self.state()?;
+        if let Some(jti) = claims.jti.as_deref() {
+            self.inner.revocation.revoke(jti, claims.exp);
+        }
+        Ok(())
+    }
+
+    pub fn revoke_jti(&self, jti: impl AsRef<str>, expires_at: i64) -> Result<(), JwtError> {
+        self.state()?;
+        self.inner.revocation.revoke(jti.as_ref(), expires_at);
+        Ok(())
+    }
+
+    pub fn revocation_store(&self) -> &Arc<dyn RevocationStore> {
+        &self.inner.revocation
     }
 }
 
@@ -499,7 +827,7 @@ impl Middleware for JwtAuth {
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
         Err(_) => 0,

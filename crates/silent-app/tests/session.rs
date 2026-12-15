@@ -1,12 +1,13 @@
 mod support;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use silent_app::{
     controller, App, AppError, Clock, FromRequest, MemorySessionStore, Method, Request, Response,
-    SameSite, Service, Session, SessionConfig, SessionStore, StatusCode,
+    SameSite, Service, Session, SessionConfig, SessionData, SessionError, SessionMiddleware,
+    SessionStore, StatusCode,
 };
 use support::{block_on, body_text, header, request, request_with_headers};
 
@@ -460,4 +461,362 @@ fn read_only_new_session_issues_cookie() {
     )));
     assert!(session_cookie_header(&response).is_some());
     assert!(header(&response, "content-type").is_some());
+}
+
+#[test]
+fn missing_secret_is_rejected_by_validation_and_try_constructors() {
+    let config = SessionConfig::default();
+    assert_eq!(config.validate(), Err(SessionError::MissingSecret));
+    assert!(matches!(
+        SessionMiddleware::try_new(config.clone(), MemorySessionStore::new()),
+        Err(SessionError::MissingSecret)
+    ));
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    assert!(matches!(
+        SessionMiddleware::try_with_shared_store(config, store),
+        Err(SessionError::MissingSecret)
+    ));
+
+    let weak = SessionConfig::new(b"short".to_vec()).min_secret_len(16);
+    assert_eq!(weak.validate(), Err(SessionError::WeakSecret { min: 16 }));
+    assert!(SessionConfig::new(b"0123456789abcdef".to_vec())
+        .min_secret_len(16)
+        .validate()
+        .is_ok());
+    assert_eq!(
+        SessionError::MissingSecret.message(),
+        "session secret must not be empty; use try_new"
+    );
+    assert!(matches!(
+        AppError::from(SessionError::MissingSecret),
+        AppError::Internal(message) if message.contains("secret")
+    ));
+}
+
+#[test]
+#[should_panic(expected = "session secret must not be empty; use try_new")]
+fn legacy_constructor_panics_on_empty_secret() {
+    App::new().with_sessions(SessionConfig::default());
+}
+
+#[test]
+fn idle_timeout_expires_after_inactivity() {
+    let clock = Arc::new(FakeClock::new());
+    let store = MemorySessionStore::with_clock(Arc::clone(&clock), 100);
+    let app = App::new()
+        .with_session_store(
+            SessionConfig::new(b"secret".to_vec())
+                .ttl(Duration::from_secs(600))
+                .idle_timeout(Duration::from_secs(10)),
+            store,
+        )
+        .get("/login", |ctx: silent_app::RequestContext| async move {
+            Session::from_request(&ctx)?.set("user", "ada")?;
+            Ok::<_, AppError>("ok")
+        })
+        .get("/me", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            let user: Option<String> = session.get("user")?;
+            Ok::<_, AppError>(format!("{}:{user:?}", session.is_new()))
+        });
+
+    let login = block_on(app.call(request(Method::Get, "/login")));
+    let value = session_cookie_value(&login).expect("cookie");
+    clock.advance(Duration::from_secs(11));
+    let expired = block_on(app.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={value}"),
+    )));
+    assert_eq!(body_text(&expired), "true:None");
+}
+
+#[test]
+fn idle_timeout_is_extended_by_activity_but_absolute_ttl_is_not() {
+    let clock = Arc::new(FakeClock::new());
+    let store = MemorySessionStore::with_clock(Arc::clone(&clock), 100);
+    let app = App::new()
+        .with_session_store(
+            SessionConfig::new(b"secret".to_vec())
+                .ttl(Duration::from_secs(60))
+                .idle_timeout(Duration::from_secs(10)),
+            store,
+        )
+        .get("/login", |ctx: silent_app::RequestContext| async move {
+            Session::from_request(&ctx)?.set("user", "ada")?;
+            Ok::<_, AppError>("ok")
+        })
+        .get("/me", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            let user: Option<String> = session.get("user")?;
+            session.set("touched", true)?;
+            Ok::<_, AppError>(format!("{}:{user:?}", session.is_new()))
+        });
+
+    let login = block_on(app.call(request(Method::Get, "/login")));
+    let value = session_cookie_value(&login).expect("cookie");
+    let cookie = format!("silent_session={value}");
+    for _ in 0..6 {
+        clock.advance(Duration::from_secs(9));
+        let response = block_on(app.call(request_with_cookie("/me", &cookie)));
+        assert_eq!(body_text(&response), "false:Some(\"ada\")");
+    }
+    clock.advance(Duration::from_secs(9));
+    let expired = block_on(app.call(request_with_cookie("/me", &cookie)));
+    assert_eq!(body_text(&expired), "true:None");
+}
+
+#[test]
+fn zero_idle_timeout_disables_idle_expiry() {
+    let clock = Arc::new(FakeClock::new());
+    let store = MemorySessionStore::with_clock(Arc::clone(&clock), 100);
+    let app = App::new()
+        .with_session_store(
+            SessionConfig::new(b"secret".to_vec())
+                .ttl(Duration::from_secs(60))
+                .idle_timeout(Duration::ZERO),
+            store,
+        )
+        .get("/login", |ctx: silent_app::RequestContext| async move {
+            Session::from_request(&ctx)?.set("user", "ada")?;
+            Ok::<_, AppError>("ok")
+        })
+        .get("/me", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            let user: Option<String> = session.get("user")?;
+            Ok::<_, AppError>(format!("{}:{user:?}", session.is_new()))
+        });
+
+    let login = block_on(app.call(request(Method::Get, "/login")));
+    let value = session_cookie_value(&login).expect("cookie");
+    clock.advance(Duration::from_secs(55));
+    let alive = block_on(app.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={value}"),
+    )));
+    assert_eq!(body_text(&alive), "false:Some(\"ada\")");
+    clock.advance(Duration::from_secs(6));
+    let expired = block_on(app.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={value}"),
+    )));
+    assert_eq!(body_text(&expired), "true:None");
+}
+
+#[test]
+fn rotate_for_privilege_change_invalidates_old_id() {
+    let app = session_app()
+        .get("/login", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            session.set("user", "ada")?;
+            session.set("role", "guest")?;
+            Ok::<_, AppError>("ok")
+        })
+        .get("/admin", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            let before = session.id();
+            session.rotate_for_privilege_change()?;
+            session.set("role", "admin")?;
+            let after = session.id();
+            Ok::<_, AppError>(format!("{}:{}", before == after, session.is_new()))
+        })
+        .get("/me", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            let user: Option<String> = session.get("user")?;
+            let role: Option<String> = session.get("role")?;
+            Ok::<_, AppError>(format!("{}:{user:?}:{role:?}", session.is_new()))
+        });
+
+    let login = block_on(app.call(request(Method::Get, "/login")));
+    let old_value = session_cookie_value(&login).expect("cookie");
+    let rotated = block_on(app.call(request_with_cookie(
+        "/admin",
+        &format!("silent_session={old_value}"),
+    )));
+    assert_eq!(body_text(&rotated), "false:true");
+    let new_value = session_cookie_value(&rotated).expect("rotated cookie");
+    assert_ne!(old_value, new_value);
+
+    let stale = block_on(app.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={old_value}"),
+    )));
+    assert_eq!(body_text(&stale), "true:None:None");
+
+    let fresh = block_on(app.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={new_value}"),
+    )));
+    assert_eq!(body_text(&fresh), "false:Some(\"ada\"):Some(\"admin\")");
+
+    let second = block_on(app.call(request_with_cookie(
+        "/admin",
+        &format!("silent_session={new_value}"),
+    )));
+    let second_value = session_cookie_value(&second).expect("second rotated cookie");
+    assert_ne!(new_value, second_value);
+    let fresh_again = block_on(app.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={second_value}"),
+    )));
+    assert_eq!(
+        body_text(&fresh_again),
+        "false:Some(\"ada\"):Some(\"admin\")"
+    );
+    let stale_again = block_on(app.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={new_value}"),
+    )));
+    assert_eq!(body_text(&stale_again), "true:None:None");
+
+    let brand_new = block_on(app.call(request(Method::Get, "/admin")));
+    assert_eq!(body_text(&brand_new), "false:true");
+    assert!(session_cookie_value(&brand_new).is_some());
+}
+
+#[derive(Clone)]
+struct SharedStore {
+    entries: Arc<Mutex<HashMap<String, (SessionData, Instant)>>>,
+}
+
+impl SharedStore {
+    fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.lock().expect("entries").len()
+    }
+}
+
+impl SessionStore for SharedStore {
+    fn load(&self, id: &str) -> Option<SessionData> {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().expect("entries");
+        match entries.get(id) {
+            Some((data, expires_at)) if *expires_at > now => Some(data.clone()),
+            Some(_) => {
+                entries.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn save(&self, id: &str, data: SessionData, ttl: Duration) {
+        let now = Instant::now();
+        let expires_at = now.checked_add(ttl).unwrap_or(now);
+        self.entries
+            .lock()
+            .expect("entries")
+            .insert(id.to_owned(), (data, expires_at));
+    }
+
+    fn destroy(&self, id: &str) {
+        self.entries.lock().expect("entries").remove(id);
+    }
+}
+
+#[test]
+fn shared_external_store_works_across_middleware_instances() {
+    let store = SharedStore::new();
+    let config = SessionConfig::new(b"shared-store-secret".to_vec());
+    let shared: Arc<dyn SessionStore> = Arc::new(store.clone());
+    assert!(SessionMiddleware::try_with_shared_store(config.clone(), Arc::clone(&shared)).is_ok());
+
+    let app_one = App::new()
+        .with_session_store(config.clone(), store.clone())
+        .get("/login", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            session.set("user", "ada")?;
+            Ok::<_, AppError>("ok")
+        })
+        .get("/regen", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            session.regenerate()?;
+            Ok::<_, AppError>("regenerated")
+        });
+    let app_two = App::new()
+        .with_session_store(config, store.clone())
+        .get("/me", |ctx: silent_app::RequestContext| async move {
+            let session = Session::from_request(&ctx)?;
+            let user: Option<String> = session.get("user")?;
+            Ok::<_, AppError>(format!("{}:{user:?}", session.is_new()))
+        })
+        .get("/logout", |ctx: silent_app::RequestContext| async move {
+            Session::from_request(&ctx)?.destroy();
+            Ok::<_, AppError>("bye")
+        });
+
+    let login = block_on(app_one.call(request(Method::Get, "/login")));
+    let value = session_cookie_value(&login).expect("cookie");
+    assert_eq!(store.len(), 1);
+
+    let me = block_on(app_two.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={value}"),
+    )));
+    assert_eq!(body_text(&me), "false:Some(\"ada\")");
+
+    let regen = block_on(app_one.call(request_with_cookie(
+        "/regen",
+        &format!("silent_session={value}"),
+    )));
+    let new_value = session_cookie_value(&regen).expect("rotated cookie");
+    assert_ne!(value, new_value);
+    assert_eq!(store.len(), 1);
+
+    let stale = block_on(app_two.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={value}"),
+    )));
+    assert_eq!(body_text(&stale), "true:None");
+    let fresh = block_on(app_two.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={new_value}"),
+    )));
+    assert_eq!(body_text(&fresh), "false:Some(\"ada\")");
+
+    let before_logout = store.len();
+    let logout = block_on(app_two.call(request_with_cookie(
+        "/logout",
+        &format!("silent_session={new_value}"),
+    )));
+    assert!(session_cookie_header(&logout)
+        .expect("expiry cookie")
+        .contains("Max-Age=0"));
+    assert_eq!(store.len(), before_logout - 1);
+    let after_logout = block_on(app_two.call(request_with_cookie(
+        "/me",
+        &format!("silent_session={new_value}"),
+    )));
+    assert_eq!(body_text(&after_logout), "true:None");
+}
+
+#[test]
+fn memory_store_idle_policy_preserves_absolute_ttl() {
+    let clock = Arc::new(FakeClock::new());
+    let store = MemorySessionStore::with_clock(Arc::clone(&clock), 10);
+    let policy = silent_app::SessionPolicy {
+        ttl: Duration::from_secs(100),
+        idle_timeout: Duration::from_secs(10),
+    };
+    let mut data = SessionData::new();
+    data.insert("user", serde_json::json!("ada"));
+    store.save_with_policy("sid", data, policy);
+
+    clock.advance(Duration::from_secs(8));
+    assert!(store.touch("sid", policy));
+    clock.advance(Duration::from_secs(8));
+    assert!(store.load_with_policy("sid", policy).is_some());
+    assert!(store.touch("sid", policy));
+
+    for _ in 0..10 {
+        clock.advance(Duration::from_secs(8));
+        assert!(store.touch("sid", policy));
+    }
+    clock.advance(Duration::from_secs(20));
+    assert!(store.load_with_policy("sid", policy).is_none());
+    assert!(store.load("sid").is_none());
 }
