@@ -6,7 +6,8 @@ use silent_quic::varint;
 use crate::capsule::{encode_capsule, Capsule};
 use crate::{
     WT_CLOSE_SESSION, WT_DATA_BLOCKED, WT_DRAIN_SESSION, WT_MAX_DATA, WT_MAX_STREAMS_BIDI,
-    WT_MAX_STREAMS_UNI, WT_STREAMS_BLOCKED_BIDI, WT_STREAMS_BLOCKED_UNI,
+    WT_MAX_STREAMS_UNI, WT_MAX_STREAM_DATA, WT_STREAMS_BLOCKED_BIDI, WT_STREAMS_BLOCKED_UNI,
+    WT_STREAM_DATA_BLOCKED,
 };
 
 pub const MAX_CLOSE_MESSAGE: usize = 1024;
@@ -19,6 +20,8 @@ pub enum ControlCapsule {
     DataBlocked(u64),
     MaxStreams { bidirectional: bool, maximum: u64 },
     StreamsBlocked { bidirectional: bool, maximum: u64 },
+    MaxStreamData(u64),
+    StreamDataBlocked(u64),
 }
 
 #[derive(Debug)]
@@ -106,6 +109,8 @@ impl ControlCapsule {
                 bidirectional: false,
                 maximum: read_varint(payload)?,
             },
+            WT_MAX_STREAM_DATA => Self::MaxStreamData(read_varint(payload)?),
+            WT_STREAM_DATA_BLOCKED => Self::StreamDataBlocked(read_varint(payload)?),
             _ => return Ok(None),
         };
         Ok(Some(result))
@@ -147,6 +152,10 @@ impl ControlCapsule {
                 },
                 encode_varint(*maximum),
             ),
+            Self::MaxStreamData(value) => Capsule::new(WT_MAX_STREAM_DATA, encode_varint(*value)),
+            Self::StreamDataBlocked(value) => {
+                Capsule::new(WT_STREAM_DATA_BLOCKED, encode_varint(*value))
+            }
         }
     }
 
@@ -202,6 +211,8 @@ mod tests {
                 bidirectional: false,
                 maximum: 50,
             },
+            ControlCapsule::MaxStreamData(4096),
+            ControlCapsule::StreamDataBlocked(2048),
         ];
         for case in cases {
             let mut wire = Vec::new();

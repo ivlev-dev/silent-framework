@@ -8,8 +8,8 @@ use crate::ecn::{EcnCodepoint, EcnConfig, EcnState, EcnValidation};
 use crate::error::{Error, Result};
 use crate::frame::{
     AckFrame, AckRange, ConnectionCloseFrame, CryptoFrame, Direction, EcnCounts, Frame, Limits,
-    MaxStreamDataFrame, MaxStreamsFrame, NewConnectionIdFrame, ResetStreamFrame, StopSendingFrame,
-    StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
+    MaxStreamDataFrame, MaxStreamsFrame, NewConnectionIdFrame, ResetStreamAtFrame,
+    ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
 };
 use crate::header::{
     Header, LongHeader, LongHeaderKind, PacketLayout, PacketType, RetryHeader, ShortHeader,
@@ -202,13 +202,29 @@ impl Default for ConnectionConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionEvent {
-    StreamOpened { id: StreamId, direction: Direction },
+    StreamOpened {
+        id: StreamId,
+        direction: Direction,
+    },
     StreamReadable(StreamId),
     StreamWritable(StreamId),
     StreamFinished(StreamId),
-    StreamReset { id: StreamId, code: u64 },
-    StopSending { id: StreamId, code: u64 },
-    StreamsAvailable { direction: Direction },
+    StreamReset {
+        id: StreamId,
+        code: u64,
+    },
+    StreamResetAt {
+        id: StreamId,
+        code: u64,
+        reliable_size: u64,
+    },
+    StopSending {
+        id: StreamId,
+        code: u64,
+    },
+    StreamsAvailable {
+        direction: Direction,
+    },
     Datagram,
 }
 
@@ -1030,10 +1046,21 @@ impl Connection {
                 .ok_or(Error::InvalidStream(id.raw()))?;
             let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
             if let Some(code) = recv.reset {
-                return Err(Error::StreamReset(code));
+                if let Some(limit) = recv.reset_reliable_size {
+                    if recv.read_offset >= limit
+                        || (recv.available() == 0 && recv.received >= limit)
+                    {
+                        return Err(Error::StreamReset(code));
+                    }
+                    if recv.available() == 0 {
+                        return Ok((0, false));
+                    }
+                } else {
+                    return Err(Error::StreamReset(code));
+                }
             }
             let len = recv.read(buf);
-            (len, recv.is_finished())
+            (len, recv.is_finished() || recv.reliable_reset_complete())
         };
         if len == 0 && !finished {
             return Ok((0, false));
@@ -1080,8 +1107,50 @@ impl Connection {
             return Ok(());
         }
         send.reset = Some(code);
+        send.reset_reliable_size = None;
         send.reset_sent = false;
         send.buffer.clear();
+        Ok(())
+    }
+
+    pub fn reset_stream_at(&mut self, id: StreamId, code: u64, reliable_size: u64) -> Result<()> {
+        if !self
+            .peer_parameters
+            .as_ref()
+            .is_some_and(|parameters| parameters.reset_stream_at)
+        {
+            return Err(Error::ProtocolViolation("reset_stream_at не согласован"));
+        }
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or(Error::InvalidStream(id.raw()))?;
+        let send = stream.send.as_mut().ok_or(Error::StreamNotWritable)?;
+        if send.fin_sent {
+            return Err(Error::StreamState("поток уже завершён"));
+        }
+        let final_size = send.offset;
+        if reliable_size > final_size {
+            return Err(Error::StreamState("reliable_size больше final_size"));
+        }
+        if let Some(existing_code) = send.reset {
+            if existing_code != code {
+                return Err(Error::StreamState("изменён код сброса потока"));
+            }
+            if let Some(existing_limit) = send.reset_reliable_size {
+                if reliable_size > existing_limit {
+                    return Err(Error::StreamState("reliable_size увеличился"));
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        send.reset = Some(code);
+        send.reset_reliable_size = Some(reliable_size);
+        send.reset_sent = false;
+        send.fin = false;
+        let keep = usize::try_from(reliable_size.saturating_sub(send.sent)).unwrap_or(usize::MAX);
+        send.buffer.truncate(keep);
         Ok(())
     }
 
@@ -2120,7 +2189,7 @@ impl Connection {
                 .get_mut(&id)
                 .ok_or(Error::InvalidStream(id.raw()))?;
             let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
-            if recv.stop_sent || recv.reset.is_some() {
+            if recv.stop_sent || (recv.reset.is_some() && recv.reset_reliable_size.is_none()) {
                 return Ok(());
             }
             let old_highest = recv.highest;
@@ -2196,19 +2265,19 @@ impl Connection {
             return Err(Error::StreamState("RESET_STREAM на локальном uni-потоке"));
         }
         self.ensure_stream(id)?;
-        let delta = {
+        let (delta, changed) = {
             let stream = self
                 .streams
                 .get_mut(&id)
                 .ok_or(Error::InvalidStream(id.raw()))?;
             let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
-            if recv.reset.is_some() {
-                return Ok(());
-            }
             let old_highest = recv.highest;
-            recv.reset_received(frame.application_error_code, frame.final_size)?;
-            recv.highest.saturating_sub(old_highest)
+            let changed = recv.reset_received(frame.application_error_code, frame.final_size)?;
+            (recv.highest.saturating_sub(old_highest), changed)
         };
+        if !changed {
+            return Ok(());
+        }
         let total = self
             .recv_data_total
             .checked_add(delta)
@@ -2221,6 +2290,59 @@ impl Connection {
             id,
             code: frame.application_error_code,
         });
+        self.maybe_release_stream_credit(id);
+        Ok(())
+    }
+
+    fn on_reset_stream_at(&mut self, frame: ResetStreamAtFrame) -> Result<()> {
+        if !self.local_parameters.reset_stream_at {
+            return Err(Error::ProtocolViolation(
+                "RESET_STREAM_AT без transport parameter",
+            ));
+        }
+        if frame.reliable_size > frame.final_size {
+            return Err(Error::MalformedFrame("reliable_size больше final_size"));
+        }
+        let id = StreamId::from_raw(frame.stream_id);
+        if id.direction() == Direction::Uni && id.is_local(self.role) {
+            return Err(Error::StreamState(
+                "RESET_STREAM_AT на локальном uni-потоке",
+            ));
+        }
+        self.ensure_stream(id)?;
+        let (delta, outcome) = {
+            let stream = self
+                .streams
+                .get_mut(&id)
+                .ok_or(Error::InvalidStream(id.raw()))?;
+            let recv = stream.recv.as_mut().ok_or(Error::StreamNotReadable)?;
+            let old_highest = recv.highest;
+            let outcome = recv.reset_at_received(
+                frame.application_error_code,
+                frame.final_size,
+                frame.reliable_size,
+            )?;
+            (recv.highest.saturating_sub(old_highest), outcome)
+        };
+        if !outcome.changed {
+            return Ok(());
+        }
+        let total = self
+            .recv_data_total
+            .checked_add(delta)
+            .ok_or(Error::FlowControl("переполнение MAX_DATA"))?;
+        if total > self.recv_max_data {
+            return Err(Error::FlowControl("превышен MAX_DATA"));
+        }
+        self.recv_data_total = total;
+        self.events.push_back(ConnectionEvent::StreamResetAt {
+            id,
+            code: frame.application_error_code,
+            reliable_size: frame.reliable_size,
+        });
+        if outcome.readable {
+            self.events.push_back(ConnectionEvent::StreamReadable(id));
+        }
         self.maybe_release_stream_credit(id);
         Ok(())
     }
@@ -2435,20 +2557,40 @@ impl Connection {
             if let Some(send) = stream.send.as_mut() {
                 if let Some(code) = send.reset {
                     if !send.reset_sent {
-                        let frame = Frame::ResetStream(ResetStreamFrame {
-                            stream_id: id.raw(),
-                            application_error_code: code,
-                            final_size: send.offset,
-                        });
-                        if append_frame(payload, budget, &frame)? {
-                            send.reset_sent = true;
-                            send_closed = true;
-                            *ack_eliciting = true;
-                            frames.push(SentFrame::ResetStream {
+                        if let Some(reliable_size) = send.reset_reliable_size {
+                            let frame = Frame::ResetStreamAt(ResetStreamAtFrame {
+                                stream_id: id.raw(),
+                                application_error_code: code,
+                                final_size: send.offset,
+                                reliable_size,
+                            });
+                            if append_frame(payload, budget, &frame)? {
+                                send.reset_sent = true;
+                                send_closed = send.is_closed();
+                                *ack_eliciting = true;
+                                frames.push(SentFrame::ResetStreamAt {
+                                    stream_id: id.raw(),
+                                    application_error_code: code,
+                                    final_size: send.offset,
+                                    reliable_size,
+                                });
+                            }
+                        } else {
+                            let frame = Frame::ResetStream(ResetStreamFrame {
                                 stream_id: id.raw(),
                                 application_error_code: code,
                                 final_size: send.offset,
                             });
+                            if append_frame(payload, budget, &frame)? {
+                                send.reset_sent = true;
+                                send_closed = send.is_closed();
+                                *ack_eliciting = true;
+                                frames.push(SentFrame::ResetStream {
+                                    stream_id: id.raw(),
+                                    application_error_code: code,
+                                    final_size: send.offset,
+                                });
+                            }
                         }
                     }
                 }
@@ -2491,11 +2633,23 @@ impl Connection {
         let Some(send) = stream.send.as_mut() else {
             return Ok(());
         };
-        if send.reset.is_some() || send.stop.is_some() || send.fin_sent {
+        let reliable_reset = send.reset_reliable_size.filter(|_| send.reset.is_some());
+        if (send.reset.is_some() && reliable_reset.is_none())
+            || send.stop.is_some()
+            || send.fin_sent
+        {
             return Ok(());
         }
-        let pending = send.buffer.len();
+        let pending_total = send.buffer.len();
+        let pending = match reliable_reset {
+            Some(limit) => pending_total
+                .min(usize::try_from(limit.saturating_sub(send.sent)).unwrap_or(usize::MAX)),
+            None => pending_total,
+        };
         if pending == 0 && !send.fin {
+            return Ok(());
+        }
+        if reliable_reset.is_some() && pending == 0 {
             return Ok(());
         }
         let available = budget.saturating_sub(payload.len());
@@ -2514,7 +2668,7 @@ impl Connection {
             }
             chunk -= 1;
         }
-        let fin = send.fin && chunk == pending;
+        let fin = reliable_reset.is_none() && send.fin && chunk == pending;
         let data = Bytes::copy_from_slice(&send.buffer[..chunk]);
         let frame = Frame::Stream(StreamFrame {
             stream_id: id.raw(),
@@ -2536,11 +2690,12 @@ impl Connection {
         });
         send.advance(chunk, fin);
         *ack_eliciting = true;
-        let writable = send.write_blocked && send.buffer.len() < MAX_SEND_BUFFER;
+        let writable =
+            reliable_reset.is_none() && send.write_blocked && send.buffer.len() < MAX_SEND_BUFFER;
         if writable {
             send.write_blocked = false;
         }
-        let finished = send.fin_sent;
+        let finished = send.is_closed();
         if writable {
             self.events.push_back(ConnectionEvent::StreamWritable(id));
         }
@@ -2657,6 +2812,28 @@ impl Connection {
                     deferred.push_back((frame_space, frame));
                     continue;
                 }
+                let frame = match frame {
+                    SentFrame::ResetStreamAt {
+                        stream_id,
+                        application_error_code,
+                        final_size,
+                        reliable_size,
+                    } => {
+                        let current = self
+                            .streams
+                            .get(&StreamId::from_raw(stream_id))
+                            .and_then(|stream| stream.send.as_ref())
+                            .and_then(|send| send.reset_reliable_size)
+                            .map_or(reliable_size, |value| value.min(reliable_size));
+                        SentFrame::ResetStreamAt {
+                            stream_id,
+                            application_error_code,
+                            final_size,
+                            reliable_size: current,
+                        }
+                    }
+                    other => other,
+                };
                 let encoded = frame.to_frame().encode_to_vec()?;
                 if payload.len() + encoded.len() > budget {
                     blocked = true;
@@ -3165,6 +3342,12 @@ impl Connection {
                     ack_eliciting = true;
                     self.on_reset_stream(frame)?;
                 }
+                Frame::ResetStreamAt(frame) => {
+                    require_application(level, "RESET_STREAM_AT")?;
+                    self.mark_early(level, frame.stream_id);
+                    ack_eliciting = true;
+                    self.on_reset_stream_at(frame)?;
+                }
                 Frame::StopSending(frame) => {
                     require_application(level, "STOP_SENDING")?;
                     self.mark_early(level, frame.stream_id);
@@ -3653,6 +3836,11 @@ impl Connection {
                     "сервер снизил transport parameter после 0-RTT",
                 ));
             }
+        }
+        if remembered.reset_stream_at && !parameters.reset_stream_at {
+            return Err(Error::ProtocolViolation(
+                "сервер отключил reset_stream_at после 0-RTT",
+            ));
         }
         Ok(())
     }
@@ -5089,6 +5277,44 @@ mod tests {
             assert_eq!(&buf[..len], b"x");
             assert!(fin);
         }
+    }
+
+    #[test]
+    fn reset_stream_at_receive_requires_local_parameter() {
+        let (mut client, mut server) = pair(20);
+        let frame = ResetStreamAtFrame {
+            stream_id: 0,
+            application_error_code: 1,
+            final_size: 0,
+            reliable_size: 0,
+        };
+        assert_eq!(
+            server.on_reset_stream_at(frame),
+            Err(Error::ProtocolViolation(
+                "RESET_STREAM_AT без transport parameter"
+            ))
+        );
+        let _ = client.open_bidi();
+    }
+
+    #[test]
+    fn reset_stream_at_rejects_reliable_size_above_final_size() {
+        let parameters = TransportParameters {
+            reset_stream_at: true,
+            ..transport_parameters()
+        };
+        let (mut client, mut server) = new_pair_with_parameters(parameters.clone(), parameters);
+        drive(&mut client, &mut server, 20);
+        let frame = ResetStreamAtFrame {
+            stream_id: 0,
+            application_error_code: 1,
+            final_size: 3,
+            reliable_size: 4,
+        };
+        assert_eq!(
+            server.on_reset_stream_at(frame),
+            Err(Error::MalformedFrame("reliable_size больше final_size"))
+        );
     }
 
     #[test]

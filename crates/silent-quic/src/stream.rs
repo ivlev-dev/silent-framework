@@ -129,6 +129,7 @@ pub struct SendStream {
     pub(crate) fin: bool,
     pub(crate) fin_sent: bool,
     pub(crate) reset: Option<u64>,
+    pub(crate) reset_reliable_size: Option<u64>,
     pub(crate) reset_sent: bool,
     pub(crate) stop: Option<u64>,
     pub(crate) write_blocked: bool,
@@ -144,6 +145,7 @@ impl SendStream {
             fin: false,
             fin_sent: false,
             reset: None,
+            reset_reliable_size: None,
             reset_sent: false,
             stop: None,
             write_blocked: false,
@@ -167,11 +169,15 @@ impl SendStream {
     }
 
     pub const fn is_closed(&self) -> bool {
-        self.fin_sent || self.reset_sent
+        self.fin_sent || (self.reset_sent && self.buffer.is_empty())
     }
 
     pub const fn reset_code(&self) -> Option<u64> {
         self.reset
+    }
+
+    pub const fn reset_reliable_size(&self) -> Option<u64> {
+        self.reset_reliable_size
     }
 
     pub(crate) fn write(&mut self, data: &[u8], fin: bool, connection_credit: u64) -> StreamWrite {
@@ -225,7 +231,10 @@ impl SendStream {
 
     pub(crate) fn has_work(&self) -> bool {
         if self.reset.is_some() {
-            return !self.reset_sent;
+            if !self.reset_sent {
+                return true;
+            }
+            return self.reset_reliable_size.is_some() && !self.buffer.is_empty();
         }
         !self.buffer.is_empty() || (self.fin && !self.fin_sent)
     }
@@ -252,6 +261,7 @@ pub struct RecvStream {
     ready: VecDeque<u8>,
     pub(crate) final_size: Option<u64>,
     pub(crate) reset: Option<u64>,
+    pub(crate) reset_reliable_size: Option<u64>,
     pub(crate) stop_sent: bool,
     pub(crate) stop_pending: bool,
     pub(crate) stop_code: u64,
@@ -270,6 +280,7 @@ impl RecvStream {
             ready: VecDeque::new(),
             final_size: None,
             reset: None,
+            reset_reliable_size: None,
             stop_sent: false,
             stop_pending: false,
             stop_code: 0,
@@ -291,6 +302,10 @@ impl RecvStream {
 
     pub const fn reset_code(&self) -> Option<u64> {
         self.reset
+    }
+
+    pub const fn reset_reliable_size(&self) -> Option<u64> {
+        self.reset_reliable_size
     }
 
     pub fn available(&self) -> usize {
@@ -326,6 +341,19 @@ impl RecvStream {
             self.final_size = Some(end);
         }
         self.highest = self.highest.max(end);
+        let end = match self.reset_reliable_size {
+            Some(limit) => {
+                if offset >= limit {
+                    return Ok(RecvOutcome {
+                        highest: self.highest,
+                        readable: false,
+                    });
+                }
+                end.min(limit)
+            }
+            None => end,
+        };
+        let data = &data[..(end - offset) as usize];
         let mut readable = false;
         if end <= self.received {
             return Ok(RecvOutcome {
@@ -394,7 +422,19 @@ impl RecvStream {
         len
     }
 
-    pub(crate) fn reset_received(&mut self, code: u64, final_size: u64) -> Result<()> {
+    pub(crate) fn reset_received(&mut self, code: u64, final_size: u64) -> Result<bool> {
+        if let Some(existing_code) = self.reset {
+            if self.reset_reliable_size.is_some() {
+                if self.final_size != Some(final_size) || existing_code != code {
+                    return Err(Error::StreamState("RESET_STREAM изменил параметры сброса"));
+                }
+                self.reset_reliable_size = None;
+                self.ready.clear();
+                self.fragments.clear();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if let Some(existing) = self.final_size {
             if existing != final_size {
                 return Err(Error::FinalSize("RESET_STREAM не совпадает с FIN"));
@@ -406,9 +446,89 @@ impl RecvStream {
         self.final_size = Some(final_size);
         self.highest = self.highest.max(final_size);
         self.reset = Some(code);
+        self.reset_reliable_size = None;
         self.ready.clear();
         self.fragments.clear();
-        Ok(())
+        Ok(true)
+    }
+
+    pub(crate) fn reset_at_received(
+        &mut self,
+        code: u64,
+        final_size: u64,
+        reliable_size: u64,
+    ) -> Result<ResetAtOutcome> {
+        if reliable_size > final_size {
+            return Err(Error::MalformedFrame("reliable_size больше final_size"));
+        }
+        if let Some(existing_code) = self.reset {
+            if self.final_size != Some(final_size) || existing_code != code {
+                return Err(Error::StreamState(
+                    "RESET_STREAM_AT изменил параметры сброса",
+                ));
+            }
+            let Some(existing_limit) = self.reset_reliable_size else {
+                return Ok(ResetAtOutcome {
+                    changed: false,
+                    readable: false,
+                });
+            };
+            if reliable_size >= existing_limit {
+                return Ok(ResetAtOutcome {
+                    changed: false,
+                    readable: self.available() > 0,
+                });
+            }
+            self.reset_reliable_size = Some(reliable_size);
+            self.truncate_to_reliable(reliable_size);
+            return Ok(ResetAtOutcome {
+                changed: true,
+                readable: self.available() > 0,
+            });
+        }
+        if let Some(existing) = self.final_size {
+            if existing != final_size {
+                return Err(Error::FinalSize("RESET_STREAM_AT не совпадает с FIN"));
+            }
+        }
+        if final_size < self.highest || final_size < self.read_offset {
+            return Err(Error::FinalSize("final size меньше принятого"));
+        }
+        self.final_size = Some(final_size);
+        self.highest = self.highest.max(final_size);
+        self.reset = Some(code);
+        self.reset_reliable_size = Some(reliable_size);
+        self.truncate_to_reliable(reliable_size);
+        Ok(ResetAtOutcome {
+            changed: true,
+            readable: self.available() > 0,
+        })
+    }
+
+    fn truncate_to_reliable(&mut self, limit: u64) {
+        let allowed = usize::try_from(limit.saturating_sub(self.read_offset)).unwrap_or(usize::MAX);
+        self.ready.truncate(allowed);
+        let fragments = std::mem::take(&mut self.fragments);
+        for (offset, mut data) in fragments {
+            if offset >= limit {
+                continue;
+            }
+            let max_len = limit - offset;
+            if data.len() as u64 > max_len {
+                data.truncate(usize::try_from(max_len).unwrap_or(usize::MAX));
+            }
+            if !data.is_empty() {
+                self.fragments.insert(offset, data);
+            }
+        }
+        self.received = self.received.min(limit);
+    }
+
+    pub(crate) fn reliable_reset_complete(&self) -> bool {
+        match (self.reset, self.reset_reliable_size) {
+            (Some(_), Some(limit)) => self.read_offset >= limit && self.received >= limit,
+            _ => false,
+        }
     }
 
     pub(crate) fn stop(&mut self, code: u64) {
@@ -440,6 +560,12 @@ impl RecvStream {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecvOutcome {
     pub highest: u64,
+    pub readable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResetAtOutcome {
+    pub changed: bool,
     pub readable: bool,
 }
 

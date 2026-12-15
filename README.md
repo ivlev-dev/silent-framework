@@ -440,10 +440,10 @@ silent({
 - Сложные re-export и generic-типы в DI требуют ручной привязки.
 - HMR рантайма самого фреймворка выполняет полную перезагрузку.
 
-Серверный стек (Rust-крейты `silent-*`), статус на 2026-12-14 — подробности в [`docs/server/architecture.md`](./docs/server/architecture.md) и [`docs/todo.md`](./docs/todo.md):
+Серверный стек (Rust-крейты `silent-*`), статус на 2026-12-15 — подробности в [`docs/server/architecture.md`](./docs/server/architecture.md) и [`docs/todo.md`](./docs/todo.md):
 
 - TLS: поддерживается только TLS 1.3 (rustls); TLS 1.2 не является целью. Проверка отзыва сертификатов OCSP/CRL не реализована — политика отказа требует явного выбора.
-- WebTransport: только over HTTP/3, базовая ревизия `draft-ietf-webtrans-http3-17`. Interop-прогон с Chromium, `webtransport-go`, `quic-go` и WPT-сценариями ещё не закрыт; flow control по draft-17 (`SETTINGS_WT_INITIAL_MAX_*`, кредиты `WT_MAX_DATA`/`WT_MAX_STREAMS`) и серверный push API (uni-streams и datagrams из приложения) не реализованы.
+- WebTransport: только over HTTP/3, базовая ревизия `draft-ietf-webtrans-http3-17`. Flow control по draft-17 (`SETTINGS_WT_INITIAL_MAX_*`, кредиты `WT_MAX_DATA`/`WT_MAX_STREAMS`, blocked-капсулы), `reset_stream_at` и серверный push API (uni-streams и datagrams из приложения, асинхронные хендлеры) реализованы (2026-12-15). Не закрыто: interop-прогон с Chromium, `webtransport-go`, `quic-go` и WPT-сценариями — харнес (`scripts/webtransport-interop.mjs` и секция WebTransport в `scripts/server-conformance.sh`) добавлен, но с внешними инструментами и доверенным CA в CI не выполнялся.
 - Производительность (M10): цель ≥ 1.5× RPS против hyper/tokio не достигнута — последняя серия 1.26× (медиана 573k против 454k); p99 хуже ориентира (300 µs против 255 µs). Цель по RSS выполнена.
 
 ## Документация

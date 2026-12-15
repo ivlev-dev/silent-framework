@@ -26,6 +26,7 @@ pub mod id {
     pub const INITIAL_SOURCE_CONNECTION_ID: u64 = 0x0f;
     pub const RETRY_SOURCE_CONNECTION_ID: u64 = 0x10;
     pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
+    pub const RESET_STREAM_AT: u64 = 0x17f7586d2cb571;
 }
 
 pub const MAX_STREAMS_LIMIT: u64 = 1 << 60;
@@ -71,6 +72,7 @@ pub struct TransportParameters {
     pub initial_source_connection_id: Option<ConnectionId>,
     pub retry_source_connection_id: Option<ConnectionId>,
     pub max_datagram_frame_size: Option<u64>,
+    pub reset_stream_at: bool,
     pub unknown: Vec<UnknownTransportParameter>,
 }
 
@@ -131,6 +133,9 @@ impl TransportParameters {
         }
         if let Some(value) = self.max_datagram_frame_size {
             push_varint_param(buf, id::MAX_DATAGRAM_FRAME_SIZE, value)?;
+        }
+        if self.reset_stream_at {
+            push_tlv(buf, id::RESET_STREAM_AT, &[])?;
         }
         for parameter in &self.unknown {
             push_tlv(buf, parameter.id, &parameter.value)?;
@@ -339,6 +344,12 @@ impl TransportParameters {
             id::MAX_DATAGRAM_FRAME_SIZE => {
                 self.max_datagram_frame_size =
                     Some(decode_varint(value, "max_datagram_frame_size")?);
+            }
+            id::RESET_STREAM_AT => {
+                if !value.is_empty() {
+                    return Err(Error::InvalidTransportParameter("reset_stream_at"));
+                }
+                self.reset_stream_at = true;
             }
             _ => self.unknown.push(UnknownTransportParameter {
                 id: parameter_id,
@@ -568,6 +579,7 @@ mod tests {
             initial_source_connection_id: Some(ConnectionId::from_slice(&[7; 20]).expect("cid")),
             retry_source_connection_id: Some(ConnectionId::from_slice(&[8; 2]).expect("cid")),
             max_datagram_frame_size: Some(1200),
+            reset_stream_at: true,
             unknown: vec![UnknownTransportParameter {
                 id: 0x1f_0000,
                 value: Bytes::from_static(b"grease"),
@@ -867,6 +879,37 @@ mod tests {
         ] {
             assert!(parameters.validate_client(Some(&scid)).is_err());
         }
+    }
+
+    #[test]
+    fn reset_stream_at_parameter_roundtrip_and_validation() {
+        let parameters = TransportParameters {
+            reset_stream_at: true,
+            ..TransportParameters::default()
+        };
+        let encoded = parameters.encode_to_vec().expect("encode");
+        let mut expected = Vec::new();
+        push_tlv(&mut expected, id::RESET_STREAM_AT, &[]).expect("expected");
+        assert_eq!(encoded, expected);
+        assert_eq!(
+            TransportParameters::decode(&encoded).expect("decode"),
+            parameters
+        );
+
+        let mut non_empty = Vec::new();
+        push_tlv(&mut non_empty, id::RESET_STREAM_AT, &[0]).expect("encode");
+        assert_eq!(
+            TransportParameters::decode(&non_empty),
+            Err(Error::InvalidTransportParameter("reset_stream_at"))
+        );
+
+        let mut duplicate = Vec::new();
+        push_tlv(&mut duplicate, id::RESET_STREAM_AT, &[]).expect("encode");
+        push_tlv(&mut duplicate, id::RESET_STREAM_AT, &[]).expect("encode");
+        assert_eq!(
+            TransportParameters::decode(&duplicate),
+            Err(Error::DuplicateTransportParameter(id::RESET_STREAM_AT))
+        );
     }
 
     #[test]

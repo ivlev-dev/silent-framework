@@ -31,6 +31,7 @@ pub mod frame_type {
     pub const CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
     pub const CONNECTION_CLOSE_APPLICATION: u64 = 0x1d;
     pub const HANDSHAKE_DONE: u64 = 0x1e;
+    pub const RESET_STREAM_AT: u64 = 0x24;
     pub const DATAGRAM: u64 = 0x30;
     pub const DATAGRAM_WITH_LENGTH: u64 = 0x31;
 }
@@ -99,6 +100,14 @@ pub struct ResetStreamFrame {
     pub stream_id: u64,
     pub application_error_code: u64,
     pub final_size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetStreamAtFrame {
+    pub stream_id: u64,
+    pub application_error_code: u64,
+    pub final_size: u64,
+    pub reliable_size: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +187,7 @@ pub enum Frame {
     Ping,
     Ack(AckFrame),
     ResetStream(ResetStreamFrame),
+    ResetStreamAt(ResetStreamAtFrame),
     StopSending(StopSendingFrame),
     Crypto(CryptoFrame),
     NewToken(NewTokenFrame),
@@ -230,6 +240,21 @@ impl Frame {
                 application_error_code: cursor.varint()?,
                 final_size: cursor.varint()?,
             }),
+            frame_type::RESET_STREAM_AT => {
+                let stream_id = cursor.varint()?;
+                let application_error_code = cursor.varint()?;
+                let final_size = cursor.varint()?;
+                let reliable_size = cursor.varint()?;
+                if reliable_size > final_size {
+                    return Err(Error::MalformedFrame("reliable_size больше final_size"));
+                }
+                Self::ResetStreamAt(ResetStreamAtFrame {
+                    stream_id,
+                    application_error_code,
+                    final_size,
+                    reliable_size,
+                })
+            }
             frame_type::STOP_SENDING => Self::StopSending(StopSendingFrame {
                 stream_id: cursor.varint()?,
                 application_error_code: cursor.varint()?,
@@ -339,6 +364,16 @@ impl Frame {
                 put_varint(buf, frame.stream_id)?;
                 put_varint(buf, frame.application_error_code)?;
                 put_varint(buf, frame.final_size)?;
+            }
+            Self::ResetStreamAt(frame) => {
+                if frame.reliable_size > frame.final_size {
+                    return Err(Error::MalformedFrame("reliable_size больше final_size"));
+                }
+                put_varint(buf, frame_type::RESET_STREAM_AT)?;
+                put_varint(buf, frame.stream_id)?;
+                put_varint(buf, frame.application_error_code)?;
+                put_varint(buf, frame.final_size)?;
+                put_varint(buf, frame.reliable_size)?;
             }
             Self::StopSending(frame) => {
                 put_varint(buf, frame_type::STOP_SENDING)?;
@@ -473,6 +508,13 @@ impl Frame {
         Ok(())
     }
 
+    pub const fn is_ack_eliciting(&self) -> bool {
+        !matches!(
+            self,
+            Self::Padding | Self::Ack(_) | Self::ConnectionClose(_)
+        )
+    }
+
     pub fn encode_to_vec(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         self.encode(&mut buf)?;
@@ -491,6 +533,7 @@ impl Frame {
                 }
             }
             Self::ResetStream(_) => frame_type::RESET_STREAM,
+            Self::ResetStreamAt(_) => frame_type::RESET_STREAM_AT,
             Self::StopSending(_) => frame_type::STOP_SENDING,
             Self::Crypto(_) => frame_type::CRYPTO,
             Self::NewToken(_) => frame_type::NEW_TOKEN,
@@ -1008,6 +1051,50 @@ mod tests {
     }
 
     #[test]
+    fn reset_stream_at_roundtrip_and_bounds() {
+        roundtrip(Frame::ResetStreamAt(ResetStreamAtFrame {
+            stream_id: 4,
+            application_error_code: 7,
+            final_size: 10,
+            reliable_size: 5,
+        }));
+        roundtrip(Frame::ResetStreamAt(ResetStreamAtFrame {
+            stream_id: 0,
+            application_error_code: 0,
+            final_size: 0,
+            reliable_size: 0,
+        }));
+        roundtrip(Frame::ResetStreamAt(ResetStreamAtFrame {
+            stream_id: MAX_VALUE,
+            application_error_code: MAX_VALUE,
+            final_size: MAX_VALUE,
+            reliable_size: MAX_VALUE,
+        }));
+        roundtrip(Frame::ResetStreamAt(ResetStreamAtFrame {
+            stream_id: 12,
+            application_error_code: 3,
+            final_size: 8,
+            reliable_size: 8,
+        }));
+        let invalid = Frame::ResetStreamAt(ResetStreamAtFrame {
+            stream_id: 1,
+            application_error_code: 2,
+            final_size: 3,
+            reliable_size: 4,
+        });
+        assert!(invalid.encode_to_vec().is_err());
+        let mut encoded = Vec::new();
+        varint::encode(frame_type::RESET_STREAM_AT, &mut encoded).expect("type");
+        varint::encode(1, &mut encoded).expect("stream");
+        varint::encode(2, &mut encoded).expect("code");
+        varint::encode(3, &mut encoded).expect("final");
+        varint::encode(4, &mut encoded).expect("reliable");
+        assert!(Frame::decode(&encoded, &Limits::default()).is_err());
+        assert!(invalid.is_ack_eliciting());
+        assert_eq!(invalid.frame_type(), frame_type::RESET_STREAM_AT);
+    }
+
+    #[test]
     fn truncated_frames_do_not_panic() {
         #[allow(unused_mut)]
         let mut frames = vec![
@@ -1018,6 +1105,12 @@ mod tests {
                 stream_id: 1,
                 application_error_code: 2,
                 final_size: 3,
+            }),
+            Frame::ResetStreamAt(ResetStreamAtFrame {
+                stream_id: 1,
+                application_error_code: 2,
+                final_size: 3,
+                reliable_size: 2,
             }),
             Frame::StopSending(StopSendingFrame {
                 stream_id: 1,

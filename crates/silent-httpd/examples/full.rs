@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use silent_http::StatusCode;
-use silent_httpd::{Http3Server, HttpServer, Request, Response, Service, WebTransportEcho};
+use silent_httpd::{
+    Http3Server, HttpServer, Request, Response, Service, WebTransportConfig, WebTransportEcho,
+};
 use silent_io::Runtime;
 use silent_quic::ZeroRttPolicy;
 use silent_tls::TlsAcceptor;
@@ -44,7 +46,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => h3,
     };
     let h3 = if std::env::var("WT").as_deref() == Ok("1") {
-        h3.webtransport(Arc::new(WebTransportEcho))
+        let echo = Arc::new(WebTransportEcho);
+        match std::env::var("WT_ORIGIN").as_deref() {
+            Ok("any") => h3.webtransport_with(echo, WebTransportConfig::any_origin()),
+            Ok(list) if !list.is_empty() && list != "deny" => {
+                let origins: Vec<String> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                h3.webtransport_with(echo, WebTransportConfig::allow_origins(origins))
+            }
+            _ => h3.webtransport(echo),
+        }
     } else {
         h3
     };

@@ -287,6 +287,7 @@ fn transport_parameters_all_standard_fields_roundtrip() {
         initial_source_connection_id: Some(cid(&[])),
         retry_source_connection_id: Some(cid(&[0xcc])),
         max_datagram_frame_size: Some(1200),
+        reset_stream_at: true,
         unknown: vec![UnknownTransportParameter {
             id: 0x1f_0027,
             value: Bytes::from_static(b"grease"),

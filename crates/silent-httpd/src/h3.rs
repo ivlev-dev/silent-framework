@@ -197,8 +197,12 @@ impl Http3Session {
         settings.set_qpack_blocked_streams(0)?;
         settings.set_h3_datagram(true)?;
         settings.set_enable_connect_protocol(true)?;
-        if self.webtransport.is_some() {
+        if let Some(webtransport) = self.webtransport.as_ref() {
             settings.set_wt_enabled(true)?;
+            let flow = webtransport.local_flow_settings();
+            settings.set_wt_initial_max_data(flow.initial_max_data)?;
+            settings.set_wt_initial_max_streams_bidi(flow.initial_max_streams_bidi)?;
+            settings.set_wt_initial_max_streams_uni(flow.initial_max_streams_uni)?;
         }
         self.control.send_settings(&settings)?;
         self.h3.qpack_mut().set_capacity(0)?;
@@ -328,8 +332,12 @@ impl Http3Session {
                     }
                 }
                 Http3Event::GoAway(id) => self.peer_goaway = Some(id),
-                Http3Event::Settings(_)
-                | Http3Event::MaxPushId(_)
+                Http3Event::Settings(settings) => {
+                    if let Some(webtransport) = self.webtransport.as_mut() {
+                        webtransport.set_peer_settings(&settings);
+                    }
+                }
+                Http3Event::MaxPushId(_)
                 | Http3Event::CancelPush(_)
                 | Http3Event::IgnoredFrame { .. } => {}
             }

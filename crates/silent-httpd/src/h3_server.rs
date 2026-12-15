@@ -21,7 +21,9 @@ use crate::h3::{
 use crate::server::ServerError;
 use crate::service::{Response, Service};
 use crate::shutdown::{Shutdown, ShutdownConfig};
-use crate::webtransport::{WebTransportConfig, WebTransportService, WebTransportSetup};
+use crate::webtransport::{
+    is_server_stream_token, WebTransportConfig, WebTransportService, WebTransportSetup,
+};
 
 pub const H3_PROTOCOL: &[u8] = b"h3";
 
@@ -292,6 +294,8 @@ struct Entry {
     last_request_stream: u64,
     early_data: EarlyDataPolicy,
     pending_reads: BTreeSet<u64>,
+    server_uni: BTreeMap<u64, u64>,
+    failed_server_uni: BTreeSet<u64>,
 }
 
 impl Entry {
@@ -321,6 +325,8 @@ impl Entry {
             last_request_stream: 0,
             early_data,
             pending_reads: BTreeSet::new(),
+            server_uni: BTreeMap::new(),
+            failed_server_uni: BTreeSet::new(),
         }
     }
 
@@ -417,7 +423,8 @@ impl Entry {
                         self.pending_reads.insert(id.raw());
                     }
                 }
-                ConnectionEvent::StreamReset { id, .. } => {
+                ConnectionEvent::StreamReset { id, .. }
+                | ConnectionEvent::StreamResetAt { id, .. } => {
                     self.session.abort(id.raw());
                     self.pending.remove(&id.raw());
                     self.streams.remove(&id.raw());
@@ -498,11 +505,37 @@ impl Entry {
         }
     }
 
+    fn resolve_outbound_stream(&mut self, stream_id: u64) -> Option<u64> {
+        if !is_server_stream_token(stream_id) {
+            return Some(stream_id);
+        }
+        if let Some(raw) = self.server_uni.get(&stream_id) {
+            return Some(*raw);
+        }
+        if self.failed_server_uni.contains(&stream_id) {
+            return None;
+        }
+        match self.connection.open_uni() {
+            Ok(id) => {
+                let raw = id.raw();
+                self.server_uni.insert(stream_id, raw);
+                Some(raw)
+            }
+            Err(_) => {
+                self.failed_server_uni.insert(stream_id);
+                None
+            }
+        }
+    }
+
     fn flush_outbound(&mut self) -> Result<(), DriveError> {
         while let Some(frame) = self.session.poll_outbound() {
+            let Some(stream_id) = self.resolve_outbound_stream(frame.stream_id) else {
+                continue;
+            };
             let pending = self
                 .pending
-                .entry(frame.stream_id)
+                .entry(stream_id)
                 .or_insert_with(|| PendingWrite {
                     data: Vec::new(),
                     fin: false,
@@ -512,7 +545,7 @@ impl Entry {
             }
             pending.data.extend_from_slice(&frame.data);
             pending.fin = frame.fin;
-            self.flush_stream(frame.stream_id)?;
+            self.flush_stream(stream_id)?;
         }
         let pending: Vec<u64> = self.pending.keys().copied().collect();
         for raw in pending {
@@ -635,11 +668,22 @@ impl Entry {
 
     fn flush_resets(&mut self) {
         while let Some(reset) = self.session.poll_reset() {
-            let id = StreamId::from_raw(reset.stream_id);
+            let stream_id = if is_server_stream_token(reset.stream_id) {
+                match self.server_uni.get(&reset.stream_id).copied() {
+                    Some(raw) => raw,
+                    None => {
+                        self.failed_server_uni.insert(reset.stream_id);
+                        continue;
+                    }
+                }
+            } else {
+                reset.stream_id
+            };
+            let id = StreamId::from_raw(stream_id);
             let _ = self.connection.reset_stream(id, reset.code);
             let _ = self.connection.stop_sending(id, reset.code);
-            self.pending.remove(&reset.stream_id);
-            self.ended.insert(reset.stream_id);
+            self.pending.remove(&stream_id);
+            self.ended.insert(stream_id);
         }
     }
 
@@ -714,6 +758,23 @@ struct ConnectionTable {
     draining: bool,
 }
 
+fn transport_parameters(idle_millis: u64, reset_stream_at: bool) -> TransportParameters {
+    TransportParameters {
+        max_idle_timeout: Some(idle_millis),
+        max_udp_payload_size: Some(1200),
+        initial_max_data: Some(16 * 1024 * 1024),
+        initial_max_stream_data_bidi_local: Some(1024 * 1024),
+        initial_max_stream_data_bidi_remote: Some(1024 * 1024),
+        initial_max_stream_data_uni: Some(1024 * 1024),
+        initial_max_streams_bidi: Some(128),
+        initial_max_streams_uni: Some(16),
+        active_connection_id_limit: Some(4),
+        max_datagram_frame_size: Some(1200),
+        reset_stream_at,
+        ..TransportParameters::default()
+    }
+}
+
 impl ConnectionTable {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -736,19 +797,8 @@ impl ConnectionTable {
         let idle_millis = u64::try_from(idle_timeout.as_millis())
             .unwrap_or(u64::MAX)
             .min(1 << 62);
-        let parameters = TransportParameters {
-            max_idle_timeout: Some(idle_millis),
-            max_udp_payload_size: Some(1200),
-            initial_max_data: Some(16 * 1024 * 1024),
-            initial_max_stream_data_bidi_local: Some(1024 * 1024),
-            initial_max_stream_data_bidi_remote: Some(1024 * 1024),
-            initial_max_stream_data_uni: Some(1024 * 1024),
-            initial_max_streams_bidi: Some(128),
-            initial_max_streams_uni: Some(16),
-            active_connection_id_limit: Some(4),
-            max_datagram_frame_size: Some(1200),
-            ..TransportParameters::default()
-        };
+        let reset_stream_at = webtransport.is_some();
+        let parameters = transport_parameters(idle_millis, reset_stream_at);
         Ok(Self {
             tls,
             parameters,
@@ -1027,5 +1077,11 @@ mod tests {
         assert!(!config.enabled());
         let validation = silent_quic::EcnValidation::new(config);
         assert_eq!(validation.state(), EcnState::Disabled);
+    }
+
+    #[test]
+    fn webtransport_enables_reset_stream_at_parameter() {
+        assert!(transport_parameters(30_000, true).reset_stream_at);
+        assert!(!transport_parameters(30_000, false).reset_stream_at);
     }
 }

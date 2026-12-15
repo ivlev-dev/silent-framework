@@ -1,6 +1,6 @@
 use crate::http3::error::{Error, Result};
 use crate::http3::frame::{Frame, FrameType};
-use crate::http3::varint::{decode_varint, encode_varint};
+use crate::http3::varint::{decode_varint, encode_varint, MAX_VARINT};
 
 pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 pub const SETTINGS_RESERVED_02: u64 = 0x02;
@@ -12,6 +12,9 @@ pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 pub const SETTINGS_H3_DATAGRAM: u64 = 0x33;
 pub const SETTINGS_WT_ENABLED: u64 = 0x20b8933b;
+pub const SETTINGS_WT_INITIAL_MAX_DATA: u64 = 0x2b61;
+pub const SETTINGS_WT_INITIAL_MAX_STREAMS_UNI: u64 = 0x2b64;
+pub const SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI: u64 = 0x2b65;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Settings {
@@ -48,6 +51,9 @@ impl Settings {
             return Err(Error::DuplicateSetting(id));
         }
         if is_boolean_setting(id) && value > 1 {
+            return Err(Error::InvalidSettingValue { id, value });
+        }
+        if is_wt_initial_limit_setting(id) && value > MAX_VARINT {
             return Err(Error::InvalidSettingValue { id, value });
         }
         self.entries.push((id, value));
@@ -112,6 +118,18 @@ impl Settings {
         self.get(SETTINGS_WT_ENABLED).map(|value| value != 0)
     }
 
+    pub fn wt_initial_max_data(&self) -> Option<u64> {
+        self.get(SETTINGS_WT_INITIAL_MAX_DATA)
+    }
+
+    pub fn wt_initial_max_streams_bidi(&self) -> Option<u64> {
+        self.get(SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI)
+    }
+
+    pub fn wt_initial_max_streams_uni(&self) -> Option<u64> {
+        self.get(SETTINGS_WT_INITIAL_MAX_STREAMS_UNI)
+    }
+
     pub fn set_qpack_max_table_capacity(&mut self, value: u64) -> Result<()> {
         self.insert(SETTINGS_QPACK_MAX_TABLE_CAPACITY, value)
     }
@@ -138,11 +156,32 @@ impl Settings {
     pub fn set_wt_enabled(&mut self, enabled: bool) -> Result<()> {
         self.insert(SETTINGS_WT_ENABLED, if enabled { 1 } else { 0 })
     }
+
+    pub fn set_wt_initial_max_data(&mut self, value: u64) -> Result<()> {
+        self.insert(SETTINGS_WT_INITIAL_MAX_DATA, value)
+    }
+
+    pub fn set_wt_initial_max_streams_bidi(&mut self, value: u64) -> Result<()> {
+        self.insert(SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI, value)
+    }
+
+    pub fn set_wt_initial_max_streams_uni(&mut self, value: u64) -> Result<()> {
+        self.insert(SETTINGS_WT_INITIAL_MAX_STREAMS_UNI, value)
+    }
 }
 
 fn is_boolean_setting(id: u64) -> bool {
     matches!(
         id,
         SETTINGS_ENABLE_CONNECT_PROTOCOL | SETTINGS_H3_DATAGRAM | SETTINGS_WT_ENABLED
+    )
+}
+
+fn is_wt_initial_limit_setting(id: u64) -> bool {
+    matches!(
+        id,
+        SETTINGS_WT_INITIAL_MAX_DATA
+            | SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI
+            | SETTINGS_WT_INITIAL_MAX_STREAMS_UNI
     )
 }

@@ -20,14 +20,14 @@
 ## 2. WebTransport
 
 - [x] **P0** Origin по умолчанию: `OriginPolicy::Deny`, разрешение только явно (`any_origin`/allow-list).
-- [ ] **P1** Interop: Chromium, `webtransport-go`, `quic-go`, WPT-сценарии; добавить прогон в `scripts/server-conformance.sh`. Сейчас есть только unit/h3-тесты и UDP echo.
-- [ ] **P1** Объявлять `reset_stream_at` в QUIC transport parameters — блокировано отсутствием кадра `RESET_STREAM_AT`: объявлять TP без поддержки кадра нельзя.
-- [ ] **P1** Полный flow control по draft-17: объявлять `SETTINGS_WT_INITIAL_MAX_*`, учитывать кредиты `WT_MAX_DATA`/`WT_MAX_STREAMS`, слать blocked-капсулы. Сейчас flow control не включается, поэтому капсулы по спецификации игнорируются; `on_control` уже доставляет их сервису.
+- [ ] **P1** Interop с внешними инструментами — реальный прогон не выполнен. Харнес добавлен (2026-12-15): `scripts/webtransport-interop.mjs` и секция WebTransport в `scripts/server-conformance.sh`, которые опционально прогоняют `webtransport-go` (`WEBTRANSPORT_GO`), `quic-go` interop (`QUIC_GO_INTEROP`), WPT (`WPT_DIR`, `WPT_BROWSER`) и Chromium через Playwright, пропускают проверку при отсутствии инструмента и фейлят CI при `SILENT_WT_STRICT=1`. Проверка Chromium упирается в доверие к локальному TLS-сертификату сервера, а не в протокол. Осталось: прогон в CI с доверенным CA и установленными `webtransport-go`/`quic-go`/WPT.
+- [x] **P1** Объявлять `reset_stream_at` в QUIC transport parameters — закрыто 2026-12-15: кадр `RESET_STREAM_AT` (0x24) реализован в `silent-quic` (`frame`, приём и `Connection::reset_stream_at`, TP `reset_stream_at` с валидацией), `silent-httpd` объявляет параметр при включённом WebTransport. Тесты: `crates/silent-quic/tests/reset_stream_at.rs`.
+- [x] **P1** Полный flow control по draft-17 — закрыто 2026-12-15: `silent_webtransport::FlowControl`/`FlowControlSettings` (`flow.rs`), `SETTINGS_WT_INITIAL_MAX_DATA`/`_STREAMS_BIDI`/`_STREAMS_UNI` объявляются в `silent-httpd` при WebTransport, кредиты `WT_MAX_DATA`/`WT_MAX_STREAMS` учитываются, отправляются `WT_DATA_BLOCKED`/`WT_STREAMS_BLOCKED`, `WT_MAX_STREAM_DATA` и `WT_STREAM_DATA_BLOCKED` трактуются как нарушение с `WT_FLOW_CONTROL_ERROR`; при несогласованном flow control капсулы игнорируются. Тесты: `crates/silent-webtransport/tests/flow_control.rs`.
 - [x] **P1** Ограничить исходящую очередь datagrams: `max_queued_datagrams` + `DropOldest`/`DropNewest` + счётчик dropped.
 - [x] **P1** Лимиты частоты: сессии/streams/datagrams в секунду (token bucket), `429`/reset/drop при превышении.
 - [x] **P1** Буферизация streams/datagrams до `2xx` с лимитами и `WT_BUFFERED_STREAM_REJECTED`.
 - [x] **P1** WebTransport CONNECT из 0-RTT отклоняется с `425 Too Early`.
-- [ ] **P1** API серверного push: серверные uni-streams, отправка datagrams из приложения, асинхронные хендлеры; сейчас только синхронные ответы `on_stream`/`on_datagram`.
+- [x] **P1** API серверного push — закрыто 2026-12-15: `WebTransportSession::{send_datagram, open_uni_stream, send_uni_stream, write_stream, send_bidi_stream, reset_stream, drain, close_session}` в `silent-httpd`, асинхронные хендлеры `WebTransportService::{on_session, on_stream_async, on_datagram_async}`, лимиты и backpressure через `WebTransportPushError` (`DatagramQueueFull`, `StreamBufferFull`, `StreamLimit`, `RateLimited`, `FlowControlBlocked`). Тесты: `crates/silent-httpd/tests/webtransport_push.rs`.
 - [ ] **P2** Интеграция в `silent-app`: `App::webtransport`/маршруты и общий `Service`-контракт.
 - [ ] **P2** Бенчмарк WebTransport: echo stream/datagram, p99, лимиты.
 

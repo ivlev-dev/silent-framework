@@ -27,6 +27,7 @@ pub use shutdown::{
     ServerStats, ServerStatsSnapshot, Shutdown, ShutdownConfig, ShutdownSignal, SignalGuard,
 };
 pub use silent_quic::EcnConfig;
+pub use silent_webtransport::FlowControlSettings;
 pub use silent_ws::{CloseFrame, Message, WsConfig};
 pub use transport::{TcpTransport, TlsStream, Transport};
 pub use websocket::{
@@ -34,8 +35,8 @@ pub use websocket::{
     DEFAULT_MAX_RESPONSE_BYTES_PER_EVENT,
 };
 pub use webtransport::{
-    OriginPolicy, StreamReset, WebTransportConfig, WebTransportEcho, WebTransportLimits,
-    WebTransportService,
+    DatagramOverflow, OriginPolicy, StreamReset, WebTransportConfig, WebTransportEcho,
+    WebTransportLimits, WebTransportPushError, WebTransportService, WebTransportSession,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

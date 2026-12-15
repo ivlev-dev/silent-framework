@@ -3,8 +3,8 @@
 use crate::error::Result;
 use crate::frame::{
     AckFrame, CryptoFrame, Direction, Frame, MaxStreamDataFrame, MaxStreamsFrame,
-    NewConnectionIdFrame, ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamFrame,
-    StreamsBlockedFrame,
+    NewConnectionIdFrame, ResetStreamAtFrame, ResetStreamFrame, StopSendingFrame,
+    StreamDataBlockedFrame, StreamFrame, StreamsBlockedFrame,
 };
 use bytes::Bytes;
 use std::collections::BTreeMap;
@@ -52,6 +52,12 @@ pub enum SentFrame {
         stream_id: u64,
         application_error_code: u64,
         final_size: u64,
+    },
+    ResetStreamAt {
+        stream_id: u64,
+        application_error_code: u64,
+        final_size: u64,
+        reliable_size: u64,
     },
     StopSending {
         stream_id: u64,
@@ -120,6 +126,17 @@ impl SentFrame {
                 stream_id: *stream_id,
                 application_error_code: *application_error_code,
                 final_size: *final_size,
+            }),
+            Self::ResetStreamAt {
+                stream_id,
+                application_error_code,
+                final_size,
+                reliable_size,
+            } => Frame::ResetStreamAt(ResetStreamAtFrame {
+                stream_id: *stream_id,
+                application_error_code: *application_error_code,
+                final_size: *final_size,
+                reliable_size: *reliable_size,
             }),
             Self::StopSending {
                 stream_id,
