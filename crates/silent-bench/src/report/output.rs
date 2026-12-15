@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 
+use crate::report::env::Environment;
 use crate::report::model::{EntryStatus, Report};
 use crate::report::stats::summarize;
 
@@ -23,6 +24,70 @@ fn count(value: Option<u64>) -> String {
 
 fn optional_text(value: &Option<String>) -> String {
     value.clone().unwrap_or_else(|| "—".to_string())
+}
+
+fn loadavg_text(value: Option<&crate::report::env::LoadAverage>) -> String {
+    value
+        .map(|load| {
+            format!(
+                "{:.2}/{:.2}/{:.2} running={}/{}",
+                load.load1, load.load5, load.load15, load.running, load.total
+            )
+        })
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+fn render_environment_markdown(environment: &Environment) -> String {
+    let mut output = String::new();
+    output.push_str("## Environment\n\n");
+    output.push_str(&format!(
+        "- generated_at_utc: {}\n",
+        environment.generated_at
+    ));
+    output.push_str(&format!(
+        "- kernel: {}\n",
+        environment.kernel.as_deref().unwrap_or("n/a")
+    ));
+    output.push_str(&format!(
+        "- rustc: {}\n",
+        environment.rustc.as_deref().unwrap_or("n/a")
+    ));
+    output.push_str(&format!(
+        "- cpu: {} ({} cpus)\n",
+        environment.cpu_model.as_deref().unwrap_or("n/a"),
+        environment
+            .cpu_count
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".to_string())
+    ));
+    let versions: Vec<String> = environment
+        .versions
+        .iter()
+        .map(|(name, version)| format!("{name} {version}"))
+        .collect();
+    output.push_str(&format!(
+        "- crate_versions: {}\n",
+        if versions.is_empty() {
+            "n/a".to_string()
+        } else {
+            versions.join(", ")
+        }
+    ));
+    output.push_str(&format!(
+        "- loadavg_start: {}\n",
+        loadavg_text(environment.loadavg_start.as_ref())
+    ));
+    output.push_str(&format!(
+        "- loadavg_end: {}\n",
+        loadavg_text(environment.loadavg_end.as_ref())
+    ));
+    output.push_str(&format!(
+        "- noise: {} ({})\n",
+        environment.noise_status.as_str(),
+        environment.noise_reason
+    ));
+    output.push('\n');
+    output
 }
 
 pub fn render_markdown(report: &Report) -> String {
@@ -63,6 +128,7 @@ pub fn render_markdown(report: &Report) -> String {
         .map(|bin| format!("{}={}", bin.name, bin.path.display()))
         .collect();
     output.push_str(&format!("- bins: {}\n\n", bins.join(", ")));
+    output.push_str(&render_environment_markdown(&report.environment));
 
     output.push_str(
         "| binary | workers | rps median | rps min | rps max | p50, µs | p99, µs | rss_peak_kb | runs |\n",
@@ -118,11 +184,11 @@ pub fn render_markdown(report: &Report) -> String {
             output.push_str("no runs\n\n");
             continue;
         }
-        output.push_str("| run | client | rps | p50, µs | p99, µs | rss_start_kb | rss_end_kb | rss_peak_kb | errors | message |\n");
-        output.push_str("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+        output.push_str("| run | client | rps | p50, µs | p99, µs | rss_start_kb | rss_end_kb | rss_peak_kb | rss_anon_start_kb | rss_anon_end_kb | rss_anon_peak_kb | errors | message |\n");
+        output.push_str("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
         for run in &entry.runs {
             output.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 run.index,
                 run.client.map(|client| client.as_str()).unwrap_or("—"),
                 rps(run.rps),
@@ -131,6 +197,9 @@ pub fn render_markdown(report: &Report) -> String {
                 count(run.rss_start_kb),
                 count(run.rss_end_kb),
                 count(run.rss_peak_kb),
+                count(run.rss_anon_start_kb),
+                count(run.rss_anon_end_kb),
+                count(run.rss_anon_peak_kb),
                 count(run.errors),
                 run.message.as_deref().unwrap_or("—")
             ));
@@ -162,6 +231,9 @@ pub fn render_json(report: &Report) -> Result<String, serde_json::Error> {
                         "rss_start_kb": run.rss_start_kb,
                         "rss_end_kb": run.rss_end_kb,
                         "rss_peak_kb": run.rss_peak_kb,
+                        "rss_anon_start_kb": run.rss_anon_start_kb,
+                        "rss_anon_end_kb": run.rss_anon_end_kb,
+                        "rss_anon_peak_kb": run.rss_anon_peak_kb,
                         "message": run.message,
                     })
                 })
@@ -179,6 +251,7 @@ pub fn render_json(report: &Report) -> Result<String, serde_json::Error> {
                     "p50_us_median": summary.p50_us_median,
                     "p99_us_median": summary.p99_us_median,
                     "rss_peak_kb": summary.rss_peak_kb,
+                    "rss_anon_peak_kb": entry.runs.iter().filter_map(|run| run.rss_anon_peak_kb).max(),
                     "successful_runs": summary.successful_runs,
                     "total_runs": summary.total_runs,
                 },
@@ -215,8 +288,33 @@ pub fn render_json(report: &Report) -> Result<String, serde_json::Error> {
             "pin_client": report.config.pin_client,
             "threads": report.config.threads,
             "dry_run": report.config.dry_run,
+            "env_only": report.config.env_only,
         },
         "taskset": report.taskset.as_ref().map(|path| path.display().to_string()),
+        "environment": {
+            "generated_at_utc": report.environment.generated_at,
+            "kernel": report.environment.kernel,
+            "rustc": report.environment.rustc,
+            "cpu_model": report.environment.cpu_model,
+            "cpu_count": report.environment.cpu_count,
+            "versions": report.environment.versions,
+            "loadavg_start": report.environment.loadavg_start.as_ref().map(|load| json!({
+                "load1": load.load1,
+                "load5": load.load5,
+                "load15": load.load15,
+                "running": load.running,
+                "total": load.total,
+            })),
+            "loadavg_end": report.environment.loadavg_end.as_ref().map(|load| json!({
+                "load1": load.load1,
+                "load5": load.load5,
+                "load15": load.load15,
+                "running": load.running,
+                "total": load.total,
+            })),
+            "noise_status": report.environment.noise_status.as_str(),
+            "noise_reason": report.environment.noise_reason,
+        },
         "warnings": report.warnings,
         "entries": entries,
     });

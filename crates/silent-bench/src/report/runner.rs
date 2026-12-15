@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::report::client::{self, ClientContext, Endpoint};
+use crate::report::env::Environment;
 use crate::report::model::{BenchConfig, ClientKind, ClientMode, EntryReport, Report, RunSample};
 use crate::report::output::{render_json, render_markdown};
 use crate::report::process::{
-    find_in_path, is_executable, read_rss_kb, ServerProcess, StartOptions,
+    find_in_path, is_executable, read_rss_anon_kb, read_rss_kb, ServerProcess, StartOptions,
 };
 
 pub const REPORT_MARKDOWN: &str = "report.md";
@@ -87,6 +88,7 @@ fn resolve_mode(
 pub fn run(config: &BenchConfig) -> Result<Report, String> {
     let started = Instant::now();
     let mut warnings = Vec::new();
+    let mut environment = Environment::capture();
     fs::create_dir_all(&config.out_dir).map_err(|error| {
         format!(
             "cannot create output directory {}: {error}",
@@ -131,25 +133,31 @@ pub fn run(config: &BenchConfig) -> Result<Report, String> {
         }
     }
 
-    let mut entries: Vec<EntryReport> = config
-        .bins
-        .iter()
-        .map(|bin| {
-            let setup_error = if is_executable(&bin.path) {
-                None
-            } else {
-                Some(format!("{} is not an executable file", bin.path.display()))
-            };
-            EntryReport::new(
-                bin.name.clone(),
-                bin.path.clone(),
-                config.workers,
-                setup_error,
-            )
-        })
-        .collect();
+    let mut entries: Vec<EntryReport> = if config.env_only {
+        Vec::new()
+    } else {
+        config
+            .bins
+            .iter()
+            .map(|bin| {
+                let setup_error = if is_executable(&bin.path) {
+                    None
+                } else {
+                    Some(format!("{} is not an executable file", bin.path.display()))
+                };
+                EntryReport::new(
+                    bin.name.clone(),
+                    bin.path.clone(),
+                    config.workers,
+                    setup_error,
+                )
+            })
+            .collect()
+    };
 
-    if config.dry_run {
+    if config.env_only {
+        warnings.push("env-only mode: servers were not started".to_string());
+    } else if config.dry_run {
         for entry in &mut entries {
             if entry.setup_error.is_some() {
                 continue;
@@ -168,7 +176,11 @@ pub fn run(config: &BenchConfig) -> Result<Report, String> {
     }
 
     for entry in &mut entries {
-        entry.finalize(config.dry_run);
+        entry.finalize(config.dry_run || config.env_only);
+    }
+    environment.finish();
+    if environment.is_noisy() {
+        warnings.push(format!("noisy environment: {}", environment.noise_reason));
     }
 
     let report = Report {
@@ -178,6 +190,7 @@ pub fn run(config: &BenchConfig) -> Result<Report, String> {
         client: runner.mode,
         taskset: runner.taskset.clone(),
         warnings,
+        environment,
         entries,
     };
 
@@ -235,6 +248,7 @@ impl Runner<'_> {
                 let stop_warning = server.terminate();
                 let mut sample = RunSample::failed(run_index, message);
                 sample.rss_peak_kb = server.rss_peak_kb();
+                sample.rss_anon_peak_kb = server.rss_anon_peak_kb();
                 entry.runs.push(sample);
                 if let Some(warning) = stop_warning {
                     warnings.push(format!("{}: {warning}", entry.name));
@@ -245,6 +259,7 @@ impl Runner<'_> {
 
         let mut sample = RunSample::new(run_index);
         sample.rss_start_kb = server.rss_start_kb();
+        sample.rss_anon_start_kb = server.rss_anon_start_kb();
 
         if let Some(mode) = self.mode {
             let context = ClientContext {
@@ -282,10 +297,12 @@ impl Runner<'_> {
         }
 
         sample.rss_end_kb = read_rss_kb(server.pid());
+        sample.rss_anon_end_kb = read_rss_anon_kb(server.pid());
         if let Some(warning) = server.terminate() {
             warnings.push(format!("{} run {run_index}: {warning}", entry.name));
         }
         sample.rss_peak_kb = server.rss_peak_kb();
+        sample.rss_anon_peak_kb = server.rss_anon_peak_kb();
         entry.runs.push(sample);
     }
 }

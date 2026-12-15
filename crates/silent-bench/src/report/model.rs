@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::report::env::Environment;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinSpec {
     pub name: String,
@@ -66,6 +68,7 @@ pub struct BenchConfig {
     pub startup_timeout: Duration,
     pub loadgen: Option<PathBuf>,
     pub dry_run: bool,
+    pub env_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +84,9 @@ pub struct RunSample {
     pub rss_start_kb: Option<u64>,
     pub rss_end_kb: Option<u64>,
     pub rss_peak_kb: Option<u64>,
+    pub rss_anon_start_kb: Option<u64>,
+    pub rss_anon_end_kb: Option<u64>,
+    pub rss_anon_peak_kb: Option<u64>,
     pub message: Option<String>,
 }
 
@@ -98,6 +104,9 @@ impl RunSample {
             rss_start_kb: None,
             rss_end_kb: None,
             rss_peak_kb: None,
+            rss_anon_start_kb: None,
+            rss_anon_end_kb: None,
+            rss_anon_peak_kb: None,
             message: None,
         }
     }
@@ -189,5 +198,6 @@ pub struct Report {
     pub client: Option<ClientMode>,
     pub taskset: Option<PathBuf>,
     pub warnings: Vec<String>,
+    pub environment: Environment,
     pub entries: Vec<EntryReport>,
 }

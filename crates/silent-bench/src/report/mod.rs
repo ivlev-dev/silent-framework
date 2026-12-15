@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod client;
+pub mod env;
 pub mod model;
 pub mod output;
 pub mod parse;

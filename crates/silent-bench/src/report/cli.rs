@@ -26,6 +26,7 @@ Options:
   --timeout <SECS>        сколько ждать строку `listening on` (default 10)
   --out <DIR>             каталог отчёта (default target/bench-<unix>)
   --dry-run               только старт/стоп серверов, без нагрузки
+  --env-only              только окружение и версии, без запуска серверов
   -h, --help              показать эту справку
 ";
 
@@ -111,6 +112,7 @@ pub fn parse_args(raw: &[String]) -> Result<ParseAction, String> {
     let mut loadgen: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut dry_run = false;
+    let mut env_only = false;
 
     let mut index = 0;
     while index < raw.len() {
@@ -128,7 +130,7 @@ pub fn parse_args(raw: &[String]) -> Result<ParseAction, String> {
             None => (stripped, None),
         };
 
-        if name == "dry-run" || name == "help" {
+        if name == "dry-run" || name == "env-only" || name == "help" {
             match inline.as_deref() {
                 None | Some("true") => {}
                 Some(_) => return Err(format!("--{name} does not take a value")),
@@ -136,7 +138,11 @@ pub fn parse_args(raw: &[String]) -> Result<ParseAction, String> {
             if name == "help" {
                 return Ok(ParseAction::Help);
             }
-            dry_run = true;
+            if name == "env-only" {
+                env_only = true;
+            } else {
+                dry_run = true;
+            }
             index += 1;
             continue;
         }
@@ -198,7 +204,7 @@ pub fn parse_args(raw: &[String]) -> Result<ParseAction, String> {
         index += 1;
     }
 
-    if bins.is_empty() {
+    if bins.is_empty() && !env_only {
         return Err("at least one --bin name=path is required".to_string());
     }
 
@@ -227,5 +233,6 @@ pub fn parse_args(raw: &[String]) -> Result<ParseAction, String> {
         startup_timeout,
         loadgen,
         dry_run,
+        env_only,
     })))
 }

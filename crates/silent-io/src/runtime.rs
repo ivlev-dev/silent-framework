@@ -168,6 +168,13 @@ impl Runtime {
         self.core.spawn(future)
     }
 
+    pub fn spawn_detached<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        self.core.spawn_detached(future);
+    }
+
     pub fn id(&self) -> u64 {
         self.core.id()
     }
@@ -193,6 +200,16 @@ where
     match with_current(|core| core.spawn(future)) {
         Some(handle) => handle,
         None => JoinHandle::cancelled(),
+    }
+}
+
+pub fn spawn_detached<F>(future: F)
+where
+    F: Future<Output = ()> + 'static,
+{
+    if let Some(core) = CURRENT.with(Cell::get) {
+        // SAFETY: the pointer is installed by EnterGuard and stays valid for the callback.
+        unsafe { core.as_ref() }.spawn_detached(future);
     }
 }
 
@@ -298,11 +315,16 @@ struct TaskEntry {
 
 type PollTask = (Pin<Box<dyn Future<Output = ()>>>, Waker);
 
+const FRONT_WAKE_LIMIT: u32 = 8;
+const STARVATION_INTERVAL: u32 = 8;
+
 struct Scheduler {
     tasks: Slab<TaskEntry>,
     ready: VecDeque<u64>,
     generation: u32,
     wake: Arc<WakeQueue>,
+    front_wakes: u32,
+    dequeues: u32,
 }
 
 impl Scheduler {
@@ -312,6 +334,8 @@ impl Scheduler {
             ready: VecDeque::new(),
             generation: 0,
             wake,
+            front_wakes: 0,
+            dequeues: 0,
         }
     }
 
@@ -333,16 +357,6 @@ impl Scheduler {
         key
     }
 
-    fn take_for_poll(&mut self, index: usize, generation: u32) -> Option<PollTask> {
-        let entry = self.tasks.get_mut(index)?;
-        if entry.generation != generation {
-            return None;
-        }
-        let future = entry.future.take()?;
-        let waker = entry.waker.take()?;
-        Some((future, waker))
-    }
-
     fn put(&mut self, index: usize, future: Pin<Box<dyn Future<Output = ()>>>, waker: Waker) {
         if let Some(entry) = self.tasks.get_mut(index) {
             entry.future = Some(future);
@@ -353,20 +367,37 @@ impl Scheduler {
     fn push_ready(&mut self, key: u64) {
         let index = (key & 0xffff_ffff) as usize;
         let generation = (key >> 32) as u32;
-        {
-            let Some(entry) = self.tasks.get_mut(index) else {
-                return;
-            };
-            if entry.generation != generation || entry.queued {
-                return;
-            }
-            entry.queued = true;
+        let Some(entry) = self.tasks.get_mut(index) else {
+            return;
+        };
+        if entry.generation != generation || entry.queued {
+            return;
         }
-        self.ready.push_back(key);
+        entry.queued = true;
+        if self.front_wakes < FRONT_WAKE_LIMIT {
+            self.front_wakes += 1;
+            self.ready.push_front(key);
+        } else {
+            self.front_wakes = 0;
+            self.ready.push_back(key);
+        }
     }
 
-    fn pop_ready(&mut self) -> Option<u64> {
-        while let Some(key) = self.ready.pop_front() {
+    fn next_ready(&mut self) -> Option<u64> {
+        if self.ready.is_empty() {
+            return None;
+        }
+        self.dequeues = self.dequeues.wrapping_add(1);
+        if self.dequeues >= STARVATION_INTERVAL {
+            self.dequeues = 0;
+            self.ready.pop_back()
+        } else {
+            self.ready.pop_front()
+        }
+    }
+
+    fn take_ready(&mut self) -> Option<(u64, PollTask)> {
+        while let Some(key) = self.next_ready() {
             let index = (key & 0xffff_ffff) as usize;
             let generation = (key >> 32) as u32;
             let Some(entry) = self.tasks.get_mut(index) else {
@@ -376,7 +407,14 @@ impl Scheduler {
                 continue;
             }
             entry.queued = false;
-            return Some(key);
+            let Some(future) = entry.future.take() else {
+                continue;
+            };
+            let Some(waker) = entry.waker.take() else {
+                entry.future = Some(future);
+                continue;
+            };
+            return Some((key, (future, waker)));
         }
         None
     }
@@ -555,6 +593,13 @@ impl Core {
         JoinHandle { state }
     }
 
+    fn spawn_detached<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        self.sched.borrow_mut().spawn(Box::pin(future));
+    }
+
     fn wake_task(&self, key: u64) {
         self.sched.borrow_mut().push_ready(key);
     }
@@ -617,34 +662,25 @@ impl Core {
 
     fn run_tasks(&self) {
         loop {
-            let Some(key) = self.sched.borrow_mut().pop_ready() else {
+            let Some((key, (mut future, waker))) = self.sched.borrow_mut().take_ready() else {
                 return;
             };
-            self.poll_task(key);
-        }
-    }
-
-    fn poll_task(&self, key: u64) {
-        let index = (key & 0xffff_ffff) as usize;
-        let generation = (key >> 32) as u32;
-        let Some((mut future, waker)) = self.sched.borrow_mut().take_for_poll(index, generation)
-        else {
-            return;
-        };
-        let mut context = Context::from_waker(&waker);
-        let done = {
-            let _task = waker::TaskTagGuard::enter(TaskTag {
-                runtime: self.id,
-                key,
-            });
-            future.as_mut().poll(&mut context).is_ready()
-        };
-        if done {
-            self.sched.borrow_mut().remove(index);
-            drop(future);
-            drop(waker);
-        } else {
-            self.sched.borrow_mut().put(index, future, waker);
+            let index = (key & 0xffff_ffff) as usize;
+            let mut context = Context::from_waker(&waker);
+            let done = {
+                let _task = waker::TaskTagGuard::enter(TaskTag {
+                    runtime: self.id,
+                    key,
+                });
+                future.as_mut().poll(&mut context).is_ready()
+            };
+            if done {
+                self.sched.borrow_mut().remove(index);
+                drop(future);
+                drop(waker);
+            } else {
+                self.sched.borrow_mut().put(index, future, waker);
+            }
         }
     }
 }
@@ -684,5 +720,63 @@ impl<'a> EnterGuard<'a> {
 impl Drop for EnterGuard<'_> {
     fn drop(&mut self) {
         CURRENT.with(|current| current.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scheduler() -> Scheduler {
+        Scheduler::new(WakeQueue::new().expect("wake queue"))
+    }
+
+    fn index(key: u64) -> usize {
+        (key & 0xffff_ffff) as usize
+    }
+
+    fn park_all(scheduler: &mut Scheduler, count: usize) -> Vec<u64> {
+        let keys: Vec<u64> = (0..count)
+            .map(|_| scheduler.spawn(Box::pin(async {})))
+            .collect();
+        for _ in 0..count {
+            let (key, (future, waker)) = scheduler.take_ready().expect("spawned task");
+            scheduler.put(index(key), future, waker);
+        }
+        assert!(scheduler.take_ready().is_none());
+        keys
+    }
+
+    #[test]
+    fn wake_moves_task_ahead_of_fifo_backlog() {
+        let mut scheduler = scheduler();
+        let keys = park_all(&mut scheduler, 3);
+        scheduler.push_ready(keys[0]);
+        scheduler.push_ready(keys[1]);
+        let (first, _) = scheduler.take_ready().expect("first task");
+        let (second, _) = scheduler.take_ready().expect("second task");
+        assert_eq!(first, keys[1]);
+        assert_eq!(second, keys[0]);
+    }
+
+    #[test]
+    fn repeated_wakes_do_not_starve_older_task() {
+        let mut scheduler = scheduler();
+        let keys = park_all(&mut scheduler, 12);
+        let target = keys[0];
+        for key in &keys {
+            scheduler.push_ready(*key);
+        }
+        let mut steps = 0usize;
+        loop {
+            let (key, (future, waker)) = scheduler.take_ready().expect("ready task");
+            steps += 1;
+            if key == target {
+                break;
+            }
+            scheduler.put(index(key), future, waker);
+            scheduler.push_ready(key);
+            assert!(steps < 128, "целевая задача не была запланирована");
+        }
     }
 }

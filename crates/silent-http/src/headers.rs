@@ -46,12 +46,31 @@ fn special_bit(name: &[u8]) -> u8 {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Headers {
     entries: smallvec::SmallVec<[Entry; 4]>,
     total_bytes: usize,
     special: u8,
     connection: u8,
+}
+
+impl Clone for Headers {
+    #[inline]
+    fn clone(&self) -> Self {
+        let mut entries = smallvec::SmallVec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            entries.push(Entry {
+                name: entry.name.clone(),
+                value: entry.value.clone(),
+            });
+        }
+        Self {
+            entries,
+            total_bytes: self.total_bytes,
+            special: self.special,
+            connection: self.connection,
+        }
+    }
 }
 
 impl Headers {
@@ -150,29 +169,8 @@ impl Headers {
     }
 
     #[inline]
-    pub(crate) fn has_connection_token(&self, token: &[u8]) -> bool {
-        if self.special & SPECIAL_CONNECTION == 0 {
-            return false;
-        }
-        if token.eq_ignore_ascii_case(b"close") {
-            return self.connection & CONNECTION_CLOSE != 0;
-        }
-        if token.eq_ignore_ascii_case(b"keep-alive") {
-            return self.connection & CONNECTION_KEEP_ALIVE != 0;
-        }
-        if token.eq_ignore_ascii_case(b"upgrade") {
-            return self.connection & CONNECTION_UPGRADE != 0;
-        }
-        self.entries
-            .iter()
-            .filter(|entry| entry.name.as_bytes().eq_ignore_ascii_case(b"connection"))
-            .any(|entry| {
-                entry
-                    .value
-                    .as_bytes()
-                    .split(|&byte| byte == b',')
-                    .any(|part| trim_ows(part).eq_ignore_ascii_case(token))
-            })
+    pub(crate) fn has_connection_keep_alive(&self) -> bool {
+        self.special & SPECIAL_CONNECTION != 0 && self.connection & CONNECTION_KEEP_ALIVE != 0
     }
 
     #[inline]

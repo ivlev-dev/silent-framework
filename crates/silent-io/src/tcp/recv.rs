@@ -50,7 +50,7 @@ impl RecvSlot {
             state: RefCell::new(RecvState {
                 op: None,
                 runtime: None,
-                queue: VecDeque::with_capacity(MAX_QUEUED_CHUNKS),
+                queue: VecDeque::new(),
                 spilled_bytes: 0,
                 waiter: WakeTarget::idle(),
                 eof: false,
@@ -67,6 +67,23 @@ impl RecvSlot {
 
     pub(crate) fn pool(&self) -> &Rc<BufferPool> {
         &self.pool
+    }
+
+    pub(crate) fn has_buffered(&self) -> bool {
+        let state = self.state.borrow();
+        !state.queue.is_empty() || state.eof || state.closed || state.error.is_some()
+    }
+
+    pub(crate) fn try_read_buf_limited<B: BufMut>(
+        slot: &Rc<Self>,
+        buffer: &mut B,
+        limit: usize,
+    ) -> Option<Result<usize>> {
+        let mut context = Context::from_waker(Waker::noop());
+        match Self::poll_read_buf_limited(slot, &mut context, buffer, limit) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => None,
+        }
     }
 
     pub(crate) fn wants_arm(&self) -> bool {

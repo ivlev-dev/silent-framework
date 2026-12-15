@@ -9,7 +9,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use silent_bench::config::Endpoint;
+use silent_bench::config::ServerConfig;
 use tokio::net::TcpListener;
 
 async fn handle(_request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -24,12 +24,11 @@ async fn handle(_request: Request<Incoming>) -> Result<Response<Full<Bytes>>, In
     Ok(response)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let endpoint = Endpoint::from_env(0)?;
-    let listener = TcpListener::bind(endpoint.socket_addr()).await?;
+async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind(config.endpoint.socket_addr()).await?;
     let local = listener.local_addr()?;
     println!("listening on {local}");
+    println!("workers={}", config.workers);
     loop {
         let (stream, _peer) = listener.accept().await?;
         stream.set_nodelay(true)?;
@@ -43,4 +42,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         });
     }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let config = ServerConfig::from_env(0)?;
+    let workers = config.workers;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?;
+    runtime.block_on(serve(config))
 }

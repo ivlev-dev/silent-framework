@@ -80,6 +80,7 @@ fn sample(index: usize, rps: f64, p50: f64, p99: f64, rss: u64) -> RunSample {
     sample.p50_us = Some(p50);
     sample.p99_us = Some(p99);
     sample.rss_peak_kb = Some(rss);
+    sample.rss_anon_peak_kb = Some(rss / 2);
     sample
 }
 
@@ -104,6 +105,7 @@ fn sample_config(out_dir: PathBuf) -> BenchConfig {
         startup_timeout: Duration::from_secs(10),
         loadgen: None,
         dry_run: false,
+        env_only: false,
     }
 }
 
@@ -224,6 +226,7 @@ fn renders_markdown_and_json() {
         client: Some(silent_bench::report::model::ClientMode::Wrk),
         taskset: None,
         warnings: vec!["test warning".to_string()],
+        environment: silent_bench::report::env::Environment::default(),
         entries: vec![entry],
     };
 
@@ -244,6 +247,30 @@ fn renders_markdown_and_json() {
         value["entries"][0]["runs"].as_array().map(Vec::len),
         Some(3)
     );
+    assert!(value["environment"].is_object());
+    assert!(markdown.contains("## Environment"));
+    fs::remove_dir_all(directory).expect("temp directory must be removed");
+}
+
+#[test]
+fn env_only_writes_report_without_bins() {
+    let directory = work_dir("env-only");
+    let out_dir = directory.join("out");
+    let status = Command::new(env!("CARGO_BIN_EXE_bench-report"))
+        .arg("--env-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .status()
+        .expect("bench-report must start");
+    assert!(status.success(), "env-only run must succeed");
+    let json = fs::read_to_string(out_dir.join("report.json")).expect("report.json must exist");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("JSON must parse");
+    assert_eq!(value["config"]["env_only"], true);
+    assert!(value["environment"]["generated_at_utc"].is_string());
+    assert!(value["environment"]["cpu_count"].as_u64().unwrap_or(0) > 0);
+    assert!(value["environment"]["noise_status"].is_string());
+    let markdown = fs::read_to_string(out_dir.join("report.md")).expect("report.md must exist");
+    assert!(markdown.contains("## Environment"));
     fs::remove_dir_all(directory).expect("temp directory must be removed");
 }
 

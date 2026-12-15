@@ -5,6 +5,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use bytes::Bytes;
+use silent_http::StatusCode;
 use silent_httpd::{HttpServer, Request, Response, Service};
 use silent_io::Runtime;
 
@@ -15,6 +17,8 @@ impl Service for TestService {
         match request.path() {
             b"/" => Response::text("hello"),
             b"/echo" => Response::text(request.body),
+            b"/medium" => Response::new(StatusCode::OK, Bytes::from(vec![b'm'; 4096])),
+            b"/large" => Response::new(StatusCode::OK, Bytes::from(vec![b'l'; 128 * 1024])),
             _ => Response::not_found(),
         }
     }
@@ -166,6 +170,28 @@ fn pipelined_responses_keep_order_and_complete() {
             assert_eq!(body, b"not found");
         }
     }
+    let (status, _, body) = client.response(true);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello");
+}
+
+#[test]
+fn pipelined_fixed_responses_mix_small_and_large_bodies() {
+    let address = start_server();
+    let mut client = Client::connect(address);
+    client.send(
+        b"GET /medium HTTP/1.1\r\nHost: test\r\n\r\n\
+          GET /large HTTP/1.1\r\nHost: test\r\n\r\n\
+          GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    );
+    let (status, headers, body) = client.response(true);
+    assert_eq!(status, 200);
+    assert_eq!(headers.get("content-length").unwrap(), "4096");
+    assert!(body.iter().all(|&byte| byte == b'm'));
+    let (status, headers, body) = client.response(true);
+    assert_eq!(status, 200);
+    assert_eq!(headers.get("content-length").unwrap(), "131072");
+    assert!(body.iter().all(|&byte| byte == b'l'));
     let (status, _, body) = client.response(true);
     assert_eq!(status, 200);
     assert_eq!(body, b"hello");

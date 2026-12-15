@@ -46,10 +46,12 @@ pub(crate) fn is_token(value: &[u8]) -> bool {
     !value.is_empty() && value.iter().copied().all(is_token_byte)
 }
 
+#[inline]
 pub(crate) fn is_ows(byte: u8) -> bool {
     byte == b' ' || byte == b'\t'
 }
 
+#[inline]
 pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8] {
     let mut start = 0;
     let mut end = bytes.len();
@@ -142,7 +144,12 @@ pub(crate) fn parse_decimal_u64(bytes: &[u8]) -> Option<u64> {
     Some(value)
 }
 
+#[inline]
 pub(crate) fn push_u64_dec(out: &mut BytesMut, value: u64) {
+    if value < 10 {
+        out.extend_from_slice(&[b'0' + value as u8]);
+        return;
+    }
     let mut buffer = [0u8; 20];
     let mut index = buffer.len();
     let mut remaining = value;
@@ -177,6 +184,7 @@ pub(crate) fn push_u64_hex(out: &mut BytesMut, value: u64) {
     out.extend_from_slice(&buffer[index..]);
 }
 
+#[inline]
 pub(crate) fn push_status_code(out: &mut BytesMut, code: u16) {
     let hundreds = (code / 100) % 10;
     let tens = (code / 10) % 10;

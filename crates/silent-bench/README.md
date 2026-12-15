@@ -37,10 +37,10 @@ Hyper добавляет заголовок `date`; на семантику от
 | `CONNECTIONS` | `--connections` | `16` у loadgen | Число keep-alive соединений |
 | `REQUESTS` | `--requests` | `100000` у loadgen | Число измеряемых запросов |
 | `WARMUP` | `--warmup` | `1000` у loadgen | Число прогревочных запросов |
-| `WORKERS` | `--workers` | `1` | Число worker-потоков `silent_httpd`; остальные серверы игнорируют |
+| `WORKERS` | `--workers` | `1` | Число worker-потоков `silent_httpd` и `worker_threads` у `hyper_tokio`; остальные серверы одноточночные |
 | `DURATION` | `--duration` | нет у loadgen | Длительность замера в секундах; у loadgen заменяет `REQUESTS` |
 
-Серверы принимают тот же набор флагов, но `CONNECTIONS`, `REQUESTS` и `WARMUP` относятся только к `loadgen` и игнорируются. `WORKERS` учитывает только `silent_httpd`.
+Серверы принимают тот же набор флагов, но `CONNECTIONS`, `REQUESTS` и `WARMUP` относятся только к `loadgen` и игнорируются. `WORKERS` учитывают `silent_httpd` и `hyper_tokio` (как `Builder::worker_threads` у tokio).
 
 Сервер печатает фактический адрес в stdout:
 
@@ -138,7 +138,20 @@ cargo build --release -p silent-bench --bins
 | glommio_server | 1 | 116218 | 107672 | 124764 | 130.0 | 978.5 | 13800 | 2/2 |
 ```
 
-`report.json` содержит `config`, `warnings`, `entries[].runs[]` (включая `rss_start_kb`, `rss_end_kb`, `rss_peak_kb`) и `entries[].summary` с `rps_median/min/max`, `p50_us_median`, `p99_us_median`, `rss_peak_kb`, `successful_runs`, `total_runs`. Ошибки старта или нагрузки попадают в `message` и `## Notes` отчёта, а не роняют весь запуск; при этом сам процесс завершится с ненулевым кодом, если хотя бы один сервер упал или часть прогонов не удалась. Логи серверов и сырой вывод клиента сохраняются рядом с отчётом.
+`report.json` содержит `config`, `environment`, `warnings`, `entries[].runs[]` (включая `rss_start_kb`, `rss_end_kb`, `rss_peak_kb` и `rss_anon_start_kb`, `rss_anon_end_kb`, `rss_anon_peak_kb` из `/proc/<pid>/status`) и `entries[].summary` с `rps_median/min/max`, `p50_us_median`, `p99_us_median`, `rss_peak_kb`, `rss_anon_peak_kb`, `successful_runs`, `total_runs`. `environment` фиксирует время UTC, kernel (`/proc/sys/kernel/osrelease`), `rustc --version`, модель и число CPU (`/proc/cpuinfo`), версии hyper/hyper-util/tokio/monoio/glommio/silent-* из `Cargo.lock`, loadavg на старте и в конце и классификацию `noise_status` (`isolated`/`noisy`/`unknown`: max load1 ≤ 0.25 × cpu_count, но не меньше 1.0). Ошибки старта или нагрузки попадают в `message` и `## Notes` отчёта, а не роняют весь запуск; при этом сам процесс завершится с ненулевым кодом, если хотя бы один сервер упал или часть прогонов не удалась. Логи серверов и сырой вывод клиента сохраняются рядом с отчётом.
+
+Отчёт с метаданными окружения без запуска серверов (для CI/аудита окружения):
+
+```bash
+./target/release/bench-report --env-only --out target/bench-env
+```
+
+Обёртка для CI и локальных smoke-прогонов (`MODE=smoke|dry-run|env-only`, `BINS`, `RUNS`, `DURATION`, `CONNECTIONS`, `OUT_DIR`):
+
+```bash
+MODE=smoke BINS="hyper_tokio" RUNS=1 DURATION=1 CONNECTIONS=8 CLIENT=loadgen \
+  ./scripts/bench-report.sh
+```
 
 Проверка парсеров, статистики, форматов и жизненного цикла процессов:
 
@@ -197,7 +210,8 @@ CONNECTIONS=8 REQUESTS=200000 WARMUP=2000 RUNS=3 PIN_CPU=2 \
 - Упрощённые HTTP-серверы не поддерживают chunked body, `Expect: 100-continue`, TLS и лимиты на размер тела. Они рассчитаны на GET без тела.
 - `loadgen` использует блокирующие потоки: одно соединение — один поток, запросы внутри соединения строго последовательные. Для насыщения нужного числа соединений может потребоваться больше потоков, чем ядер.
 - Loopback упирается в CPU и копирование памяти задолго до сети, поэтому абсолютные RPS не переносятся на реальные сетевые условия.
-- `VmRSS` включает общие страницы, thread stacks и page cache, который процесс успел коснуться; для сравнения аллокаторов нужен дополнительный анализ `smaps_rollup`.
+- `VmRSS` включает общие страницы, thread stacks и page cache, который процесс успел коснуться; `RssAnon` отражает только приватные анонимные страницы. На динамически слинкованном glibc-бинарнике `RssFile` (libc, ld, сам бинарник) занимает ~3 МБ у обоих серверов, поэтому порог RSS ≤ 0.5× по `VmRSS` сравним с общей памятью динамического линкера; анализируйте в паре с `rss_anon_peak_kb` (см. `docs/performance-m10.md`).
+- `bench-report` снимает `VmRSS`/`RssAnon` сэмплером каждые 50 мс, поэтому пик короче 50 мс может не попасть в отчёт; для точного пика смотрите `VmHWM`/`RssAnon` в `/proc/<pid>/status`.
 - `SO_REUSEPORT` распределяет соединения по хешу четвёрки адресов и портов, а не по нагрузке. При малом числе долгоживущих keep-alive соединений (`CONNECTIONS < WORKERS`) часть worker'ов может простаивать; для равномерной загрузки нужно заметно больше соединений, чем worker'ов.
 - При `WORKERS > 1` не используйте `PIN_CPU` для сервера: `taskset` прижмёт все worker-потоки к одному ядру и обесценит замер масштабирования.
 - `bench-report` использует `wrk`, если он установлен; иначе — встроенный `loadgen`. Это разные клиенты с разной моделью соединений и разным числом потоков, поэтому сравнивайте только отчёты, снятые одним клиентом. У `wrk` латентность считается по гистограмме самих потоков нагрузки, у `loadgen` — от записи запроса до полного чтения ответа.

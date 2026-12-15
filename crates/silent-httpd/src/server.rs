@@ -444,17 +444,50 @@ where
         let worker_shutdown = shutdown.clone();
         let worker_config = config.clone();
         let worker_stats = stats.clone();
-        silent_io::spawn(async move {
+        silent_io::spawn_detached(async move {
             let mut guard = ConnectionGuard::new(worker_stats);
-            let result = handle_connection(
-                stream,
-                tls,
-                service,
-                limits,
-                worker_shutdown.as_ref(),
-                &worker_config,
-            )
-            .await;
+            let result = match tls {
+                Some(acceptor) => {
+                    handle_tls_connection(
+                        stream,
+                        acceptor,
+                        &service,
+                        limits,
+                        worker_shutdown.as_ref(),
+                        &worker_config,
+                    )
+                    .await
+                }
+                None => {
+                    let mut transport = TcpTransport::new(stream);
+                    let served = match worker_shutdown.as_ref() {
+                        Some(shutdown) => {
+                            crate::http1::serve_draining(
+                                &mut transport,
+                                service.as_ref(),
+                                limits,
+                                shutdown,
+                                &worker_config,
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::http1::serve_inner(
+                                &mut transport,
+                                service.as_ref(),
+                                limits,
+                                None,
+                                &worker_config,
+                            )
+                            .await
+                        }
+                    };
+                    match served {
+                        Ok(()) => transport.shutdown().await,
+                        Err(error) => Err(error),
+                    }
+                }
+            };
             guard.finish(result.is_ok());
         });
     }
@@ -584,49 +617,4 @@ where
         },
     }
     transport.shutdown().await
-}
-
-async fn handle_connection<S>(
-    stream: TcpStream,
-    tls: Option<TlsAcceptor>,
-    service: Arc<S>,
-    limits: Limits,
-    shutdown: Option<&Shutdown>,
-    config: &ShutdownConfig,
-) -> std::io::Result<()>
-where
-    S: Service,
-{
-    match tls {
-        Some(acceptor) => {
-            Box::pin(handle_tls_connection(
-                stream, acceptor, &service, limits, shutdown, config,
-            ))
-            .await
-        }
-        None => {
-            let mut transport = TcpTransport::new(stream);
-            match shutdown {
-                Some(shutdown) => {
-                    Box::pin(crate::http1::serve_draining(
-                        &mut transport,
-                        service.as_ref(),
-                        limits,
-                        shutdown,
-                        config,
-                    ))
-                    .await?
-                }
-                None => {
-                    Box::pin(crate::http1::serve(
-                        &mut transport,
-                        service.as_ref(),
-                        limits,
-                    ))
-                    .await?
-                }
-            }
-            transport.shutdown().await
-        }
-    }
 }

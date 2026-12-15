@@ -358,7 +358,7 @@ fn header_value_inline_boundary_preserves_behavior() {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    for length in [0usize, 1, 22, 23, 24, 48] {
+    for length in [0usize, 1, 22, 23, 24, 31, 32, 48] {
         let raw: String = std::iter::repeat_n('v', length).collect();
         let parsed = HeaderValue::parse(raw.as_bytes()).unwrap();
         let statik = HeaderValue::from_static(Box::leak(raw.clone().into_boxed_str())).unwrap();

@@ -38,7 +38,7 @@ pub(crate) async fn serve_draining<T: Transport, S: Service>(
     serve_inner(transport, service, limits, Some(shutdown), config).await
 }
 
-async fn serve_inner<T: Transport, S: Service>(
+pub(crate) async fn serve_inner<T: Transport, S: Service>(
     transport: &mut T,
     service: &S,
     limits: silent_http::Limits,
@@ -47,12 +47,13 @@ async fn serve_inner<T: Transport, S: Service>(
 ) -> io::Result<()> {
     let mut decoder = RequestDecoder::with_limits(limits);
     let mut encoder = ResponseEncoder::new(RequestContext::new(Method::Get, Version::Http11));
-    let mut output: Vec<Bytes> = Vec::with_capacity(4);
+    let mut output: Vec<Bytes> = Vec::new();
     let mut pending_head: Option<RequestHead> = None;
     let mut pending_body = Vec::new();
     let mut continue_sent = false;
     let mut drain_deadline: Option<Instant> = None;
-    let mut progress = decoder.poll().map_err(io::Error::other)?;
+    let mut progress = Progress::default();
+    decoder.poll_into(&mut progress).map_err(io::Error::other)?;
 
     loop {
         if let Some(shutdown) = shutdown {
@@ -107,8 +108,10 @@ async fn serve_inner<T: Transport, S: Service>(
             pending_head = Some(head);
         }
 
-        for chunk in progress.body.drain(..) {
-            pending_body.extend_from_slice(&chunk);
+        if !progress.body.is_empty() {
+            for chunk in progress.body.drain(..) {
+                pending_body.extend_from_slice(&chunk);
+            }
         }
 
         if progress.complete {
@@ -155,23 +158,35 @@ async fn serve_inner<T: Transport, S: Service>(
             if upgrade_requested || draining {
                 let _ = response.headers.append_str("connection", "close");
             }
-            let keep_alive = write_response(
-                transport,
-                &mut encoder,
-                &mut output,
-                context,
-                is_head,
-                is_connect,
-                response,
-            )
-            .await?;
+            let keep_alive = if response.stream.is_some() {
+                write_stream_response(
+                    transport,
+                    &mut encoder,
+                    &mut output,
+                    context,
+                    is_head,
+                    is_connect,
+                    response,
+                )
+                .await?
+            } else {
+                let outcome = write_fixed_sync(
+                    transport,
+                    &mut encoder,
+                    context,
+                    is_head,
+                    is_connect,
+                    response,
+                )?;
+                finish_fixed(transport, &mut encoder, outcome).await?
+            };
             if !keep_alive || upgrade_requested || draining {
                 return Ok(());
             }
             if decoder.buffered() == 0 {
-                progress = Progress::default();
+                progress.reset();
             } else {
-                progress = decoder.poll().map_err(io::Error::other)?;
+                decoder.poll_into(&mut progress).map_err(io::Error::other)?;
             }
             continue;
         }
@@ -195,9 +210,15 @@ async fn serve_inner<T: Transport, S: Service>(
                 }
             }
             None => {
-                transport
-                    .read_buf_limited(decoder.read_buffer(), READ_CHUNK)
-                    .await?
+                if let Some(read) =
+                    transport.try_read_buf_limited(decoder.read_buffer(), READ_CHUNK)?
+                {
+                    read
+                } else {
+                    transport
+                        .read_buf_limited(decoder.read_buffer(), READ_CHUNK)
+                        .await?
+                }
             }
         };
         if read == 0 {
@@ -210,7 +231,7 @@ async fn serve_inner<T: Transport, S: Service>(
                 ))
             };
         }
-        progress = decoder.poll().map_err(io::Error::other)?;
+        decoder.poll_into(&mut progress).map_err(io::Error::other)?;
     }
 }
 
@@ -298,21 +319,24 @@ async fn write_plain<T: Transport>(
     transport.write_all(&output).await
 }
 
-async fn write_response<T: Transport>(
+enum FixedWrite {
+    Done(bool),
+    Pending { keep_alive: bool, written: usize },
+}
+
+fn write_fixed_sync<T: Transport>(
     transport: &mut T,
     encoder: &mut ResponseEncoder,
-    output: &mut Vec<Bytes>,
     context: RequestContext,
     is_head: bool,
     is_connect: bool,
     response: Response,
-) -> io::Result<bool> {
+) -> io::Result<FixedWrite> {
     encoder.reset(context);
     let Response {
         status,
         headers,
         body,
-        stream,
         ..
     } = response;
     let head = ResponseHead {
@@ -322,40 +346,6 @@ async fn write_response<T: Transport>(
         headers,
     };
     let send_body = status.allows_body() && !is_head && !(is_connect && status.is_success());
-    if let Some(mut stream) = stream {
-        let plan = if send_body {
-            BodyKind::Chunked
-        } else {
-            BodyKind::None
-        };
-        encoder.start(head, plan).map_err(io::Error::other)?;
-        output.clear();
-        encoder.take_output_into(output);
-        write_parts(transport, &[], output).await?;
-        if send_body {
-            loop {
-                match stream.next().await {
-                    Some(Ok(chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        encoder.write(chunk).map_err(io::Error::other)?;
-                        output.clear();
-                        encoder.take_output_into(output);
-                        write_parts(transport, &[], output).await?;
-                    }
-                    Some(Err(error)) => return Err(io::Error::new(error.kind(), error)),
-                    None => break,
-                }
-            }
-        }
-        encoder.finish(&Headers::new()).map_err(io::Error::other)?;
-        let keep_alive = encoder.keep_alive();
-        output.clear();
-        encoder.take_output_into(output);
-        write_parts(transport, &[], output).await?;
-        return Ok(keep_alive);
-    }
     let length = body.len() as u64;
     encoder
         .start(head, BodyKind::Fixed(length))
@@ -370,9 +360,169 @@ async fn write_response<T: Transport>(
     encoder.finish(&Headers::new()).map_err(io::Error::other)?;
     let keep_alive = encoder.keep_alive();
     if let Some((head, body)) = encoder.fixed_output() {
-        write_parts(transport, head, body).await?;
-        return Ok(keep_alive);
+        if body.is_empty() {
+            return match transport.try_write_all(head)? {
+                Some(written) if written == head.len() => Ok(FixedWrite::Done(keep_alive)),
+                Some(written) => Ok(FixedWrite::Pending {
+                    keep_alive,
+                    written,
+                }),
+                None => Ok(FixedWrite::Pending {
+                    keep_alive,
+                    written: 0,
+                }),
+            };
+        }
+        if body.len() + usize::from(!head.is_empty()) <= MAX_WRITE_PARTS {
+            let mut parts: [&[u8]; MAX_WRITE_PARTS] = [&[]; MAX_WRITE_PARTS];
+            let mut count = 0usize;
+            let mut total = 0usize;
+            if !head.is_empty() {
+                parts[count] = head;
+                count += 1;
+                total += head.len();
+            }
+            for segment in body {
+                if !segment.is_empty() {
+                    parts[count] = segment;
+                    count += 1;
+                    total += segment.len();
+                }
+            }
+            if count > 0 {
+                if let Some(written) = transport.try_write_all_vectored(&parts[..count])? {
+                    if written == total {
+                        return Ok(FixedWrite::Done(keep_alive));
+                    }
+                    return Ok(FixedWrite::Pending {
+                        keep_alive,
+                        written,
+                    });
+                }
+            }
+        }
     }
+    Ok(FixedWrite::Pending {
+        keep_alive,
+        written: 0,
+    })
+}
+
+async fn finish_fixed<T: Transport>(
+    transport: &mut T,
+    encoder: &mut ResponseEncoder,
+    outcome: FixedWrite,
+) -> io::Result<bool> {
+    match outcome {
+        FixedWrite::Done(keep_alive) => Ok(keep_alive),
+        FixedWrite::Pending {
+            keep_alive,
+            written,
+        } => {
+            let (head, body) = encoder
+                .fixed_output()
+                .ok_or_else(|| io::Error::other("HTTP/1.1: отсутствует буфер ответа"))?;
+            if written == 0 {
+                write_parts(transport, head, body).await?;
+            } else if written < head.len() {
+                transport.write_all(&head[written..]).await?;
+                if !body.is_empty() {
+                    write_parts(transport, b"", body).await?;
+                }
+            } else {
+                let mut skip = written - head.len();
+                let mut start = 0usize;
+                while start < body.len() && skip >= body[start].len() {
+                    skip -= body[start].len();
+                    start += 1;
+                }
+                if start < body.len() {
+                    if skip == 0 {
+                        write_parts(transport, b"", &body[start..]).await?;
+                    } else {
+                        transport.write_all(&body[start][skip..]).await?;
+                        write_parts(transport, b"", &body[start + 1..]).await?;
+                    }
+                }
+            }
+            Ok(keep_alive)
+        }
+    }
+}
+
+async fn write_response<T: Transport>(
+    transport: &mut T,
+    encoder: &mut ResponseEncoder,
+    output: &mut Vec<Bytes>,
+    context: RequestContext,
+    is_head: bool,
+    is_connect: bool,
+    response: Response,
+) -> io::Result<bool> {
+    if response.stream.is_some() {
+        return write_stream_response(
+            transport, encoder, output, context, is_head, is_connect, response,
+        )
+        .await;
+    }
+    let outcome = write_fixed_sync(transport, encoder, context, is_head, is_connect, response)?;
+    finish_fixed(transport, encoder, outcome).await
+}
+
+async fn write_stream_response<T: Transport>(
+    transport: &mut T,
+    encoder: &mut ResponseEncoder,
+    output: &mut Vec<Bytes>,
+    context: RequestContext,
+    is_head: bool,
+    is_connect: bool,
+    response: Response,
+) -> io::Result<bool> {
+    encoder.reset(context);
+    let Response {
+        status,
+        headers,
+        stream,
+        ..
+    } = response;
+    let head = ResponseHead {
+        version: Version::Http11,
+        status,
+        reason: None,
+        headers,
+    };
+    let send_body = status.allows_body() && !is_head && !(is_connect && status.is_success());
+    let Some(mut stream) = stream else {
+        return Err(io::Error::other("HTTP/1.1: отсутствует потоковый ответ"));
+    };
+    let plan = if send_body {
+        BodyKind::Chunked
+    } else {
+        BodyKind::None
+    };
+    encoder.start(head, plan).map_err(io::Error::other)?;
+    output.clear();
+    encoder.take_output_into(output);
+    write_parts(transport, &[], output).await?;
+    if send_body {
+        loop {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    encoder.write(chunk).map_err(io::Error::other)?;
+                    output.clear();
+                    encoder.take_output_into(output);
+                    write_parts(transport, &[], output).await?;
+                }
+                Some(Err(error)) => return Err(io::Error::new(error.kind(), error)),
+                None => break,
+            }
+        }
+    }
+    encoder.finish(&Headers::new()).map_err(io::Error::other)?;
+    let keep_alive = encoder.keep_alive();
     output.clear();
     encoder.take_output_into(output);
     write_parts(transport, &[], output).await?;

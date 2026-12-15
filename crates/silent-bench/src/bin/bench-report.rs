@@ -32,10 +32,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 report.config.out_dir.display(),
                 runner::REPORT_JSON
             );
-            if report
-                .entries
-                .iter()
-                .all(|entry| entry.status == EntryStatus::Skipped)
+            if !report.entries.is_empty()
+                && report
+                    .entries
+                    .iter()
+                    .all(|entry| entry.status == EntryStatus::Skipped)
             {
                 return Err(io::Error::other("all binaries were skipped").into());
             }

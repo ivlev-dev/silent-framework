@@ -11,13 +11,26 @@ use crate::util::{
 };
 use crate::version::Version;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RequestHead {
     pub method: Method,
     pub target: Bytes,
     pub version: Version,
     pub headers: Headers,
     pub body: BodyKind,
+}
+
+impl Clone for RequestHead {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            method: self.method.clone(),
+            target: self.target.clone(),
+            version: self.version,
+            headers: self.headers.clone(),
+            body: self.body,
+        }
+    }
 }
 
 impl RequestHead {
@@ -38,8 +51,8 @@ impl RequestHead {
     #[inline]
     pub fn is_keep_alive(&self) -> bool {
         match self.version {
-            Version::Http11 => !self.headers.has_connection_token(b"close"),
-            Version::Http10 => self.headers.has_connection_token(b"keep-alive"),
+            Version::Http11 => !self.headers.connection_flags().1,
+            Version::Http10 => self.headers.has_connection_keep_alive(),
         }
     }
 
@@ -55,7 +68,7 @@ impl RequestHead {
 
     #[inline]
     pub fn is_upgrade(&self) -> bool {
-        self.headers.has_connection_token(b"upgrade") && self.headers.has_upgrade_header()
+        self.headers.connection_flags().0 && self.headers.has_upgrade_header()
     }
 
     #[inline]
@@ -74,6 +87,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    #[inline]
+    pub fn reset(&mut self) {
+        self.head = None;
+        self.body.clear();
+        self.trailers = None;
+        self.complete = false;
+        self.consumed = 0;
+    }
+
     pub fn is_pending(&self) -> bool {
         self.head.is_none() && self.body.is_empty() && self.trailers.is_none() && !self.complete
     }
@@ -190,6 +212,17 @@ impl RequestDecoder {
         }
     }
 
+    #[inline]
+    pub fn poll_into(&mut self, progress: &mut Progress) -> Result<(), HttpError> {
+        match self.advance_into(progress) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
     pub fn take_remaining(&mut self) -> Bytes {
         self.head_scan = 0;
         self.line_scan = 0;
@@ -216,11 +249,18 @@ impl RequestDecoder {
 
     #[inline]
     fn advance(&mut self) -> Result<Progress, HttpError> {
+        let mut progress = Progress::default();
+        self.advance_into(&mut progress)?;
+        Ok(progress)
+    }
+
+    fn advance_into(&mut self, progress: &mut Progress) -> Result<(), HttpError> {
+        progress.reset();
         if self.failed {
             return Err(HttpError::Poisoned);
         }
         if self.state == DecoderState::Tunnel {
-            return Ok(Progress::default());
+            return Ok(());
         }
         if self.state == DecoderState::Done {
             self.state = DecoderState::Head;
@@ -229,11 +269,10 @@ impl RequestDecoder {
             self.line_len = None;
         }
         let before = self.buffer.len();
-        let mut progress = Progress::default();
         if self.state == DecoderState::Head {
             let Some(head) = self.try_parse_head()? else {
                 progress.consumed = before.saturating_sub(self.buffer.len());
-                return Ok(progress);
+                return Ok(());
             };
             let kind = head.body;
             self.tunnel = head.is_tunnel_candidate();
@@ -242,7 +281,7 @@ impl RequestDecoder {
                 self.complete_message();
                 progress.complete = true;
                 progress.consumed = before.saturating_sub(self.buffer.len());
-                return Ok(progress);
+                return Ok(());
             }
             self.decoder = Some(BodyDecoder::new(kind, &self.limits));
             self.state = DecoderState::Body;
@@ -274,7 +313,7 @@ impl RequestDecoder {
             }
         }
         progress.consumed = before.saturating_sub(self.buffer.len());
-        Ok(progress)
+        Ok(())
     }
 
     fn complete_message(&mut self) {
@@ -302,8 +341,10 @@ impl RequestDecoder {
         }
         if let Some(end) = find_seq(&self.buffer, CRLFCRLF, self.head_scan) {
             let total = end + CRLFCRLF.len();
-            let raw = self.buffer.split_to(total).freeze();
-            let head = parse_request_head(raw[..end].to_vec(), &self.limits)?;
+            let mut raw_buffer = self.buffer.split_to(total);
+            let (line, header_count) = normalize_head(&mut raw_buffer[..end], &self.limits)?;
+            let raw = raw_buffer.freeze();
+            let head = parse_request_head(&raw, end, line, header_count, &self.limits)?;
             self.cached_head = Some((raw, head.clone()));
             self.head_scan = 0;
             self.line_scan = 0;
@@ -345,10 +386,20 @@ impl Default for RequestDecoder {
     }
 }
 
-fn parse_request_head(mut block: Vec<u8>, limits: &Limits) -> Result<RequestHead, HttpError> {
-    let (line, header_count) = normalize_head(&mut block, limits)?;
-    let block = Bytes::from(block);
-    let target = block.slice_ref(&block[line.target_start..line.target_end]);
+fn parse_request_head(
+    raw: &Bytes,
+    end: usize,
+    line: RequestLine,
+    header_count: usize,
+    limits: &Limits,
+) -> Result<RequestHead, HttpError> {
+    let block = &raw[..end];
+    let target_bytes = &block[line.target_start..line.target_end];
+    let target = if target_bytes == b"/" {
+        Bytes::from_static(b"/")
+    } else {
+        raw.slice_ref(target_bytes)
+    };
     let mut headers = Headers::with_capacity(header_count);
     for raw_line in block.split(|&byte| byte == b'\n').skip(1) {
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -356,9 +407,9 @@ fn parse_request_head(mut block: Vec<u8>, limits: &Limits) -> Result<RequestHead
             .iter()
             .position(|&byte| byte == b':')
             .ok_or(HttpError::InvalidHeader)?;
-        let name = HeaderName::from_bytes_trusted(block.slice_ref(&raw_line[..colon]));
+        let name = HeaderName::from_bytes_trusted(raw.slice_ref(&raw_line[..colon]));
         let value_bytes = trim_ows(&raw_line[colon + 1..]);
-        let value = HeaderValue::from_bytes_trusted(block.slice_ref(value_bytes));
+        let value = HeaderValue::from_bytes_trusted(raw.slice_ref(value_bytes));
         headers.append(name, value);
     }
     let host_count = headers.count_str("host");

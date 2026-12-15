@@ -12,8 +12,17 @@ enum NameRepr {
     Shared(Bytes),
 }
 
-#[derive(Clone)]
 pub struct HeaderName(NameRepr);
+
+impl Clone for HeaderName {
+    #[inline]
+    fn clone(&self) -> Self {
+        match &self.0 {
+            NameRepr::Static(bytes) => Self(NameRepr::Static(bytes)),
+            NameRepr::Shared(bytes) => Self(NameRepr::Shared(bytes.clone())),
+        }
+    }
+}
 
 fn known_name(raw: &[u8]) -> Option<&'static [u8]> {
     const KNOWN: [&[u8]; 18] = [
@@ -151,7 +160,7 @@ impl fmt::Display for HeaderName {
     }
 }
 
-const INLINE_VALUE: usize = 23;
+const INLINE_VALUE: usize = 31;
 
 #[derive(Clone)]
 enum ValueRepr {
@@ -159,8 +168,20 @@ enum ValueRepr {
     Shared(Bytes),
 }
 
-#[derive(Clone)]
 pub struct HeaderValue(ValueRepr);
+
+impl Clone for HeaderValue {
+    #[inline]
+    fn clone(&self) -> Self {
+        match &self.0 {
+            ValueRepr::Inline { len, bytes } => Self(ValueRepr::Inline {
+                len: *len,
+                bytes: *bytes,
+            }),
+            ValueRepr::Shared(bytes) => Self(ValueRepr::Shared(bytes.clone())),
+        }
+    }
+}
 
 impl HeaderValue {
     #[inline]

@@ -83,16 +83,33 @@ impl TcpStream {
         Ok(addr::peer_addr(self.fd.as_raw_fd())?)
     }
 
-    fn recv_slot(&self) -> Result<Option<Rc<RecvSlot>>> {
-        if let Some(slot) = self.recv.borrow().as_ref() {
-            return Ok(Some(Rc::clone(slot)));
+    #[cold]
+    fn create_recv_slot(&self) -> Result<bool> {
+        if self.recv.borrow().is_some() {
+            return Ok(true);
         }
         let Some(pool) = crate::runtime::recv_pool() else {
-            return Ok(None);
+            return Ok(false);
         };
         let slot = RecvSlot::new(self.fd.as_raw_fd(), pool);
-        *self.recv.borrow_mut() = Some(Rc::clone(&slot));
-        Ok(Some(slot))
+        *self.recv.borrow_mut() = Some(slot);
+        Ok(true)
+    }
+
+    #[inline]
+    fn recv_slot(&self) -> Result<Option<Rc<RecvSlot>>> {
+        {
+            let recv = self.recv.borrow();
+            if let Some(slot) = recv.as_ref() {
+                return Ok(Some(Rc::clone(slot)));
+            }
+        }
+        if !self.create_recv_slot()? {
+            return Ok(None);
+        }
+        let recv = self.recv.borrow();
+        let slot = recv.as_ref().ok_or(Error::Closed)?;
+        Ok(Some(Rc::clone(slot)))
     }
 
     /// Читает не больше `buffer.len()` байт.
@@ -136,6 +153,36 @@ impl TcpStream {
             }
             None => Box::pin(self.read_buf_legacy(buffer, limit)).await,
         }
+    }
+
+    pub fn try_read_buf_limited<B: BufMut>(
+        &self,
+        buffer: &mut B,
+        limit: usize,
+    ) -> Result<Option<usize>> {
+        if limit == 0 || buffer.remaining_mut() == 0 {
+            return Ok(Some(0));
+        }
+        {
+            let recv = self.recv.borrow();
+            if let Some(slot) = recv.as_ref() {
+                if !slot.has_buffered() {
+                    return Ok(None);
+                }
+                let _guard = ReadGuard::enter(&self.reading)?;
+                return RecvSlot::try_read_buf_limited(slot, buffer, limit).transpose();
+            }
+        }
+        if !self.create_recv_slot()? {
+            return Ok(None);
+        }
+        let recv = self.recv.borrow();
+        let slot = recv.as_ref().ok_or(Error::Closed)?;
+        if !slot.has_buffered() {
+            return Ok(None);
+        }
+        let _guard = ReadGuard::enter(&self.reading)?;
+        RecvSlot::try_read_buf_limited(slot, buffer, limit).transpose()
     }
 
     #[cold]
@@ -193,23 +240,106 @@ impl TcpStream {
     /// Для буферов от [`ZERO_COPY_THRESHOLD`] сначала пробует `send_zc`;
     /// если ядро не поддерживает zero-copy, автоматически переходит на
     /// обычный `write`. Малые ответы всегда пишутся через `write`.
+    pub fn try_write_all(&self, buffer: &[u8]) -> Result<Option<usize>> {
+        if buffer.is_empty() {
+            return Ok(Some(0));
+        }
+        if buffer.len() >= ZERO_COPY_THRESHOLD {
+            return Ok(None);
+        }
+        let mut remaining = buffer;
+        loop {
+            if remaining.is_empty() {
+                return Ok(Some(buffer.len()));
+            }
+            match self.try_send(remaining)? {
+                Some(0) => return Err(Error::Closed),
+                Some(written) => {
+                    remaining = &remaining[written.min(remaining.len())..];
+                }
+                None => {
+                    let written = buffer.len() - remaining.len();
+                    return Ok((written > 0).then_some(written));
+                }
+            }
+        }
+    }
+
+    pub fn try_write_all_vectored(&self, parts: &[&[u8]]) -> Result<Option<usize>> {
+        const MAX_VECTORED: usize = 8;
+        let total = parts
+            .iter()
+            .fold(0usize, |sum, part| sum.saturating_add(part.len()));
+        if total == 0 {
+            return Ok(Some(0));
+        }
+        if total >= ZERO_COPY_THRESHOLD {
+            return Ok(None);
+        }
+        let mut index = 0usize;
+        let mut offset = 0usize;
+        let mut written_total = 0usize;
+        while index < parts.len() {
+            while index < parts.len() && offset >= parts[index].len() {
+                index += 1;
+                offset = 0;
+            }
+            if index >= parts.len() {
+                break;
+            }
+            let mut slices = [IoSlice::new(&[]); MAX_VECTORED];
+            let mut count = 0usize;
+            let mut cursor = index;
+            let mut cursor_offset = offset;
+            while cursor < parts.len() && count < MAX_VECTORED {
+                let data = &parts[cursor][cursor_offset..];
+                if !data.is_empty() {
+                    slices[count] = IoSlice::new(data);
+                    count += 1;
+                }
+                cursor += 1;
+                cursor_offset = 0;
+            }
+            if count == 0 {
+                break;
+            }
+            let Some(written) = self.try_send_vectored(&slices[..count])? else {
+                return Ok((written_total > 0).then_some(written_total));
+            };
+            if written == 0 {
+                return Err(Error::Closed);
+            }
+            written_total += written;
+            let mut remaining = written;
+            while remaining > 0 && index < parts.len() {
+                let left = parts[index].len() - offset;
+                if remaining >= left {
+                    remaining -= left;
+                    index += 1;
+                    offset = 0;
+                } else {
+                    offset += remaining;
+                    remaining = 0;
+                }
+            }
+        }
+        Ok(Some(written_total))
+    }
+
     #[inline]
     pub async fn write_all(&self, buffer: &[u8]) -> Result<()> {
         if buffer.len() < ZERO_COPY_THRESHOLD {
-            let mut remaining = buffer;
-            while !remaining.is_empty() {
-                match self.try_send(remaining)? {
-                    Some(0) => return Err(Error::Closed),
-                    Some(written) => {
-                        remaining = &remaining[written.min(remaining.len())..];
-                    }
-                    None => {
-                        self.write_all_inner(remaining).await?;
-                        return Ok(());
-                    }
+            match self.try_write_all(buffer)? {
+                Some(written) if written == buffer.len() => return Ok(()),
+                Some(written) => {
+                    self.write_all_inner(&buffer[written..]).await?;
+                    return Ok(());
+                }
+                None => {
+                    self.write_all_inner(buffer).await?;
+                    return Ok(());
                 }
             }
-            return Ok(());
         }
         if buffer.len() <= ZERO_COPY_MAX && self.write_zero_copy(buffer).await? {
             return Ok(());

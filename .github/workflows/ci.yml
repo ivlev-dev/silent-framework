@@ -19,6 +19,25 @@ jobs:
       - run: cargo clippy -p silent-transform -p silent-node --all-targets -- -D warnings
       - run: cargo test -p silent-transform
 
+  bench-report:
+    name: bench-report
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p silent-bench --bins
+      - name: Generate bench report with environment metadata
+        run: |
+          BINS="hyper_tokio" MODE=smoke RUNS=1 DURATION=1 CONNECTIONS=8 CLIENT=loadgen OUT_DIR="$RUNNER_TEMP/bench-report" bash scripts/bench-report.sh \
+            || MODE=env-only OUT_DIR="$RUNNER_TEMP/bench-report" bash scripts/bench-report.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-report
+          path: ${{ runner.temp }}/bench-report
+          if-no-files-found: error
+
   backend-postgres:
     name: backend-postgres
     runs-on: ubuntu-latest

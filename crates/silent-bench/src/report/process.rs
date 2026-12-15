@@ -26,9 +26,17 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn read_rss_kb(pid: u32) -> Option<u64> {
+    read_status_kb(pid, "VmRSS:")
+}
+
+pub fn read_rss_anon_kb(pid: u32) -> Option<u64> {
+    read_status_kb(pid, "RssAnon:")
+}
+
+fn read_status_kb(pid: u32, field: &str) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
+        if let Some(rest) = line.strip_prefix(field) {
             return rest.split_whitespace().next()?.parse().ok();
         }
     }
@@ -54,6 +62,8 @@ pub struct ServerProcess {
     pid: u32,
     rss_start_kb: Option<u64>,
     rss_peak_kb: Arc<AtomicU64>,
+    rss_anon_start_kb: Option<u64>,
+    rss_anon_peak_kb: Arc<AtomicU64>,
     sampling: Arc<AtomicBool>,
     sampler: Option<JoinHandle<()>>,
     readers: Vec<JoinHandle<()>>,
@@ -232,8 +242,11 @@ impl ServerProcess {
 
         let rss_start_kb = read_rss_kb(pid);
         let rss_peak_kb = Arc::new(AtomicU64::new(rss_start_kb.unwrap_or(0)));
+        let rss_anon_start_kb = read_rss_anon_kb(pid);
+        let rss_anon_peak_kb = Arc::new(AtomicU64::new(rss_anon_start_kb.unwrap_or(0)));
         let sampling = Arc::new(AtomicBool::new(true));
         let sampler_peak = Arc::clone(&rss_peak_kb);
+        let sampler_anon_peak = Arc::clone(&rss_anon_peak_kb);
         let sampler_flag = Arc::clone(&sampling);
         let sampler = thread::Builder::new()
             .name("bench-server-rss".to_string())
@@ -241,6 +254,9 @@ impl ServerProcess {
                 while sampler_flag.load(Ordering::Relaxed) {
                     if let Some(value) = read_rss_kb(pid) {
                         sampler_peak.fetch_max(value, Ordering::Relaxed);
+                    }
+                    if let Some(value) = read_rss_anon_kb(pid) {
+                        sampler_anon_peak.fetch_max(value, Ordering::Relaxed);
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
@@ -253,6 +269,8 @@ impl ServerProcess {
             pid,
             rss_start_kb,
             rss_peak_kb,
+            rss_anon_start_kb,
+            rss_anon_peak_kb,
             sampling,
             sampler,
             readers,
@@ -274,6 +292,15 @@ impl ServerProcess {
 
     pub fn rss_peak_kb(&self) -> Option<u64> {
         let peak = self.rss_peak_kb.load(Ordering::Relaxed);
+        (peak > 0).then_some(peak)
+    }
+
+    pub fn rss_anon_start_kb(&self) -> Option<u64> {
+        self.rss_anon_start_kb
+    }
+
+    pub fn rss_anon_peak_kb(&self) -> Option<u64> {
+        let peak = self.rss_anon_peak_kb.load(Ordering::Relaxed);
         (peak > 0).then_some(peak)
     }
 

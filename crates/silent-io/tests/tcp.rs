@@ -329,6 +329,26 @@ impl Signal {
 }
 
 #[test]
+fn detached_task_runs_without_join_handle() {
+    let runtime = Runtime::new().unwrap();
+    let signal = Arc::new(Signal::default());
+    let trigger = Arc::clone(&signal);
+    runtime.spawn_detached(async move {
+        trigger.fire();
+    });
+    let value = runtime
+        .block_on(std::future::poll_fn(|context| {
+            if signal.poll_ready(context) {
+                Poll::Ready(5u32)
+            } else {
+                Poll::Pending
+            }
+        }))
+        .unwrap();
+    assert_eq!(value, 5);
+}
+
+#[test]
 fn wake_from_another_thread_unblocks_runtime() {
     let runtime = Runtime::new().unwrap();
     let signal = Arc::new(Signal::default());

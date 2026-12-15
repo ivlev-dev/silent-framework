@@ -287,6 +287,17 @@ impl ResponseEncoder {
     #[inline]
     pub fn finish(&mut self, trailers: &Headers) -> Result<(), HttpError> {
         self.ensure_open()?;
+        if trailers.is_empty() && self.plan != BodyKind::Chunked {
+            if self.send_body {
+                if let BodyKind::Fixed(length) = self.plan {
+                    if self.written != length {
+                        return Err(HttpError::BodyLengthMismatch);
+                    }
+                }
+            }
+            self.finished = true;
+            return Ok(());
+        }
         if !self.send_body && !trailers.is_empty() {
             return Err(HttpError::TrailersNotAllowed);
         }
@@ -351,6 +362,9 @@ impl ResponseEncoder {
     pub fn fixed_output(&mut self) -> Option<(&[u8], &[Bytes])> {
         if !matches!(self.plan, BodyKind::Fixed(_) | BodyKind::None) {
             return None;
+        }
+        if self.queue.is_empty() {
+            return Some((&self.scratch, &[]));
         }
         Some((&self.scratch, self.queue.make_contiguous()))
     }

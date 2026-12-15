@@ -24,7 +24,7 @@ pub use blocking::{spawn_blocking, BlockingTask};
 pub use ecn::EcnCodepoint;
 pub use error::{Error, Result};
 pub use file::{File, FileMetadata, Metadata, OpenOptions, Permissions};
-pub use runtime::{block_on, spawn, JoinHandle, Runtime};
+pub use runtime::{block_on, spawn, spawn_detached, JoinHandle, Runtime};
 pub use signal::{Signal, SignalListener};
 pub use std::net::Shutdown;
 pub use tcp::{TcpListener, TcpStream, ZERO_COPY_THRESHOLD};
