@@ -1,6 +1,6 @@
 # TODO: протоколы, backend, безопасность
 
-Снимок на 2026-12-15 (обновлён после волны 3: TLS resumption и безопасность `silent-app`). Источники: `docs/server/architecture.md`, `docs/backend/architecture.md`, аудит кода.
+Снимок на 2026-12-15 (обновлён после волны 3: TLS resumption и безопасность `silent-app`; §4 B2–B7 и §5 brute force сверены с фактическим кодом). Источники: `docs/server/architecture.md`, `docs/backend/architecture.md`, аудит кода.
 Протокольные автоматы закрыты (M9), производительность M10 и прикладной слой — нет.
 
 Приоритеты: **P0** — безопасность или блокер, **P1** — обязательное закрытие этапа, **P2** — улучшение.
@@ -41,12 +41,12 @@
 
 ## 4. Backend B2–B8
 
-- [ ] **P1** B2: фабрика worker-состояния, hot reload.
+- [ ] **P1** B2: фабрика worker-состояния, hot reload. Фабрика worker-состояния закрыта 2026-12-15: `HttpServer::serve_workers_with_factory` / `serve_workers_with_factory_and_shutdown` / `serve_workers_with_factory_signals` в `silent-httpd` создают сервис per-worker из фабрики; тесты `crates/silent-httpd/tests/workers_factory.rs`. Hot reload worker-состояния остаётся открытым — пункт целиком не закрывается.
 - [ ] **P1** B3: content negotiation (см. §1).
-- [ ] **P1** B4: формальный каталог DDD-модулей, кэш, спецификация репозиториев.
-- [ ] **P1** B5: внешний брокер, межпроцессная доставка, таймеры handler'ов.
-- [ ] **P1** B6: CSRF, Prometheus/OTLP-экспорт, внешний session store, распределённый rate limit. Из перечня закрыто 2026-12-15: внешний session store (`SessionStore` — API-примитив, `MemorySessionStore` или своя реализация) и распределённый rate limit (`RateLimitStore`/`MemoryRateLimitStore`); Prometheus/OTLP-экспорт не сделан, пункт остаётся открытым.
-- [ ] **P1** B7: внешний ticket store, LISTEN/NOTIFY в нескольких воркерах. Внешний ticket store для TLS закрыт 2026-12-15 на стороне `silent-tls` (`TlsAcceptor::session_storage` принимает `Arc<dyn StoresServerSessions>`); LISTEN/NOTIFY в нескольких воркерах не сделано, пункт остаётся открытым.
+- [ ] **P1** B4: формальный каталог DDD-модулей, кэш, спецификация репозиториев. Добавлен 2026-12-15 кэширующий декоратор репозитория `CachedRepository` и спецификация `RepositorySpec` в `silent-app-orm::cache` (кэш только успешных чтений, инвалидация на записях, `CacheConfig`/`CacheStats`, ограничение `capacity`/`ttl`, `invalidate`/`invalidate_entity`/`invalidate_all`, poison-safe; тесты `crates/silent-app-orm/tests/cache.rs`). Формальный каталог DDD-модулей и общая спецификация репозиториев не закрыты — пункт остаётся открытым.
+- [x] **P1** B5: внешний брокер, межпроцессная доставка, таймеры handler'ов. Закрыто 2026-12-15: `EventScheduler` (таймеры/отложенные события, `due_at`/`next_attempt_at`, экспоненциальный `Backoff`, `max_attempts`, bounded-очередь с `SchedulerError::Full`, отмена) и `EventBroker`/`MemoryBroker`/`BrokerBridge` (контракт внешнего брокера publish/subscribe/poll/ack/nack с bounded-очередью и межпроцессная at-least-once доставка с дедупликацией по `silent-origin` и интеграцией outbox через `publish_persistent`) в `silent-app-events`; тесты `crates/silent-app-events/tests/scheduler_broker.rs`. NATS/Redis/Kafka-адаптеры не входят в ядро (ADR §6.3: ядро не зависит от брокера) и реализуются поверх трейта `EventBroker` без новых зависимостей.
+- [x] **P1** B6: CSRF, Prometheus/OTLP-экспорт, внешний session store, распределённый rate limit. Закрыто 2026-12-15: Prometheus text 0.0.4 (`render_prometheus`, `PROMETHEUS_CONTENT_TYPE`) и OTLP JSON-экспорт метрик (`otlp_metrics_value`, `render_otlp_metrics_json`, `OtlpResource`) в `crates/silent-app/src/observability.rs`; тесты `crates/silent-app/tests/observability_export.rs`. Ранее в этой волне закрыты CSRF (§5), внешний session store (`SessionStore`) и подключаемый rate limit (`RateLimitStore`/`MemoryRateLimitStore`); распределённый backend для rate limit — внешняя реализация трейта, в ядро не входит.
+- [x] **P1** B7: внешний ticket store, LISTEN/NOTIFY в нескольких воркерах. Закрыто 2026-12-15: `PgNotifyHub` (bounded fan-out-шина уведомлений: `NotifyHubConfig`/`OverflowPolicy`/`NotifyHubStats`, лимиты подписок/каналов/очереди) подключён к `PgListener` (`poll_to_hub`), поэтому LISTEN/NOTIFY из одного соединения разводится по подписчикам нескольких воркеров; тесты `crates/silent-app-orm/tests/notify.rs`. Внешний ticket store для TLS закрыт ранее в `silent-tls` (`TlsAcceptor::session_storage` принимает `Arc<dyn StoresServerSessions>`).
 - [ ] **P1** B8: progressive SSR, production-бенчмарки SSR.
 - [ ] **P2** Вести записи по backend-крейтам в `CHANGELOG.md` (сейчас их нет).
 
@@ -63,7 +63,7 @@
 - [x] **P1** Rate limit: подключаемое общее хранилище вместо per-process `HashMap`. Закрыто 2026-12-15: `RateLimitStore` (`check(key, config, now)` + `reset`) и `MemoryRateLimitStore` (`Clone`, `len`/`is_empty`/`cleanup`, bounded по `max_keys`/`ttl`), `RateLimitMiddleware::{with_store, with_shared_store, store_arc, check_key, reset}`; общий `Arc<dyn RateLimitStore>` делит лимиты между middleware и приложениями, время берётся из `Clock` middleware, поэтому внешний стор не привязан к системным часам. Атомарность read-modify-write для внешнего стора обеспечивает его реализация. Код: `crates/silent-app/src/ratelimit.rs`; тесты: `tests/ratelimit.rs` (17).
 - [x] **P2** Request-timeout middleware (`Timeout`, `504`) на уровне `silent-app`.
 - [x] **P2** Лимиты глубины и числа полей JSON (раньше — только размер тела). Закрыто 2026-12-15: `JsonLimits` (`new`/`unlimited`/`with_max_depth`/`with_max_fields`, дефолты `DEFAULT_JSON_MAX_DEPTH = 64` и `DEFAULT_JSON_MAX_FIELDS = 1024`, `0` = без лимита) и функции `validate_json_limits` (предварительный сканер тела), `parse_json_limited`, `deserialize_json_with_limits`; `deserialize_json` в `response.rs` применяет лимиты по умолчанию, превышение даёт `413 Payload Too Large`, структурно битый JSON — `400`. Код: `crates/silent-app/src/json_limits.rs`; тесты: `tests/json_limits.rs`.
-- [ ] **P2** Защита от brute force: lockout/backoff на неудачные попытки входа.
+- [x] **P2** Защита от brute force: lockout/backoff на неудачные попытки входа. Закрыто 2026-12-15: `silent_app::brute_force::{BruteForceProtector, BruteForceConfig, BruteForceDecision, BruteForceStore, MemoryBruteForceStore}` — `check` перед проверкой пароля, `record_failure` при неверных данных (счётчик в пределах `failure_window`, lockout `base_lockout * 2^(lockout_level-1)` ≤ `max_lockout` с экспоненциальным backoff, во время блокировки счётчик не растёт), `record_success`/`reset` сбрасывают состояние; bounded по `max_keys`/`attempt_ttl` с вытеснением и `cleanup`, инжектируемый `Clock` (`Send + Sync + Clone`, общее состояние через `Arc`). Код: `crates/silent-app/src/brute_force.rs`; тесты: `crates/silent-app/tests/brute_force.rs` (23). OAuth2/OIDC/WebAuthn остаются отдельным открытым пунктом.
 - [ ] **P2** OAuth2/OIDC/WebAuthn — решить, входят ли в объём фреймворка.
 
 ## 6. Документация и инфраструктура

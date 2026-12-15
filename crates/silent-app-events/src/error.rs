@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::broker::BrokerError;
 use crate::outbox::OutboxError;
+use crate::scheduler::SchedulerError;
 
 /// Errors produced by the event bus and its handlers.
 ///
@@ -26,6 +28,12 @@ pub enum EventError {
     Outbox {
         message: String,
     },
+    Scheduler {
+        message: String,
+    },
+    Broker {
+        message: String,
+    },
 }
 
 impl EventError {
@@ -44,6 +52,18 @@ impl EventError {
     pub fn outbox(error: &OutboxError) -> Self {
         Self::Outbox {
             message: error.to_string(),
+        }
+    }
+
+    pub fn scheduler(message: impl Into<String>) -> Self {
+        Self::Scheduler {
+            message: message.into(),
+        }
+    }
+
+    pub fn broker(message: impl Into<String>) -> Self {
+        Self::Broker {
+            message: message.into(),
         }
     }
 
@@ -83,6 +103,8 @@ impl fmt::Display for EventError {
                 write_failures(formatter, failures)
             }
             Self::Outbox { message } => write!(formatter, "outbox failure: {message}"),
+            Self::Scheduler { message } => write!(formatter, "scheduler failure: {message}"),
+            Self::Broker { message } => write!(formatter, "broker failure: {message}"),
         }
     }
 }
@@ -100,6 +122,18 @@ impl Error for EventError {}
 impl From<OutboxError> for EventError {
     fn from(error: OutboxError) -> Self {
         Self::outbox(&error)
+    }
+}
+
+impl From<SchedulerError> for EventError {
+    fn from(error: SchedulerError) -> Self {
+        Self::scheduler(error.to_string())
+    }
+}
+
+impl From<BrokerError> for EventError {
+    fn from(error: BrokerError) -> Self {
+        Self::broker(error.to_string())
     }
 }
 

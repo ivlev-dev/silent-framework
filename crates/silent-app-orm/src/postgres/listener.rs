@@ -5,6 +5,7 @@ use crate::postgres::client::PgClient;
 use crate::postgres::config::PgConfig;
 use crate::postgres::error::PgError;
 use crate::postgres::message::Notification;
+use crate::postgres::notify_hub::PgNotifyHub;
 
 const DEFAULT_MAX_QUEUED: usize = 1024;
 const DEFAULT_RECONNECT_ATTEMPTS: usize = 5;
@@ -184,6 +185,34 @@ impl PgListener {
                 }
             }
         }
+    }
+
+    pub async fn forward_once(
+        &mut self,
+        timeout: Option<Duration>,
+        hub: &PgNotifyHub,
+    ) -> Result<Option<Notification>, PgError> {
+        if hub.is_closed() {
+            return Err(PgError::Closed);
+        }
+        let notification = self.next(timeout).await?;
+        if let Some(notification) = notification.as_ref() {
+            hub.dispatch(notification.clone())
+                .map_err(|_| PgError::Closed)?;
+        }
+        Ok(notification)
+    }
+
+    pub fn poll_to_hub(&mut self, hub: &PgNotifyHub) -> Result<usize, PgError> {
+        if hub.is_closed() {
+            return Err(PgError::Closed);
+        }
+        let mut forwarded = 0usize;
+        while let Some(notification) = self.pending.pop_front() {
+            hub.dispatch(notification).map_err(|_| PgError::Closed)?;
+            forwarded = forwarded.saturating_add(1);
+        }
+        Ok(forwarded)
     }
 
     pub async fn reconnect(&mut self) -> Result<(), PgError> {

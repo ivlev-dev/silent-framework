@@ -4,6 +4,7 @@ extern crate self as silent_app;
 
 mod app;
 mod auth;
+pub mod brute_force;
 mod config;
 mod context;
 mod cookies;
@@ -21,6 +22,7 @@ mod lifecycle;
 mod logging;
 mod metrics;
 mod middleware;
+mod observability;
 pub mod password;
 mod query;
 mod ratelimit;
@@ -65,6 +67,10 @@ pub use metrics::{
     LATENCY_BUCKETS_US,
 };
 pub use middleware::{Middleware, Next};
+pub use observability::{
+    escape_help, otlp_metrics_value, render_otlp_metrics_json, render_prometheus,
+    ObservabilityError, OtlpResource, PROMETHEUS_CONTENT_TYPE,
+};
 pub use query::Query;
 pub use ratelimit::*;
 pub use request_id::{generate_request_id, RequestId, REQUEST_ID_HEADER};

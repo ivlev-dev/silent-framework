@@ -122,7 +122,7 @@ impl Backoff {
         Self::new(Duration::ZERO, Duration::ZERO)
     }
 
-    fn delay(self, attempts: u32) -> Duration {
+    pub(crate) fn delay(self, attempts: u32) -> Duration {
         if attempts == 0 {
             return Duration::ZERO;
         }

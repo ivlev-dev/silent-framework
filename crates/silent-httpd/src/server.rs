@@ -1,6 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -205,8 +205,15 @@ impl HttpServer {
     where
         S: Service + Clone + Send + 'static,
     {
-        self.serve_workers_with_optional_shutdown(service, workers, None)
-            .await
+        let service = Mutex::new(service);
+        self.serve_workers_with_factory(
+            move |_| match service.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            },
+            workers,
+        )
+        .await
     }
 
     pub async fn serve_workers_with_shutdown<S>(
@@ -218,8 +225,16 @@ impl HttpServer {
     where
         S: Service + Clone + Send + 'static,
     {
-        self.serve_workers_with_optional_shutdown(service, workers, Some(shutdown))
-            .await
+        let service = Mutex::new(service);
+        self.serve_workers_with_factory_and_shutdown(
+            move |_| match service.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            },
+            workers,
+            shutdown,
+        )
+        .await
     }
 
     pub async fn serve_workers_signals<S>(
@@ -236,14 +251,57 @@ impl HttpServer {
             .await
     }
 
-    async fn serve_workers_with_optional_shutdown<S>(
+    pub async fn serve_workers_with_factory<F, S>(
         self,
-        service: S,
+        factory: F,
+        workers: usize,
+    ) -> Result<(), ServerError>
+    where
+        F: Fn(usize) -> S + Send + Sync + 'static,
+        S: Service + Send + 'static,
+    {
+        self.serve_workers_with_optional_shutdown_factory(factory, workers, None)
+            .await
+    }
+
+    pub async fn serve_workers_with_factory_and_shutdown<F, S>(
+        self,
+        factory: F,
+        workers: usize,
+        shutdown: Shutdown,
+    ) -> Result<(), ServerError>
+    where
+        F: Fn(usize) -> S + Send + Sync + 'static,
+        S: Service + Send + 'static,
+    {
+        self.serve_workers_with_optional_shutdown_factory(factory, workers, Some(shutdown))
+            .await
+    }
+
+    pub async fn serve_workers_with_factory_signals<F, S>(
+        self,
+        factory: F,
+        workers: usize,
+    ) -> Result<(), ServerError>
+    where
+        F: Fn(usize) -> S + Send + Sync + 'static,
+        S: Service + Send + 'static,
+    {
+        let shutdown = Shutdown::new();
+        let _guard = shutdown.on_signal(ShutdownSignal::Both)?;
+        self.serve_workers_with_factory_and_shutdown(factory, workers, shutdown)
+            .await
+    }
+
+    async fn serve_workers_with_optional_shutdown_factory<F, S>(
+        self,
+        factory: F,
         workers: usize,
         shutdown: Option<Shutdown>,
     ) -> Result<(), ServerError>
     where
-        S: Service + Clone + Send + 'static,
+        F: Fn(usize) -> S + Send + Sync + 'static,
+        S: Service + Send + 'static,
     {
         if workers == 0 {
             return Err(ServerError::Io(silent_io::Error::InvalidInput(
@@ -261,6 +319,7 @@ impl HttpServer {
         } = self;
         let tls = tls.map(|acceptor| with_alpn(acceptor, &alpn));
         if workers == 1 {
+            let service = factory(0);
             return serve_listener(
                 listener,
                 tls,
@@ -284,9 +343,10 @@ impl HttpServer {
             listeners.push(TcpListener::bind_reuseport(address)?);
         }
 
+        let factory = Arc::new(factory);
         let (sender, receiver) = mpsc::channel();
         for (index, listener) in listeners.into_iter().enumerate() {
-            let worker_service = service.clone();
+            let worker_factory = Arc::clone(&factory);
             let worker_tls = tls.clone();
             let worker_shutdown = shutdown.clone();
             let worker_config = shutdown_config.clone();
@@ -298,7 +358,8 @@ impl HttpServer {
                     let result = run_worker(
                         listener,
                         worker_tls,
-                        worker_service,
+                        worker_factory.as_ref(),
+                        index,
                         limits,
                         worker_shutdown,
                         worker_config,
@@ -454,19 +515,23 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn run_worker<S>(
+#[allow(clippy::too_many_arguments)]
+fn run_worker<F, S>(
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
-    service: S,
+    factory: &F,
+    index: usize,
     limits: Limits,
     shutdown: Option<Shutdown>,
     config: ShutdownConfig,
     stats: ServerStats,
 ) -> Result<(), ServerError>
 where
+    F: Fn(usize) -> S,
     S: Service + 'static,
 {
     let runtime = Runtime::new()?;
+    let service = factory(index);
     runtime.block_on(serve_listener(
         listener,
         tls,

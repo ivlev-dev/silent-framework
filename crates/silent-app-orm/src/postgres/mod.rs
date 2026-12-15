@@ -9,6 +9,7 @@ mod error;
 mod listener;
 mod message;
 mod migrations;
+mod notify_hub;
 mod param;
 mod pool;
 mod portal;
@@ -41,6 +42,10 @@ pub use message::{
 pub use migrations::{
     migration_checksum, AppliedMigration, ApplyReport, Migration, MigrationRunner, MigrationStatus,
     MIGRATIONS_TABLE, MIGRATION_LOCK_KEY,
+};
+pub use notify_hub::{
+    NotificationSubscription, NotifyHubConfig, NotifyHubError, NotifyHubStats, OverflowPolicy,
+    PgNotifyHub,
 };
 pub use param::{PgParam, FORMAT_BINARY, FORMAT_TEXT};
 pub use pool::{PgConnection, PgPool, PgPoolConfig, PoolStats};

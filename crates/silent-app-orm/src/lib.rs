@@ -6,6 +6,7 @@
 //! completes on the first poll of its future. The same trait surface is intended
 //! to be implemented by SQL backends later.
 
+pub mod cache;
 mod entity;
 mod error;
 mod memory;
