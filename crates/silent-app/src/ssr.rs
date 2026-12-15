@@ -1,7 +1,9 @@
+use std::io;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use silent_http::{Headers, Method, StatusCode, StreamBody};
+use silent_http::{BodyStream, Headers, Method, StatusCode};
 use silent_httpd::Response;
 use silent_ssr::{escape_html, HydrationManifest, SsrEngine, SsrError, SsrErrorKind};
 
@@ -13,6 +15,7 @@ use crate::response::IntoResponse;
 
 const CONTENT_TYPE: &str = "text/html; charset=utf-8";
 const STATE_SCRIPT_PREFIX: &str = "<script>globalThis.";
+const DEFAULT_CHUNK_BYTES: usize = 8 * 1024;
 
 type PropsFn =
     dyn Fn(&RequestContext) -> Result<(String, String), AppError> + Send + Sync + 'static;
@@ -21,6 +24,7 @@ type PropsFn =
 pub struct SsrOptions {
     csp_nonce: Option<String>,
     manifest: Option<HydrationManifest>,
+    chunk_size: Option<usize>,
 }
 
 impl SsrOptions {
@@ -38,12 +42,21 @@ impl SsrOptions {
         self
     }
 
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = Some(chunk_size.max(1));
+        self
+    }
+
     pub fn csp_nonce(&self) -> Option<&str> {
         self.csp_nonce.as_deref()
     }
 
     pub fn manifest(&self) -> Option<&HydrationManifest> {
         self.manifest.as_ref()
+    }
+
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size.unwrap_or(DEFAULT_CHUNK_BYTES)
     }
 
     fn apply_nonce(&self, script: &str) -> String {
@@ -164,25 +177,26 @@ impl Ssr {
     }
 
     pub fn render_chunks(&self, ctx: &RequestContext) -> Result<Vec<Bytes>, AppError> {
+        Ok(self.prepare_stream(ctx)?.into_chunks())
+    }
+
+    fn prepare_stream(&self, ctx: &RequestContext) -> Result<SsrStreamParts, AppError> {
         let (props_json, state_json) = (self.props)(ctx)?;
-        let mut chunks = Vec::new();
-        let mut engine_script = String::new();
-        self.engine
-            .render_export_to_chunks(&props_json, &state_json, |chunk| {
-                if chunk.is_last() {
-                    engine_script.push_str(chunk.html());
-                } else if !chunk.is_empty() {
-                    chunks.push(Bytes::copy_from_slice(chunk.html().as_bytes()));
-                }
-                Ok(())
-            })
+        let page = self
+            .engine
+            .render_export(&props_json, &state_json)
             .map_err(ssr_error)?;
+        let engine_script = page.script_tags(None);
         let script = match self.options.manifest() {
             Some(manifest) => manifest.script_tags(&state_json, self.options.csp_nonce()),
             None => self.options.apply_nonce(&engine_script),
         };
-        chunks.push(Bytes::from(script));
-        Ok(chunks)
+        let (html, _) = page.into_parts();
+        Ok(SsrStreamParts {
+            html,
+            script,
+            chunk_size: self.options.chunk_size(),
+        })
     }
 
     pub fn respond(&self, ctx: &RequestContext) -> Response {
@@ -194,16 +208,84 @@ impl Ssr {
                 Ok(page) => Response::html(page.into_html()),
                 Err(error) => error.into_response(),
             },
-            SsrMode::Streaming => match self.render_chunks(ctx) {
-                Ok(chunks) => {
+            SsrMode::Streaming => match self.prepare_stream(ctx) {
+                Ok(parts) => {
                     let mut headers = Headers::new();
                     let _ = headers.append_static("content-type", CONTENT_TYPE);
-                    Response::stream(StatusCode::OK, headers, StreamBody::from_iter(chunks))
+                    Response::stream(StatusCode::OK, headers, parts.into_body())
                 }
                 Err(error) => error.into_response(),
             },
         }
     }
+}
+
+struct SsrStreamParts {
+    html: String,
+    script: String,
+    chunk_size: usize,
+}
+
+impl SsrStreamParts {
+    fn into_chunks(self) -> Vec<Bytes> {
+        let chunk_size = self.chunk_size.max(1);
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < self.html.len() {
+            let end = next_chunk_end(&self.html, start, chunk_size);
+            chunks.push(Bytes::copy_from_slice(&self.html.as_bytes()[start..end]));
+            start = end;
+        }
+        chunks.push(Bytes::from(self.script));
+        chunks
+    }
+
+    fn into_body(self) -> SsrStreamBody {
+        SsrStreamBody {
+            html: self.html,
+            offset: 0,
+            chunk_size: self.chunk_size.max(1),
+            tail: Some(self.script),
+        }
+    }
+}
+
+struct SsrStreamBody {
+    html: String,
+    offset: usize,
+    chunk_size: usize,
+    tail: Option<String>,
+}
+
+impl BodyStream for SsrStreamBody {
+    fn poll_next(&mut self, _cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+        if self.offset < self.html.len() {
+            let end = next_chunk_end(&self.html, self.offset, self.chunk_size);
+            let chunk = Bytes::copy_from_slice(&self.html.as_bytes()[self.offset..end]);
+            self.offset = end;
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+        if let Some(tail) = self.tail.take() {
+            return Poll::Ready(Some(Ok(Bytes::from(tail))));
+        }
+        Poll::Ready(None)
+    }
+}
+
+fn next_chunk_end(html: &str, start: usize, chunk_size: usize) -> usize {
+    let mut end = start.saturating_add(chunk_size).min(html.len());
+    while end > start && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start {
+        end = start
+            + html[start..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(0);
+    }
+    end
 }
 
 impl Handler for Ssr {

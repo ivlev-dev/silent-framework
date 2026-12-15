@@ -485,7 +485,7 @@ fn real_pg_config() -> PgConfig {
     let user = std::env::var("SILENT_PG_USER").unwrap_or_else(|_| "postgres".to_owned());
     let password = std::env::var("SILENT_PG_PASSWORD").unwrap_or_default();
     let database = std::env::var("SILENT_PG_DATABASE").unwrap_or_else(|_| "postgres".to_owned());
-    PgConfig::new(database, user)
+    PgConfig::new(user, database)
         .host(host)
         .port(port)
         .password(password)

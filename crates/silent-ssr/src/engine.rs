@@ -10,7 +10,7 @@ use crate::js::{JsError, JsLimits, RenderChunk};
 use crate::manifest::HydrationManifest;
 use crate::tsx::{RenderedPage, TsxBundle, TsxError, TsxOptions, TsxProject};
 
-const CHUNK_BYTES: usize = 8 * 1024;
+pub const DEFAULT_CHUNK_BYTES: usize = 8 * 1024;
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -144,6 +144,7 @@ impl From<serde_json::Error> for SsrError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SsrOptions {
     manifest: Option<HydrationManifest>,
+    chunk_size: Option<usize>,
 }
 
 impl SsrOptions {
@@ -156,8 +157,17 @@ impl SsrOptions {
         self
     }
 
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = Some(chunk_size.max(1));
+        self
+    }
+
     pub fn manifest(&self) -> Option<&HydrationManifest> {
         self.manifest.as_ref()
+    }
+
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size.unwrap_or(DEFAULT_CHUNK_BYTES)
     }
 }
 
@@ -320,8 +330,13 @@ impl SsrEngine {
         writer: &mut W,
     ) -> Result<(), SsrError> {
         let page = self.render(function, props_json, state_json)?;
-        writer
-            .write_str(&page.into_html_with_manifest_and_nonce(None))
+        let result = if page.manifest().is_some() && !page.resource_tags().is_empty() {
+            writer.write_str(&page.html_with_resource_tags())
+        } else {
+            writer.write_str(page.html())
+        };
+        result
+            .and_then(|()| writer.write_str(&page.state_script(None)))
             .map_err(|_| SsrError::engine("ssr output writer failed"))
     }
 
@@ -336,7 +351,7 @@ impl SsrEngine {
         F: FnMut(RenderChunk<'_>) -> Result<(), SsrError>,
     {
         let page = self.render(function, props_json, state_json)?;
-        emit_chunks(&page, on_chunk)
+        emit_chunks(&page, self.ssr_options.chunk_size(), on_chunk)
     }
 
     pub fn render_export_to_chunks<F>(
@@ -394,16 +409,25 @@ impl SsrEngine {
     }
 }
 
-fn emit_chunks<F>(page: &RenderedPage, mut on_chunk: F) -> Result<(), SsrError>
+fn emit_chunks<F>(page: &RenderedPage, chunk_size: usize, mut on_chunk: F) -> Result<(), SsrError>
 where
     F: FnMut(RenderChunk<'_>) -> Result<(), SsrError>,
 {
     let html = page.html();
+    let chunk_size = chunk_size.max(1);
     let mut start = 0;
     while start < html.len() {
-        let mut end = (start + CHUNK_BYTES).min(html.len());
+        let mut end = start.saturating_add(chunk_size).min(html.len());
         while end > start && !html.is_char_boundary(end) {
             end -= 1;
+        }
+        if end == start {
+            end = start
+                + html[start..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(0);
         }
         on_chunk(RenderChunk::new(&html[start..end], false))?;
         start = end;

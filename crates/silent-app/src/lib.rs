@@ -23,6 +23,8 @@ mod lifecycle;
 mod logging;
 mod metrics;
 mod middleware;
+pub mod modules;
+pub mod negotiation;
 mod observability;
 pub mod password;
 mod query;
@@ -71,7 +73,8 @@ pub use metrics::{
 pub use middleware::{Middleware, Next};
 pub use observability::{
     escape_help, otlp_metrics_value, render_otlp_metrics_json, render_prometheus,
-    ObservabilityError, OtlpResource, PROMETHEUS_CONTENT_TYPE,
+    ObservabilityError, OtlpResource, METRICS_CACHE_CONTROL, OTLP_JSON_CONTENT_TYPE,
+    OTLP_METRICS_PATH, PROMETHEUS_CONTENT_TYPE, PROMETHEUS_METRICS_PATH,
 };
 pub use query::Query;
 pub use ratelimit::*;

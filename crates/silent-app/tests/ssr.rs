@@ -371,3 +371,107 @@ fn head_request_has_no_body() {
         Some("text/html; charset=utf-8")
     );
 }
+
+#[test]
+fn streams_custom_chunk_size_without_buffering_body_upfront() {
+    let engine = engine();
+    let items: Vec<String> = (0..800).map(|index| format!("item-{index}")).collect();
+    let app = App::new().ssr_stream_with_options(
+        "/",
+        engine,
+        SsrOptions::new().with_chunk_size(64),
+        move |_ctx: &RequestContext| {
+            Ok((
+                serde_json::json!({ "title": "Lazy", "items": items }).to_string(),
+                r#"{"lazy":true}"#.to_owned(),
+            ))
+        },
+    );
+
+    let response = block_on(app.call(request(Method::Get, "/")));
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(response.is_stream());
+    assert!(response.body.is_empty());
+    let mut stream = response.stream.clone().expect("stream");
+    let first = block_on(stream.next())
+        .expect("first chunk")
+        .expect("chunk");
+    assert_eq!(first.len(), 64);
+    assert!(String::from_utf8_lossy(&first).contains("<main"));
+
+    let mut body = String::from_utf8_lossy(&first).into_owned();
+    let mut chunk_count = 1usize;
+    while let Some(chunk) = block_on(stream.next()) {
+        body.push_str(&String::from_utf8_lossy(&chunk.expect("chunk")));
+        chunk_count += 1;
+    }
+    assert!(chunk_count > 2);
+    assert!(body.contains("item-799"), "{body}");
+    assert!(
+        body.contains("<script>globalThis.__SILENT_STATE__="),
+        "{body}"
+    );
+}
+
+#[test]
+fn streaming_errors_before_first_chunk_return_http_error() {
+    let engine = engine();
+    let app = App::new().ssr_stream("/", engine, |_ctx: &RequestContext| {
+        Ok(("not-json".to_owned(), "{}".to_owned()))
+    });
+    let response = block_on(app.call(request(Method::Get, "/")));
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert!(!response.is_stream());
+    assert!(body_text(&response).contains("invalid props json"));
+}
+
+#[test]
+fn streaming_empty_render_returns_state_script_only() {
+    const EMPTY: &str = r#"
+    export function render() {
+        return null;
+    }
+    "#;
+    let project = TsxProject::new()
+        .with_entry("src/page.tsx")
+        .with_file("src/page.tsx", EMPTY);
+    let engine = SsrEngine::new(Arc::new(project));
+    let app = App::new().ssr_stream("/", engine, |_ctx: &RequestContext| {
+        Ok(("{}".to_owned(), r#"{"empty":true}"#.to_owned()))
+    });
+    let response = block_on(app.call(request(Method::Get, "/")));
+    assert_eq!(response.status, StatusCode::OK);
+    let mut stream = response.stream.clone().expect("stream");
+    let mut chunks = Vec::new();
+    while let Some(chunk) = block_on(stream.next()) {
+        chunks.push(String::from_utf8_lossy(&chunk.expect("chunk")).into_owned());
+    }
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(
+        chunks[0],
+        r#"<script>globalThis.__SILENT_STATE__={"empty":true};</script>"#
+    );
+}
+
+#[test]
+fn head_request_streaming_has_no_body() {
+    let engine = engine();
+    let app = App::new().ssr_stream("/", engine, |_ctx: &RequestContext| {
+        Ok((page_props("Head", &["a"]), "{}".to_owned()))
+    });
+    let response = block_on(app.call(request(Method::Head, "/")));
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(response.body.is_empty());
+    assert!(!response.is_stream());
+    assert_eq!(
+        header(&response, "content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+}
+
+#[test]
+fn ssr_options_chunk_size_defaults_and_clamps() {
+    assert_eq!(SsrOptions::new().chunk_size(), 8 * 1024);
+    assert_eq!(SsrOptions::new().with_chunk_size(0).chunk_size(), 1);
+    assert_eq!(SsrOptions::new().with_chunk_size(128).chunk_size(), 128);
+}

@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use crate::element::Element;
 use crate::error::RenderError;
-use crate::render::{render_with_limits, RenderContext, RenderLimits};
+use crate::render::{
+    render_with_limits, render_with_limits_to_writer, RenderContext, RenderLimits,
+};
 use crate::view::{render_unlimited, Raw, View};
 
 #[derive(Clone, Default)]
@@ -133,7 +135,8 @@ impl Document {
     }
 
     pub fn render_to_writer<W: fmt::Write>(&self, writer: &mut W) -> fmt::Result {
-        writer.write_str(&self.render_to_string())
+        render_with_limits_to_writer(self, RenderLimits::unlimited(), writer)
+            .map_err(|_| fmt::Error)
     }
 
     pub fn render_with_limits(&self, limits: RenderLimits) -> Result<String, RenderError> {

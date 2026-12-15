@@ -1,12 +1,23 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use serde_json::{json, Value};
+use silent_http::StatusCode;
+use silent_httpd::Response;
 
+use crate::app::App;
+use crate::context::RequestContext;
+use crate::error::AppError;
 use crate::metrics::{Metrics, MetricsSnapshot};
 
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+pub const OTLP_JSON_CONTENT_TYPE: &str = "application/json";
+pub const METRICS_CACHE_CONTROL: &str = "no-store";
+pub const PROMETHEUS_METRICS_PATH: &str = "/metrics";
+pub const OTLP_METRICS_PATH: &str = "/metrics/otlp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservabilityError {
@@ -453,5 +464,69 @@ impl MetricsSnapshot {
         timestamp_unix_nano: u64,
     ) -> Result<String, ObservabilityError> {
         render_otlp_metrics_json(self, resource, timestamp_unix_nano)
+    }
+}
+
+fn now_unix_nano() -> u64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn metrics_response(status: StatusCode, content_type: &str, body: String) -> Response {
+    Response::new(status, Bytes::from(body))
+        .header("content-type", content_type)
+        .header("cache-control", METRICS_CACHE_CONTROL)
+}
+
+fn registered_metrics(ctx: &RequestContext) -> Result<Metrics, AppError> {
+    ctx.state_opt::<Metrics>()
+        .map(|metrics| (*metrics).clone())
+        .ok_or_else(|| AppError::internal("metrics are not registered in application state"))
+}
+
+fn prometheus_response(ctx: &RequestContext) -> Result<Response, AppError> {
+    let metrics = registered_metrics(ctx)?;
+    Ok(metrics_response(
+        StatusCode::OK,
+        PROMETHEUS_CONTENT_TYPE,
+        metrics.render_prometheus(),
+    ))
+}
+
+fn otlp_response(ctx: &RequestContext, resource: &OtlpResource) -> Result<Response, AppError> {
+    let metrics = registered_metrics(ctx)?;
+    let body = metrics
+        .otlp_json(resource, now_unix_nano())
+        .map_err(|error| AppError::internal(error.to_string()))?;
+    Ok(metrics_response(
+        StatusCode::OK,
+        OTLP_JSON_CONTENT_TYPE,
+        body,
+    ))
+}
+
+impl App {
+    pub fn metrics_prometheus(self, path: &str) -> Self {
+        self.get(path, |ctx: RequestContext| async move {
+            prometheus_response(&ctx)
+        })
+    }
+
+    pub fn metrics_otlp(self, path: &str) -> Self {
+        self.metrics_otlp_with_resource(path, OtlpResource::default())
+    }
+
+    pub fn metrics_otlp_with_resource(self, path: &str, resource: OtlpResource) -> Self {
+        self.get(path, move |ctx: RequestContext| {
+            let resource = resource.clone();
+            async move { otlp_response(&ctx, &resource) }
+        })
+    }
+
+    pub fn metrics_endpoints(self) -> Self {
+        self.metrics_prometheus(PROMETHEUS_METRICS_PATH)
+            .metrics_otlp(OTLP_METRICS_PATH)
     }
 }

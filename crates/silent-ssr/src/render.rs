@@ -6,6 +6,7 @@ use crate::view::View;
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_DEPTH: usize = 256;
 const DEFAULT_MAX_NODES: usize = 100_000;
+const DEFAULT_CHUNK_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderLimits {
@@ -59,8 +60,21 @@ impl Default for RenderLimits {
     }
 }
 
+type ChunkSink<'a> = &'a mut dyn FnMut(&str) -> Result<(), RenderError>;
+
+enum Output<'a> {
+    String(&'a mut String),
+    Writer(&'a mut dyn fmt::Write),
+    Chunks {
+        buffer: &'a mut String,
+        chunk_bytes: usize,
+        sink: ChunkSink<'a>,
+    },
+}
+
 pub struct RenderContext<'a> {
-    out: &'a mut String,
+    output: Output<'a>,
+    written: usize,
     limits: RenderLimits,
     depth: usize,
     nodes: usize,
@@ -71,7 +85,41 @@ pub struct RenderContext<'a> {
 impl<'a> RenderContext<'a> {
     pub fn new(out: &'a mut String, limits: RenderLimits) -> Self {
         Self {
-            out,
+            output: Output::String(out),
+            written: 0,
+            limits,
+            depth: 0,
+            nodes: 0,
+            html: true,
+            raw_text: false,
+        }
+    }
+
+    pub(crate) fn with_writer(writer: &'a mut dyn fmt::Write, limits: RenderLimits) -> Self {
+        Self {
+            output: Output::Writer(writer),
+            written: 0,
+            limits,
+            depth: 0,
+            nodes: 0,
+            html: true,
+            raw_text: false,
+        }
+    }
+
+    pub(crate) fn with_chunks(
+        buffer: &'a mut String,
+        chunk_bytes: usize,
+        sink: ChunkSink<'a>,
+        limits: RenderLimits,
+    ) -> Self {
+        Self {
+            output: Output::Chunks {
+                buffer,
+                chunk_bytes: chunk_bytes.max(1),
+                sink,
+            },
+            written: 0,
             limits,
             depth: 0,
             nodes: 0,
@@ -93,7 +141,7 @@ impl<'a> RenderContext<'a> {
     }
 
     pub fn bytes_written(&self) -> usize {
-        self.out.len()
+        self.written
     }
 
     pub fn in_html(&self) -> bool {
@@ -105,7 +153,7 @@ impl<'a> RenderContext<'a> {
     }
 
     pub fn write_str(&mut self, value: &str) -> Result<(), RenderError> {
-        let written = self.out.len();
+        let written = self.written;
         let next = written
             .checked_add(value.len())
             .ok_or(RenderError::ByteLimitExceeded {
@@ -118,7 +166,25 @@ impl<'a> RenderContext<'a> {
                 written,
             });
         }
-        self.out.push_str(value);
+        match &mut self.output {
+            Output::String(out) => out.push_str(value),
+            Output::Writer(writer) => writer
+                .write_str(value)
+                .map_err(|_| RenderError::WriteFailed)?,
+            Output::Chunks {
+                buffer,
+                chunk_bytes,
+                sink,
+            } => {
+                buffer.push_str(value);
+                while buffer.len() >= *chunk_bytes {
+                    let end = next_boundary(buffer, *chunk_bytes);
+                    sink(&buffer[..end])?;
+                    buffer.drain(..end);
+                }
+            }
+        }
+        self.written = next;
         Ok(())
     }
 
@@ -195,6 +261,22 @@ impl<'a> RenderContext<'a> {
     }
 }
 
+fn next_boundary(value: &str, offset: usize) -> usize {
+    let mut end = offset.min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        end = value
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(0)
+            .min(value.len());
+    }
+    end
+}
+
 pub fn render_with_limits<V>(view: &V, limits: RenderLimits) -> Result<String, RenderError>
 where
     V: View + ?Sized,
@@ -214,7 +296,34 @@ where
     V: View + ?Sized,
     W: fmt::Write,
 {
-    let html = render_with_limits(view, limits)?;
-    writer.write_str(&html)?;
+    let mut context = RenderContext::with_writer(writer, limits);
+    view.render_with(&mut context)
+}
+
+pub fn render_with_limits_to_chunks<V, F>(
+    view: &V,
+    limits: RenderLimits,
+    chunk_bytes: usize,
+    mut on_chunk: F,
+) -> Result<(), RenderError>
+where
+    V: View + ?Sized,
+    F: FnMut(&str) -> Result<(), RenderError>,
+{
+    let chunk_bytes = if chunk_bytes == 0 {
+        DEFAULT_CHUNK_BYTES
+    } else {
+        chunk_bytes
+    };
+    let mut buffer = String::with_capacity(chunk_bytes.min(64 * 1024));
+    let result = {
+        let mut context =
+            RenderContext::with_chunks(&mut buffer, chunk_bytes, &mut on_chunk, limits);
+        view.render_with(&mut context)
+    };
+    result?;
+    if !buffer.is_empty() {
+        on_chunk(&buffer)?;
+    }
     Ok(())
 }

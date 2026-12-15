@@ -19,6 +19,36 @@ jobs:
       - run: cargo clippy -p silent-transform -p silent-node --all-targets -- -D warnings
       - run: cargo test -p silent-transform
 
+  backend-postgres:
+    name: backend-postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: silent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d silent"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p silent-app-orm --test postgres -- --ignored
+        env:
+          SILENT_PG_HOST: 127.0.0.1
+          SILENT_PG_PORT: "5432"
+          SILENT_PG_USER: postgres
+          SILENT_PG_PASSWORD: postgres
+          SILENT_PG_DATABASE: silent
+
   # Основной набор проверок: сборка, типы, юнит-тесты. Node 22 — нижняя
   # поддерживаемая версия (engines >=22), Node 26 — основная. TypeScript 7
   # и Vitest 5 работают на обеих версиях, поэтому отдельного Node 26-only

@@ -2,7 +2,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::error::RenderError;
-use crate::render::{render_with_limits, RenderContext, RenderLimits};
+use crate::render::{
+    render_with_limits, render_with_limits_to_chunks, render_with_limits_to_writer, RenderContext,
+    RenderLimits,
+};
 
 pub trait View {
     fn render(&self, out: &mut String);
@@ -24,11 +27,24 @@ pub trait View {
 
 pub trait ViewExt: View {
     fn render_to_writer<W: fmt::Write>(&self, writer: &mut W) -> fmt::Result {
-        writer.write_str(&self.render_to_string())
+        render_with_limits_to_writer(self, RenderLimits::unlimited(), writer)
+            .map_err(|_| fmt::Error)
     }
 
     fn render_with_limits(&self, limits: RenderLimits) -> Result<String, RenderError> {
         render_with_limits(self, limits)
+    }
+
+    fn render_with_limits_to_chunks<F>(
+        &self,
+        limits: RenderLimits,
+        chunk_bytes: usize,
+        on_chunk: F,
+    ) -> Result<(), RenderError>
+    where
+        F: FnMut(&str) -> Result<(), RenderError>,
+    {
+        render_with_limits_to_chunks(self, limits, chunk_bytes, on_chunk)
     }
 }
 

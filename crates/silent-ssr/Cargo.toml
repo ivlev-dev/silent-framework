@@ -29,3 +29,7 @@ required-features = ["tsx"]
 [[example]]
 name = "tsx_server"
 required-features = ["tsx"]
+
+[[example]]
+name = "bench_ssr"
+required-features = ["tsx"]
