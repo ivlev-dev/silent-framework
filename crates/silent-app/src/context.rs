@@ -6,7 +6,9 @@ use serde::de::DeserializeOwned;
 use silent_http::{HeaderValue, Method};
 use silent_httpd::Request;
 
+use crate::config::{Config, ConfigError};
 use crate::error::AppError;
+use crate::hot_reload::HotConfig;
 use crate::query::Query;
 use crate::response::deserialize_json;
 use crate::state::StateMap;
@@ -176,6 +178,34 @@ impl RequestContext {
         T: Send + Sync + 'static,
     {
         self.state.get::<T>()
+    }
+
+    pub fn hot_config(&self) -> Option<HotConfig> {
+        self.state.get::<HotConfig>().map(|hot| (*hot).clone())
+    }
+
+    pub fn config(&self) -> Option<Config> {
+        if let Some(hot) = self.state.get::<HotConfig>() {
+            return Some(hot.current());
+        }
+        self.state.get::<Config>().map(|config| (*config).clone())
+    }
+
+    pub fn config_opt<T>(&self, key: &str) -> Option<T>
+    where
+        T: DeserializeOwned,
+    {
+        self.config()?.get::<T>(key).ok().flatten()
+    }
+
+    pub fn config_require<T>(&self, key: &str) -> Result<T, ConfigError>
+    where
+        T: DeserializeOwned,
+    {
+        match self.config() {
+            Some(config) => config.require(key),
+            None => Err(ConfigError::invalid(key, "configuration is not registered")),
+        }
     }
 
     pub fn insert_extension<T>(&mut self, value: T)

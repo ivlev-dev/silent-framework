@@ -28,6 +28,7 @@ impl RequestContext {
         }
     }
 
+    #[inline]
     pub fn from_head(head: &RequestHead) -> Self {
         Self {
             method: head.method.clone(),
@@ -102,6 +103,7 @@ impl ResponseEncoder {
         }
     }
 
+    #[inline]
     pub fn start(&mut self, head: ResponseHead, body: BodyKind) -> Result<(), HttpError> {
         if self.started {
             return Err(HttpError::AlreadyStarted);
@@ -202,6 +204,7 @@ impl ResponseEncoder {
         Ok(())
     }
 
+    #[inline]
     pub fn reset(&mut self, context: RequestContext) {
         self.context = context;
         self.scratch.clear();
@@ -215,6 +218,7 @@ impl ResponseEncoder {
         self.head_pending = false;
     }
 
+    #[inline]
     pub fn write(&mut self, data: Bytes) -> Result<(), HttpError> {
         self.ensure_open()?;
         if data.is_empty() {
@@ -254,6 +258,7 @@ impl ResponseEncoder {
 
     /// Дописывает тело фиксированной длины прямо после заголовков, чтобы
     /// отправить ответ одним буфером без `writev`.
+    #[inline]
     pub fn write_inline(&mut self, data: &[u8]) -> Result<(), HttpError> {
         self.ensure_open()?;
         if data.is_empty() {
@@ -279,6 +284,7 @@ impl ResponseEncoder {
         }
     }
 
+    #[inline]
     pub fn finish(&mut self, trailers: &Headers) -> Result<(), HttpError> {
         self.ensure_open()?;
         if !self.send_body && !trailers.is_empty() {
@@ -315,27 +321,33 @@ impl ResponseEncoder {
         Ok(())
     }
 
+    #[inline]
     pub fn next_segment(&mut self) -> Option<Bytes> {
         self.flush_pending_head();
         self.queue.pop_front()
     }
 
+    #[inline]
     pub fn pending_segments(&self) -> usize {
         self.queue.len() + usize::from(self.head_pending)
     }
 
+    #[inline]
     pub fn is_done(&self) -> bool {
         self.finished
     }
 
+    #[inline]
     pub fn keep_alive(&self) -> bool {
         self.keep_alive
     }
 
+    #[inline]
     pub fn plan(&self) -> BodyKind {
         self.plan
     }
 
+    #[inline]
     pub fn fixed_output(&mut self) -> Option<(&[u8], &[Bytes])> {
         if !matches!(self.plan, BodyKind::Fixed(_) | BodyKind::None) {
             return None;

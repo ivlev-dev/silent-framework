@@ -157,7 +157,14 @@ impl Config {
             path: path.to_path_buf(),
             message: error.to_string(),
         })?;
-        let value: Value = serde_json::from_str(&contents).map_err(|error| ConfigError::Json {
+        Self::from_json_str_with_path(path, &contents)
+    }
+
+    pub(crate) fn from_json_str_with_path(
+        path: &Path,
+        contents: &str,
+    ) -> Result<Config, ConfigError> {
+        let value: Value = serde_json::from_str(contents).map_err(|error| ConfigError::Json {
             path: Some(path.to_path_buf()),
             message: error.to_string(),
         })?;
@@ -190,6 +197,9 @@ impl Config {
 
 impl Injectable for Config {
     fn inject(ctx: &AppContext) -> Result<Self, DiError> {
+        if let Some(hot) = ctx.resolve_optional_arc::<crate::hot_reload::HotConfig>() {
+            return Ok(hot.current());
+        }
         ctx.resolve::<Config>()
     }
 }

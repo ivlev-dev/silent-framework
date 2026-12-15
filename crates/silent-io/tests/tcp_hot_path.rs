@@ -189,6 +189,40 @@ fn read_buf_collects_all_bytes() {
 }
 
 #[test]
+fn short_writes_and_vectored_writes_preserve_order() {
+    let runtime = Runtime::new().expect("runtime");
+    let listener = TcpListener::bind(loopback(0)).expect("listener");
+    let address = listener.local_addr();
+    let server = runtime.spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        stream
+            .write_all_vectored(&[b"alpha", b"", b"-beta"])
+            .await
+            .expect("vectored write");
+        stream.write_all(b"-gamma").await.expect("write");
+        stream
+            .write_all(b"-delta-epsilon-zeta-eta-theta")
+            .await
+            .expect("write");
+        stream.shutdown(Shutdown::Write).await.expect("shutdown");
+    });
+    let client_thread = thread::spawn(move || {
+        let mut stream = connect(address);
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).expect("read");
+        received
+    });
+    runtime
+        .block_on(server)
+        .expect("block_on")
+        .expect("server task");
+    assert_eq!(
+        client_thread.join().expect("client"),
+        b"alpha-beta-gamma-delta-epsilon-zeta-eta-theta"
+    );
+}
+
+#[test]
 fn write_all_zero_copy_sends_large_response() {
     const SIZE: usize = 1 << 20;
     let runtime = Runtime::new().expect("runtime");

@@ -515,20 +515,21 @@ impl Core {
         let mut future = pin!(future);
         let mut context = Context::from_waker(&self.main_waker);
         self.main_ready.set(true);
+        self.pump();
         loop {
-            self.pump();
             if self.main_ready.replace(false) {
                 if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
                     return Ok(output);
                 }
             }
             self.run_tasks();
-            self.reap();
             self.pump();
             if self.main_ready.get() || self.has_ready_tasks() {
                 continue;
             }
             self.wait()?;
+            self.reap();
+            self.pump();
         }
     }
 
@@ -567,6 +568,9 @@ impl Core {
     }
 
     fn pump(&self) {
+        if !waker::has_local_pending() && !self.wake.has_pending() {
+            return;
+        }
         let mut local = self.local_ready.borrow_mut();
         local.clear();
         waker::drain_local(&self.wake, &mut local);
@@ -589,11 +593,13 @@ impl Core {
     }
 
     fn pump_buffer_waiters(&self) {
-        let pool = match self.provided.borrow().as_ref() {
-            Some(pool) => Rc::clone(pool),
-            None => return,
+        let waiters = {
+            let provided = self.provided.borrow();
+            let Some(pool) = provided.as_ref() else {
+                return;
+            };
+            pool.take_waiters()
         };
-        let waiters = pool.take_waiters();
         if waiters.is_empty() {
             return;
         }

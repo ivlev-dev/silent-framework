@@ -1,31 +1,73 @@
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use bytes::{Bytes, BytesMut};
 
 use crate::error::HttpError;
 use crate::util::{is_token, is_valid_header_value};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct HeaderName(Bytes);
+#[derive(Clone)]
+enum NameRepr {
+    Static(&'static [u8]),
+    Shared(Bytes),
+}
+
+#[derive(Clone)]
+pub struct HeaderName(NameRepr);
+
+fn known_name(raw: &[u8]) -> Option<&'static [u8]> {
+    const KNOWN: [&[u8]; 18] = [
+        b"host",
+        b"connection",
+        b"content-length",
+        b"content-type",
+        b"transfer-encoding",
+        b"expect",
+        b"upgrade",
+        b"user-agent",
+        b"accept",
+        b"accept-encoding",
+        b"accept-language",
+        b"authorization",
+        b"cache-control",
+        b"if-modified-since",
+        b"if-none-match",
+        b"range",
+        b"server",
+        b"date",
+    ];
+    KNOWN
+        .iter()
+        .copied()
+        .find(|name| name.len() == raw.len() && name.eq_ignore_ascii_case(raw))
+}
 
 impl HeaderName {
+    #[inline]
     pub(crate) fn from_bytes_trusted(bytes: Bytes) -> Self {
-        Self(bytes)
+        if let Some(name) = known_name(&bytes) {
+            return Self(NameRepr::Static(name));
+        }
+        Self(NameRepr::Shared(bytes))
     }
 
+    #[inline]
     pub(crate) fn from_static_trusted(raw: &'static str) -> Self {
-        Self(Bytes::from_static(raw.as_bytes()))
+        Self(NameRepr::Static(raw.as_bytes()))
     }
 
     #[inline]
     pub fn parse(raw: &[u8]) -> Result<Self, HttpError> {
+        if let Some(name) = known_name(raw) {
+            return Ok(Self(NameRepr::Static(name)));
+        }
         if !is_token(raw) {
             return Err(HttpError::InvalidHeaderName);
         }
         let mut bytes = BytesMut::with_capacity(raw.len());
         bytes.extend_from_slice(raw);
         bytes.make_ascii_lowercase();
-        Ok(Self(bytes.freeze()))
+        Ok(Self(NameRepr::Shared(bytes.freeze())))
     }
 
     pub fn from_static(raw: &'static str) -> Result<Self, HttpError> {
@@ -33,29 +75,51 @@ impl HeaderName {
         if !is_token(bytes) || bytes.iter().any(u8::is_ascii_uppercase) {
             return Err(HttpError::InvalidHeaderName);
         }
-        Ok(Self(Bytes::from_static(bytes)))
+        Ok(Self(NameRepr::Static(bytes)))
     }
 
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            NameRepr::Static(bytes) => bytes,
+            NameRepr::Shared(bytes) => bytes,
+        }
     }
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).unwrap_or_default()
+        std::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.as_bytes().len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.as_bytes().is_empty()
     }
 
     #[inline]
     pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
-        self.0.eq_ignore_ascii_case(other.as_bytes())
+        self.as_bytes().eq_ignore_ascii_case(other.as_bytes())
+    }
+}
+
+impl PartialEq for HeaderName {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for HeaderName {}
+
+impl Hash for HeaderName {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
     }
 }
 
@@ -87,16 +151,42 @@ impl fmt::Display for HeaderName {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct HeaderValue(Bytes);
+const INLINE_VALUE: usize = 23;
+
+#[derive(Clone)]
+enum ValueRepr {
+    Inline { len: u8, bytes: [u8; INLINE_VALUE] },
+    Shared(Bytes),
+}
+
+#[derive(Clone)]
+pub struct HeaderValue(ValueRepr);
 
 impl HeaderValue {
-    pub(crate) fn from_bytes_trusted(bytes: Bytes) -> Self {
-        Self(bytes)
+    #[inline]
+    fn inline_bytes(raw: &[u8]) -> Self {
+        let mut inline = [0u8; INLINE_VALUE];
+        inline[..raw.len()].copy_from_slice(raw);
+        Self(ValueRepr::Inline {
+            len: raw.len() as u8,
+            bytes: inline,
+        })
     }
 
+    #[inline]
+    pub(crate) fn from_bytes_trusted(bytes: Bytes) -> Self {
+        if bytes.len() <= INLINE_VALUE {
+            return Self::inline_bytes(&bytes);
+        }
+        Self(ValueRepr::Shared(bytes))
+    }
+
+    #[inline]
     pub(crate) fn from_static_trusted(raw: &'static str) -> Self {
-        Self(Bytes::from_static(raw.as_bytes()))
+        if raw.len() <= INLINE_VALUE {
+            return Self::inline_bytes(raw.as_bytes());
+        }
+        Self(ValueRepr::Shared(Bytes::from_static(raw.as_bytes())))
     }
 
     #[inline]
@@ -104,7 +194,10 @@ impl HeaderValue {
         if !is_valid_header_value(raw) {
             return Err(HttpError::InvalidHeaderValue);
         }
-        Ok(Self(Bytes::copy_from_slice(raw)))
+        if raw.len() <= INLINE_VALUE {
+            return Ok(Self::inline_bytes(raw));
+        }
+        Ok(Self(ValueRepr::Shared(Bytes::copy_from_slice(raw))))
     }
 
     pub fn from_static(raw: &'static str) -> Result<Self, HttpError> {
@@ -112,28 +205,53 @@ impl HeaderValue {
         if !is_valid_header_value(bytes) {
             return Err(HttpError::InvalidHeaderValue);
         }
-        Ok(Self(Bytes::from_static(bytes)))
+        if bytes.len() <= INLINE_VALUE {
+            return Ok(Self::inline_bytes(bytes));
+        }
+        Ok(Self(ValueRepr::Shared(Bytes::from_static(bytes))))
     }
 
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            ValueRepr::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            ValueRepr::Shared(bytes) => bytes,
+        }
     }
 
     pub fn to_str(&self) -> Result<&str, HttpError> {
-        std::str::from_utf8(&self.0).map_err(|_| HttpError::InvalidHeaderValue)
+        std::str::from_utf8(self.as_bytes()).map_err(|_| HttpError::InvalidHeaderValue)
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.as_bytes().len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.as_bytes().is_empty()
     }
 
     #[inline]
     pub fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool {
-        self.0.eq_ignore_ascii_case(other)
+        self.as_bytes().eq_ignore_ascii_case(other)
+    }
+}
+
+impl PartialEq for HeaderValue {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for HeaderValue {}
+
+impl Hash for HeaderValue {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
     }
 }
 
@@ -155,6 +273,6 @@ impl TryFrom<&[u8]> for HeaderValue {
 
 impl fmt::Debug for HeaderValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:?}", String::from_utf8_lossy(&self.0))
+        write!(formatter, "{:?}", String::from_utf8_lossy(self.as_bytes()))
     }
 }

@@ -21,6 +21,7 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
+    #[inline]
     pub fn path(&self) -> &[u8] {
         let target: &[u8] = self.target.as_ref();
         match target.iter().position(|&byte| byte == b'?') {
@@ -29,10 +30,12 @@ impl RequestHead {
         }
     }
 
+    #[inline]
     pub fn host(&self) -> Option<&crate::header::HeaderValue> {
         self.headers.get_str("host")
     }
 
+    #[inline]
     pub fn is_keep_alive(&self) -> bool {
         match self.version {
             Version::Http11 => !self.headers.has_connection_token(b"close"),
@@ -40,18 +43,22 @@ impl RequestHead {
         }
     }
 
+    #[inline]
     pub fn expects_continue(&self) -> bool {
         self.version == Version::Http11 && self.headers.has_expect_continue()
     }
 
+    #[inline]
     pub fn is_connect(&self) -> bool {
         matches!(&self.method, Method::Connect)
     }
 
+    #[inline]
     pub fn is_upgrade(&self) -> bool {
         self.headers.has_connection_token(b"upgrade") && self.headers.has_upgrade_header()
     }
 
+    #[inline]
     pub fn is_tunnel_candidate(&self) -> bool {
         self.is_connect() || self.is_upgrade()
     }
@@ -136,18 +143,22 @@ impl RequestDecoder {
         &self.limits
     }
 
+    #[inline]
     pub fn buffered(&self) -> usize {
         self.buffer.len()
     }
 
+    #[inline]
     pub fn read_buffer(&mut self) -> &mut BytesMut {
         &mut self.buffer
     }
 
+    #[inline]
     pub fn is_tunnel(&self) -> bool {
         self.state == DecoderState::Tunnel
     }
 
+    #[inline]
     pub fn is_failed(&self) -> bool {
         self.failed
     }
@@ -168,6 +179,7 @@ impl RequestDecoder {
         self.poll()
     }
 
+    #[inline]
     pub fn poll(&mut self) -> Result<Progress, HttpError> {
         match self.advance() {
             Ok(progress) => Ok(progress),
@@ -202,6 +214,7 @@ impl RequestDecoder {
         self.cached_head = None;
     }
 
+    #[inline]
     fn advance(&mut self) -> Result<Progress, HttpError> {
         if self.failed {
             return Err(HttpError::Poisoned);
@@ -275,6 +288,7 @@ impl RequestDecoder {
         self.line_len = None;
     }
 
+    #[inline]
     fn try_parse_head(&mut self) -> Result<Option<RequestHead>, HttpError> {
         if let Some((raw, head)) = &self.cached_head {
             if self.buffer.len() >= raw.len() && raw.as_ref() == &self.buffer[..raw.len()] {

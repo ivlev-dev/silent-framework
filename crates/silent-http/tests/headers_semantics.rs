@@ -354,6 +354,47 @@ fn total_bytes_and_len_track_every_operation() {
 }
 
 #[test]
+fn header_value_inline_boundary_preserves_behavior() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    for length in [0usize, 1, 22, 23, 24, 48] {
+        let raw: String = std::iter::repeat_n('v', length).collect();
+        let parsed = HeaderValue::parse(raw.as_bytes()).unwrap();
+        let statik = HeaderValue::from_static(Box::leak(raw.clone().into_boxed_str())).unwrap();
+        let cloned = parsed.clone();
+        assert_eq!(parsed.as_bytes(), raw.as_bytes());
+        assert_eq!(parsed, cloned);
+        assert_eq!(parsed, statik);
+        assert_eq!(parsed.len(), length);
+        let mut first = DefaultHasher::new();
+        let mut second = DefaultHasher::new();
+        parsed.hash(&mut first);
+        statik.hash(&mut second);
+        assert_eq!(first.finish(), second.finish());
+    }
+}
+
+#[test]
+fn known_header_names_compare_equal_to_parsed_names() {
+    for name in [
+        "Host",
+        "CONNECTION",
+        "Content-Length",
+        "X-Custom-Header",
+        "Range",
+    ] {
+        let parsed = HeaderName::parse(name.as_bytes()).unwrap();
+        let lower = name.to_ascii_lowercase();
+        let from_static =
+            HeaderName::from_static(Box::leak(name.to_ascii_lowercase().into_boxed_str())).unwrap();
+        assert_eq!(parsed.as_str(), lower);
+        assert_eq!(parsed, from_static);
+        assert!(parsed.eq_ignore_ascii_case(&lower));
+    }
+}
+
+#[test]
 fn error_variants_expose_expected_messages() {
     assert_eq!(
         HttpError::InvalidHeaderName.message(),

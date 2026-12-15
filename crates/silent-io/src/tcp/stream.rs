@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::io::IoSlice;
 use std::net::{Shutdown as StdShutdown, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::BufMut;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::error::{Error, Result};
 use crate::op::IoOp;
@@ -100,6 +101,7 @@ impl TcpStream {
     /// multishot-`recv` и общий пул буферов worker'а; данные копируются в
     /// `buffer`, после чего буфер возвращается в пул. Параллельные вызовы
     /// `read`/`read_buf` на одном `TcpStream` не поддерживаются.
+    #[inline]
     pub async fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
@@ -119,6 +121,7 @@ impl TcpStream {
     }
 
     /// Читает не больше `limit` байт в `BufMut`.
+    #[inline]
     pub async fn read_buf_limited<B: BufMut>(&self, buffer: &mut B, limit: usize) -> Result<usize> {
         if limit == 0 || buffer.remaining_mut() == 0 {
             return Ok(0);
@@ -148,11 +151,41 @@ impl TcpStream {
         Ok(read)
     }
 
+    #[inline]
     pub async fn write(&self, buffer: &[u8]) -> Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
+        if buffer.len() < ZERO_COPY_THRESHOLD {
+            if let Some(written) = self.try_send(buffer)? {
+                return Ok(written);
+            }
+        }
         IoOp::write(self.fd.as_raw_fd(), buffer)?.await
+    }
+
+    fn try_send(&self, buffer: &[u8]) -> Result<Option<usize>> {
+        let socket = SockRef::from(&self.fd);
+        loop {
+            match socket.send_with_flags(buffer, libc::MSG_NOSIGNAL) {
+                Ok(written) => return Ok(Some(written)),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn try_send_vectored(&self, slices: &[IoSlice<'_>]) -> Result<Option<usize>> {
+        let socket = SockRef::from(&self.fd);
+        loop {
+            match socket.send_vectored_with_flags(slices, libc::MSG_NOSIGNAL) {
+                Ok(written) => return Ok(Some(written)),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Записывает буфер целиком.
@@ -160,11 +193,25 @@ impl TcpStream {
     /// Для буферов от [`ZERO_COPY_THRESHOLD`] сначала пробует `send_zc`;
     /// если ядро не поддерживает zero-copy, автоматически переходит на
     /// обычный `write`. Малые ответы всегда пишутся через `write`.
+    #[inline]
     pub async fn write_all(&self, buffer: &[u8]) -> Result<()> {
-        if buffer.len() >= ZERO_COPY_THRESHOLD
-            && buffer.len() <= ZERO_COPY_MAX
-            && self.write_zero_copy(buffer).await?
-        {
+        if buffer.len() < ZERO_COPY_THRESHOLD {
+            let mut remaining = buffer;
+            while !remaining.is_empty() {
+                match self.try_send(remaining)? {
+                    Some(0) => return Err(Error::Closed),
+                    Some(written) => {
+                        remaining = &remaining[written.min(remaining.len())..];
+                    }
+                    None => {
+                        self.write_all_inner(remaining).await?;
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if buffer.len() <= ZERO_COPY_MAX && self.write_zero_copy(buffer).await? {
             return Ok(());
         }
         self.write_all_inner(buffer).await
@@ -187,7 +234,9 @@ impl TcpStream {
                 iov_base: std::ptr::null_mut(),
                 iov_len: 0,
             }; MAX_VECTORED];
+            let mut slices = [IoSlice::new(&[]); MAX_VECTORED];
             let mut count = 0usize;
+            let mut total = 0usize;
             let mut cursor = index;
             let mut cursor_offset = offset;
             while cursor < parts.len() && count < MAX_VECTORED {
@@ -197,6 +246,8 @@ impl TcpStream {
                         iov_base: data.as_ptr() as *mut libc::c_void,
                         iov_len: data.len(),
                     };
+                    slices[count] = IoSlice::new(data);
+                    total = total.saturating_add(data.len());
                     count += 1;
                 }
                 cursor += 1;
@@ -205,7 +256,14 @@ impl TcpStream {
             if count == 0 {
                 break;
             }
-            let written = IoOp::write_vectored(self.fd.as_raw_fd(), &iovecs[..count])?.await?;
+            let written = if total < ZERO_COPY_THRESHOLD {
+                match self.try_send_vectored(&slices[..count])? {
+                    Some(written) => written,
+                    None => IoOp::write_vectored(self.fd.as_raw_fd(), &iovecs[..count])?.await?,
+                }
+            } else {
+                IoOp::write_vectored(self.fd.as_raw_fd(), &iovecs[..count])?.await?
+            };
             if written == 0 {
                 return Err(Error::Closed);
             }

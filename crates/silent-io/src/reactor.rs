@@ -54,7 +54,7 @@ pub(crate) struct Reactor {
 
 impl Reactor {
     pub(crate) fn new(entries: u32, wake: Arc<WakeQueue>, runtime: u64) -> Result<Self> {
-        let ring = IoUring::new(entries)?;
+        let ring = build_ring(entries)?;
         let mut reactor = Self {
             ring,
             ops: Slab::with_capacity((entries as usize).max(16) * 2),
@@ -307,15 +307,14 @@ impl Reactor {
             return;
         }
         let id = user_data as usize;
-        if matches!(self.ops.get(id), Some(OpKind::Request(_))) {
-            if let Some(OpKind::Request(completion)) = self.ops.remove(id) {
-                completion.complete(result);
-            }
-            return;
-        }
         let action = match self.ops.get(id) {
             None => return,
-            Some(OpKind::Request(_)) => return,
+            Some(OpKind::Request(_)) => {
+                if let Some(OpKind::Request(completion)) = self.ops.remove(id) {
+                    completion.complete(result);
+                }
+                return;
+            }
             Some(OpKind::ZeroCopy { completion, state }) => Action::ZeroCopy {
                 completion: Rc::clone(completion),
                 state: Rc::clone(state),
@@ -404,5 +403,28 @@ impl Reactor {
                 Err(error) => return Err(Error::Io(error)),
             }
         }
+    }
+}
+
+fn build_ring(entries: u32) -> Result<IoUring> {
+    let mut builder = IoUring::builder();
+    builder
+        .setup_coop_taskrun()
+        .setup_taskrun_flag()
+        .setup_single_issuer()
+        .setup_defer_taskrun()
+        .setup_no_sqarray();
+    if let Ok(ring) = builder.build(entries) {
+        return Ok(ring);
+    }
+    let mut builder = IoUring::builder();
+    builder
+        .setup_coop_taskrun()
+        .setup_taskrun_flag()
+        .setup_single_issuer()
+        .setup_defer_taskrun();
+    match builder.build(entries) {
+        Ok(ring) => Ok(ring),
+        Err(_) => IoUring::new(entries).map_err(Error::Io),
     }
 }

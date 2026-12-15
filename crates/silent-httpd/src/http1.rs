@@ -115,7 +115,11 @@ async fn serve_inner<T: Transport, S: Service>(
             let head = pending_head
                 .take()
                 .ok_or_else(|| io::Error::other("HTTP/1.1: тело без head"))?;
-            let body = Bytes::from(std::mem::take(&mut pending_body));
+            let body = if pending_body.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::from(std::mem::take(&mut pending_body))
+            };
             continue_sent = false;
             let upgrade_requested = head.is_upgrade();
             let context = RequestContext::from_head(&head);
@@ -311,8 +315,12 @@ async fn write_response<T: Transport>(
         stream,
         ..
     } = response;
-    let mut head = ResponseHead::new(status);
-    head.headers = headers;
+    let head = ResponseHead {
+        version: Version::Http11,
+        status,
+        reason: None,
+        headers,
+    };
     let send_body = status.allows_body() && !is_head && !(is_connect && status.is_success());
     if let Some(mut stream) = stream {
         let plan = if send_body {
@@ -376,6 +384,18 @@ async fn write_parts<T: Transport>(
     head: &[u8],
     body: &[Bytes],
 ) -> io::Result<()> {
+    if body.is_empty() {
+        if head.is_empty() {
+            return Ok(());
+        }
+        return transport.write_all(head).await;
+    }
+    if head.is_empty() && body.len() == 1 {
+        if body[0].is_empty() {
+            return Ok(());
+        }
+        return transport.write_all(&body[0]).await;
+    }
     if body.len() + 1 > MAX_WRITE_PARTS {
         if !head.is_empty() {
             transport.write_all(head).await?;

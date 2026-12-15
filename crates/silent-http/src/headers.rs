@@ -15,6 +15,24 @@ const SPECIAL_CONTENT_LENGTH: u8 = 1 << 2;
 const SPECIAL_TRANSFER_ENCODING: u8 = 1 << 3;
 const SPECIAL_EXPECT: u8 = 1 << 4;
 const SPECIAL_UPGRADE: u8 = 1 << 5;
+const CONNECTION_CLOSE: u8 = 1 << 0;
+const CONNECTION_KEEP_ALIVE: u8 = 1 << 1;
+const CONNECTION_UPGRADE: u8 = 1 << 2;
+
+fn connection_tokens(value: &[u8]) -> u8 {
+    let mut flags = 0u8;
+    for token in value.split(|&byte| byte == b',') {
+        let token = trim_ows(token);
+        if token.eq_ignore_ascii_case(b"close") {
+            flags |= CONNECTION_CLOSE;
+        } else if token.eq_ignore_ascii_case(b"keep-alive") {
+            flags |= CONNECTION_KEEP_ALIVE;
+        } else if token.eq_ignore_ascii_case(b"upgrade") {
+            flags |= CONNECTION_UPGRADE;
+        }
+    }
+    flags
+}
 
 fn special_bit(name: &[u8]) -> u8 {
     match name.len() {
@@ -33,6 +51,7 @@ pub struct Headers {
     entries: smallvec::SmallVec<[Entry; 4]>,
     total_bytes: usize,
     special: u8,
+    connection: u8,
 }
 
 impl Headers {
@@ -45,25 +64,31 @@ impl Headers {
             entries: smallvec::SmallVec::with_capacity(capacity),
             total_bytes: 0,
             special: 0,
+            connection: 0,
         }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    #[inline]
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
     }
 
+    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> + '_ {
         self.entries.iter().map(|entry| (&entry.name, &entry.value))
     }
 
+    #[inline]
     pub fn get(&self, name: &HeaderName) -> Option<&HeaderValue> {
         self.entries
             .iter()
@@ -71,6 +96,7 @@ impl Headers {
             .map(|entry| &entry.value)
     }
 
+    #[inline]
     pub fn get_str(&self, name: &str) -> Option<&HeaderValue> {
         let bit = special_bit(name.as_bytes());
         if bit != 0 && self.special & bit == 0 {
@@ -92,6 +118,7 @@ impl Headers {
             .map(|entry| &entry.value)
     }
 
+    #[inline]
     pub fn get_all_str<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a HeaderValue> + 'a {
         self.entries
             .iter()
@@ -99,6 +126,7 @@ impl Headers {
             .map(|entry| &entry.value)
     }
 
+    #[inline]
     pub fn count_str(&self, name: &str) -> usize {
         let bit = special_bit(name.as_bytes());
         if bit != 0 && self.special & bit == 0 {
@@ -110,6 +138,7 @@ impl Headers {
             .count()
     }
 
+    #[inline]
     pub fn contains_str(&self, name: &str) -> bool {
         let bit = special_bit(name.as_bytes());
         if bit != 0 && self.special & bit == 0 {
@@ -120,9 +149,19 @@ impl Headers {
             .any(|entry| entry.name.eq_ignore_ascii_case(name))
     }
 
+    #[inline]
     pub(crate) fn has_connection_token(&self, token: &[u8]) -> bool {
         if self.special & SPECIAL_CONNECTION == 0 {
             return false;
+        }
+        if token.eq_ignore_ascii_case(b"close") {
+            return self.connection & CONNECTION_CLOSE != 0;
+        }
+        if token.eq_ignore_ascii_case(b"keep-alive") {
+            return self.connection & CONNECTION_KEEP_ALIVE != 0;
+        }
+        if token.eq_ignore_ascii_case(b"upgrade") {
+            return self.connection & CONNECTION_UPGRADE != 0;
         }
         self.entries
             .iter()
@@ -136,6 +175,7 @@ impl Headers {
             })
     }
 
+    #[inline]
     pub(crate) fn has_expect_continue(&self) -> bool {
         if self.special & SPECIAL_EXPECT == 0 {
             return false;
@@ -152,33 +192,20 @@ impl Headers {
             })
     }
 
+    #[inline]
     pub(crate) fn has_upgrade_header(&self) -> bool {
         self.special & SPECIAL_UPGRADE != 0
     }
 
+    #[inline]
     pub(crate) fn connection_flags(&self) -> (bool, bool) {
-        let mut upgrade = false;
-        let mut close = false;
-        if self.special & SPECIAL_CONNECTION == 0 {
-            return (upgrade, close);
-        }
-        for entry in &self.entries {
-            if !entry.name.as_bytes().eq_ignore_ascii_case(b"connection") {
-                continue;
-            }
-            for token in entry.value.as_bytes().split(|&byte| byte == b',') {
-                let token = trim_ows(token);
-                if token.eq_ignore_ascii_case(b"upgrade") {
-                    upgrade = true;
-                }
-                if token.eq_ignore_ascii_case(b"close") {
-                    close = true;
-                }
-            }
-        }
-        (upgrade, close)
+        (
+            self.connection & CONNECTION_UPGRADE != 0,
+            self.connection & CONNECTION_CLOSE != 0,
+        )
     }
 
+    #[inline]
     pub(crate) fn remove_framing(&mut self, drop_connection: bool) {
         let mut mask = SPECIAL_CONTENT_LENGTH | SPECIAL_TRANSFER_ENCODING;
         if drop_connection {
@@ -214,12 +241,18 @@ impl Headers {
         })
     }
 
+    #[inline]
     pub fn append(&mut self, name: HeaderName, value: HeaderValue) {
         self.total_bytes += name.len() + value.len();
-        self.special |= special_bit(name.as_bytes());
+        let bit = special_bit(name.as_bytes());
+        self.special |= bit;
+        if bit == SPECIAL_CONNECTION {
+            self.connection |= connection_tokens(value.as_bytes());
+        }
         self.entries.push(Entry { name, value });
     }
 
+    #[inline]
     pub fn append_str(&mut self, name: &str, value: &str) -> Result<(), HttpError> {
         let name = HeaderName::parse(name.as_bytes())?;
         let value = HeaderValue::parse(value.as_bytes())?;
@@ -227,6 +260,7 @@ impl Headers {
         Ok(())
     }
 
+    #[inline]
     pub fn append_static(
         &mut self,
         name: &'static str,
@@ -274,17 +308,24 @@ impl Headers {
         self.entries.clear();
         self.total_bytes = 0;
         self.special = 0;
+        self.connection = 0;
     }
 
     fn recompute(&mut self) {
         let mut total = 0usize;
         let mut special = 0u8;
+        let mut connection = 0u8;
         for entry in &self.entries {
             total += entry.name.len() + entry.value.len();
-            special |= special_bit(entry.name.as_bytes());
+            let bit = special_bit(entry.name.as_bytes());
+            special |= bit;
+            if bit == SPECIAL_CONNECTION {
+                connection |= connection_tokens(entry.value.as_bytes());
+            }
         }
         self.total_bytes = total;
         self.special = special;
+        self.connection = connection;
     }
 }
 

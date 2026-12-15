@@ -9,7 +9,7 @@
 //! spill-памяти ограничивают удержание данных.
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::mem;
 use std::rc::{Rc, Weak};
 
@@ -79,19 +79,15 @@ fn page_size() -> usize {
     }
 }
 
-struct PoolState {
-    tail: u16,
-    free: u16,
-    waiters: Vec<Weak<RecvSlot>>,
-}
-
 pub(crate) struct BufferPool {
     bgid: u16,
     entries: u16,
     mask: u16,
     ring: RingMemory,
     buffers: Vec<UnsafeCell<Box<[u8]>>>,
-    state: RefCell<PoolState>,
+    tail: Cell<u16>,
+    free: Cell<u16>,
+    waiters: RefCell<Vec<Weak<RecvSlot>>>,
 }
 
 impl BufferPool {
@@ -121,11 +117,9 @@ impl BufferPool {
             mask: entries - 1,
             ring: memory,
             buffers,
-            state: RefCell::new(PoolState {
-                tail: 0,
-                free: entries,
-                waiters: Vec::new(),
-            }),
+            tail: Cell::new(0),
+            free: Cell::new(entries),
+            waiters: RefCell::new(Vec::new()),
         });
         pool.publish_all();
         // SAFETY: the ring lives in `pool.ring`, is page aligned, holds `entries`
@@ -152,16 +146,17 @@ impl BufferPool {
     }
 
     pub(crate) fn has_free(&self) -> bool {
-        self.state.borrow().free > 0
+        self.free.get() > 0
     }
 
     fn publish_all(&self) {
-        let mut state = self.state.borrow_mut();
+        let mut tail = 0u16;
         for bid in 0..self.entries {
-            self.write_entry(state.tail, bid);
-            state.tail = state.tail.wrapping_add(1);
+            self.write_entry(tail, bid);
+            tail = tail.wrapping_add(1);
         }
-        self.publish_tail(state.tail);
+        self.publish_tail(tail);
+        self.tail.set(tail);
     }
 
     fn write_entry(&self, tail: u16, bid: u16) {
@@ -187,46 +182,50 @@ impl BufferPool {
     }
 
     pub(crate) fn mark_consumed(&self) {
-        let mut state = self.state.borrow_mut();
-        state.free = state.free.saturating_sub(1);
+        self.free.set(self.free.get().saturating_sub(1));
     }
 
     pub(crate) fn return_buffer(&self, bid: u16) {
         if bid >= self.entries {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        self.write_entry(state.tail, bid);
-        state.tail = state.tail.wrapping_add(1);
-        self.publish_tail(state.tail);
-        state.free = state.free.saturating_add(1).min(self.entries);
+        let tail = self.tail.get();
+        self.write_entry(tail, bid);
+        let next = tail.wrapping_add(1);
+        self.tail.set(next);
+        self.publish_tail(next);
+        self.free
+            .set(self.free.get().saturating_add(1).min(self.entries));
     }
 
     pub(crate) fn wait_for_buffer(&self, slot: &Rc<RecvSlot>) {
         if !slot.begin_waiting() {
             return;
         }
-        self.state.borrow_mut().waiters.push(Rc::downgrade(slot));
+        self.waiters.borrow_mut().push(Rc::downgrade(slot));
     }
 
     pub(crate) fn take_waiters(&self) -> Vec<Rc<RecvSlot>> {
-        let mut state = self.state.borrow_mut();
-        let available = usize::from(state.free);
-        if available == 0 || state.waiters.is_empty() {
+        let available = usize::from(self.free.get());
+        if available == 0 {
             return Vec::new();
         }
-        let mut waiters = Vec::with_capacity(available.min(state.waiters.len()));
-        while waiters.len() < available {
-            let Some(weak) = state.waiters.pop() else {
+        let mut waiters = self.waiters.borrow_mut();
+        if waiters.is_empty() {
+            return Vec::new();
+        }
+        let mut ready = Vec::with_capacity(available.min(waiters.len()));
+        while ready.len() < available {
+            let Some(weak) = waiters.pop() else {
                 break;
             };
             let Some(slot) = weak.upgrade() else {
                 continue;
             };
             if slot.end_waiting() {
-                waiters.push(slot);
+                ready.push(slot);
             }
         }
-        waiters
+        ready
     }
 }

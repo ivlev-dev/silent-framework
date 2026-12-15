@@ -142,6 +142,36 @@ fn supports_post_body_and_pipelining() {
 }
 
 #[test]
+fn pipelined_responses_keep_order_and_complete() {
+    const REQUESTS: usize = 32;
+    let address = start_server();
+    let mut client = Client::connect(address);
+    let mut batch = Vec::new();
+    for index in 0..REQUESTS {
+        if index % 2 == 0 {
+            batch.extend_from_slice(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n");
+        } else {
+            batch.extend_from_slice(b"GET /missing HTTP/1.1\r\nHost: test\r\n\r\n");
+        }
+    }
+    batch.extend_from_slice(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    client.send(&batch);
+    for index in 0..REQUESTS {
+        let (status, _, body) = client.response(true);
+        if index % 2 == 0 {
+            assert_eq!(status, 200);
+            assert_eq!(body, b"hello");
+        } else {
+            assert_eq!(status, 404);
+            assert_eq!(body, b"not found");
+        }
+    }
+    let (status, _, body) = client.response(true);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello");
+}
+
+#[test]
 fn supports_chunked_request() {
     let address = start_server();
     let mut client = Client::connect(address);

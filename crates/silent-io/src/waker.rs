@@ -9,6 +9,7 @@ use std::thread::{self, ThreadId};
 
 thread_local! {
     static LOCAL_WAKES: RefCell<Vec<(usize, WakeKey)>> = const { RefCell::new(Vec::new()) };
+    static LOCAL_PENDING: Cell<usize> = const { Cell::new(0) };
     static THREAD_ID: ThreadId = thread::current().id();
     static CURRENT_TASK: Cell<Option<TaskTag>> = const { Cell::new(None) };
 }
@@ -137,7 +138,14 @@ impl WakeQueue {
         signal(self.fd.as_raw_fd());
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn drain_into(&self, output: &mut Vec<WakeKey>) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if self.pending.swap(0, Ordering::AcqRel) == 0 {
             return;
         }
@@ -187,6 +195,11 @@ impl TaskWaker {
 
 pub(crate) fn push_local(queue: &WakeQueue, key: WakeKey) {
     LOCAL_WAKES.with(|local| local.borrow_mut().push((queue.identity(), key)));
+    LOCAL_PENDING.with(|pending| pending.set(pending.get() + 1));
+}
+
+pub(crate) fn has_local_pending() -> bool {
+    LOCAL_PENDING.with(Cell::get) != 0
 }
 
 pub(crate) fn discard_local(queue: &WakeQueue) {
@@ -195,16 +208,24 @@ pub(crate) fn discard_local(queue: &WakeQueue) {
 }
 
 pub(crate) fn drain_local(queue: &WakeQueue, output: &mut Vec<WakeKey>) {
+    if LOCAL_PENDING.with(Cell::get) == 0 {
+        return;
+    }
     let identity = queue.identity();
     LOCAL_WAKES.with(|local| {
         let mut local = local.borrow_mut();
         let mut index = 0;
+        let mut drained = 0usize;
         while index < local.len() {
             if local[index].0 == identity {
                 output.push(local.swap_remove(index).1);
+                drained += 1;
             } else {
                 index += 1;
             }
+        }
+        if drained > 0 {
+            LOCAL_PENDING.with(|pending| pending.set(pending.get().saturating_sub(drained)));
         }
     });
 }

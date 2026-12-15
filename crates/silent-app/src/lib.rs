@@ -16,6 +16,7 @@ mod extract;
 mod form;
 mod handler;
 mod health;
+mod hot_reload;
 mod json_limits;
 mod jwt;
 mod lifecycle;
@@ -55,6 +56,7 @@ pub use extract::{FromRequest, Header, Path};
 pub use form::{BodyLimit, Form, DEFAULT_FORM_BODY_LIMIT};
 pub use handler::{BoxFuture, Handler};
 pub use health::Health;
+pub use hot_reload::HotConfig;
 pub use json_limits::*;
 pub use jwt::{
     Audience, Jwt, JwtAlgorithm, JwtAuth, JwtClaims, JwtConfig, JwtError, JwtKey, JwtKeySet,

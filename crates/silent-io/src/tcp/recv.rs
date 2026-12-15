@@ -127,6 +127,7 @@ impl RecvSlot {
     pub(crate) fn on_completion(&self, result: i32, flags: u32) -> RecvStep {
         let mut returned = None;
         let step;
+        let waiter;
         {
             let mut state = self.state.borrow_mut();
             let bid = cqueue::buffer_select(flags);
@@ -158,11 +159,12 @@ impl RecvSlot {
                 state.op = None;
                 step = RecvStep::Finished;
             }
+            waiter = std::mem::replace(&mut state.waiter, WakeTarget::idle());
         }
         if let Some(bid) = returned {
             self.pool.return_buffer(bid);
         }
-        self.wake();
+        waiter.wake();
         step
     }
 
@@ -238,81 +240,93 @@ impl RecvSlot {
         F: FnMut(usize, &[u8]) -> usize,
     {
         let mut total = 0usize;
-        loop {
+        'outer: loop {
             let mut state = slot.state.borrow_mut();
-            if state.queue.is_empty() {
-                if let Some(error) = state.error.take() {
-                    state.closed = true;
-                    return Poll::Ready(Err(error));
+            loop {
+                if state.queue.is_empty() {
+                    if let Some(error) = state.error.take() {
+                        state.closed = true;
+                        return Poll::Ready(Err(error));
+                    }
+                    if state.closed {
+                        return Poll::Ready(Ok(total));
+                    }
                 }
-                if state.closed {
-                    return Poll::Ready(Ok(total));
-                }
-            }
-            match state.queue.pop_front() {
-                Some(Chunk::Pooled {
-                    bid,
-                    len,
-                    mut offset,
-                }) => {
-                    let Some(buffer) = slot.pool.buffer(bid) else {
-                        drop(state);
+                match state.queue.pop_front() {
+                    Some(Chunk::Pooled {
+                        bid,
+                        len,
+                        mut offset,
+                    }) => {
+                        let Some(buffer) = slot.pool.buffer(bid) else {
+                            drop(state);
+                            slot.pool.return_buffer(bid);
+                            continue 'outer;
+                        };
+                        let take = (len - offset).min(want - total);
+                        let copied = write(total, &buffer[offset..offset + take]);
+                        offset += copied;
+                        total += copied;
+                        if offset < len {
+                            state.queue.push_front(Chunk::Pooled { bid, len, offset });
+                            return Poll::Ready(Ok(total));
+                        }
+                        let armed = state.op.is_some();
                         slot.pool.return_buffer(bid);
-                        continue;
-                    };
-                    let take = (len - offset).min(want - total);
-                    let copied = write(total, &buffer[offset..offset + take]);
-                    offset += copied;
-                    total += copied;
-                    if offset < len {
-                        state.queue.push_front(Chunk::Pooled { bid, len, offset });
-                        return Poll::Ready(Ok(total));
-                    }
-                    drop(state);
-                    slot.pool.return_buffer(bid);
-                    Self::maybe_rearm(slot);
-                }
-                Some(Chunk::Spilled { data, mut offset }) => {
-                    let take = (data.len() - offset).min(want - total);
-                    let copied = write(total, &data[offset..offset + take]);
-                    offset += copied;
-                    total += copied;
-                    if offset < data.len() {
-                        state.queue.push_front(Chunk::Spilled { data, offset });
-                        return Poll::Ready(Ok(total));
-                    }
-                    let released = data.len();
-                    drop(state);
-                    state = slot.state.borrow_mut();
-                    state.spilled_bytes = state.spilled_bytes.saturating_sub(released);
-                    drop(state);
-                    Self::maybe_rearm(slot);
-                }
-                None => {
-                    if state.eof {
-                        return Poll::Ready(Ok(total));
-                    }
-                    if total > 0 {
-                        return Poll::Ready(Ok(total));
-                    }
-                    if state.op.is_none() {
-                        drop(state);
-                        match Self::ensure_armed(slot) {
-                            Ok(true) => continue,
-                            Ok(false) => {
-                                let mut state = slot.state.borrow_mut();
-                                store_waiter(&mut state, context.waker());
-                                return Poll::Pending;
-                            }
-                            Err(error) => return Poll::Ready(Err(error)),
+                        if !armed {
+                            drop(state);
+                            Self::maybe_rearm(slot);
+                            continue 'outer;
+                        }
+                        if total >= want {
+                            return Poll::Ready(Ok(total));
                         }
                     }
-                    store_waiter(&mut state, context.waker());
-                    return Poll::Pending;
+                    Some(Chunk::Spilled { data, mut offset }) => {
+                        let take = (data.len() - offset).min(want - total);
+                        let copied = write(total, &data[offset..offset + take]);
+                        offset += copied;
+                        total += copied;
+                        if offset < data.len() {
+                            state.queue.push_front(Chunk::Spilled { data, offset });
+                            return Poll::Ready(Ok(total));
+                        }
+                        let released = data.len();
+                        state.spilled_bytes = state.spilled_bytes.saturating_sub(released);
+                        let armed = state.op.is_some();
+                        drop(data);
+                        if !armed {
+                            drop(state);
+                            Self::maybe_rearm(slot);
+                            continue 'outer;
+                        }
+                        if total >= want {
+                            return Poll::Ready(Ok(total));
+                        }
+                    }
+                    None => {
+                        if state.eof {
+                            return Poll::Ready(Ok(total));
+                        }
+                        if total > 0 {
+                            return Poll::Ready(Ok(total));
+                        }
+                        if state.op.is_none() {
+                            drop(state);
+                            match Self::ensure_armed(slot) {
+                                Ok(true) => continue 'outer,
+                                Ok(false) => {
+                                    let mut state = slot.state.borrow_mut();
+                                    store_waiter(&mut state, context.waker());
+                                    return Poll::Pending;
+                                }
+                                Err(error) => return Poll::Ready(Err(error)),
+                            }
+                        }
+                        store_waiter(&mut state, context.waker());
+                        return Poll::Pending;
+                    }
                 }
-            }
-            if total >= want {
-                return Poll::Ready(Ok(total));
             }
         }
     }

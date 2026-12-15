@@ -1,8 +1,12 @@
 use bytes::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{ClientConfig, ClientConnection, ClientSessionStore, Resumption};
+use rustls::client::{
+    ClientConfig, ClientConnection, ClientSessionStore, Resumption, WebPkiServerVerifier,
+};
 use rustls::crypto::WebPkiSupportedAlgorithms;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
 use rustls::server::{
     NoServerSessionStorage, ServerSessionMemoryCache, StoresServerSessions, WebPkiClientVerifier,
 };
@@ -13,7 +17,7 @@ use rustls::{
 use std::fmt;
 use std::io::{self, Cursor, Read};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -30,6 +34,7 @@ pub enum TlsError {
     InvalidClientCa(String),
     ClientCertificateRequired,
     ClientCertificate(String),
+    Revocation(String),
 }
 
 impl fmt::Display for TlsError {
@@ -52,6 +57,9 @@ impl fmt::Display for TlsError {
             Self::ClientCertificate(message) => {
                 write!(formatter, "TLS клиентский сертификат: {message}")
             }
+            Self::Revocation(message) => {
+                write!(formatter, "TLS отзыв сертификатов: {message}")
+            }
         }
     }
 }
@@ -69,7 +77,8 @@ impl std::error::Error for TlsError {
             | Self::Certificate(_)
             | Self::InvalidClientCa(_)
             | Self::ClientCertificateRequired
-            | Self::ClientCertificate(_) => None,
+            | Self::ClientCertificate(_)
+            | Self::Revocation(_) => None,
         }
     }
 }
@@ -105,6 +114,85 @@ pub enum ClientAuth {
     Required,
 }
 
+/// Политика проверки отзыва сертификатов.
+///
+/// `Unchecked` — значение по умолчанию: отзыв не проверяется, ни CRL, ни OCSP
+/// не загружаются. `RequireCrl` требует непустой набор CRL и завершает
+/// handshake ошибкой при отозванном сертификате, отсутствии подходящего CRL,
+/// просроченном `nextUpdate` или неизвестном статусе. `RequireOcsp`
+/// зарезервирован, но не поддерживается: попытка включить его возвращает
+/// ошибку конфигурации и никогда не проходит как «проверено».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RevocationPolicy {
+    #[default]
+    Unchecked,
+    RequireCrl,
+    RequireOcsp,
+}
+
+/// Источник DER-кодированных CRL для динамического обновления.
+///
+/// Метод вызывается при построении конфигурации для handshake, поэтому
+/// замена списка внутри реализации подхватывается следующими handshake.
+pub trait CrlStore: fmt::Debug + Send + Sync {
+    fn crls(&self) -> Vec<CertificateRevocationListDer<'static>>;
+}
+
+/// Потокобезопасное хранилище CRL в памяти с возможностью замены списка.
+#[derive(Debug)]
+pub struct MemoryCrlStore {
+    crls: RwLock<Vec<CertificateRevocationListDer<'static>>>,
+}
+
+impl MemoryCrlStore {
+    pub fn new(crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>) -> Self {
+        Self {
+            crls: RwLock::new(crls.into_iter().collect()),
+        }
+    }
+
+    pub fn replace(&self, crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>) {
+        let mut guard = self
+            .crls
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = crls.into_iter().collect();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.crls
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+}
+
+impl Default for MemoryCrlStore {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl CrlStore for MemoryCrlStore {
+    fn crls(&self) -> Vec<CertificateRevocationListDer<'static>> {
+        self.crls
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Разбирает PEM-файл с одной или несколькими CRL (`X509 CRL`).
+pub fn load_crls_pem(pem: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>, TlsError> {
+    let crls = rustls_pemfile::crls(&mut Cursor::new(pem))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| TlsError::Revocation(error.to_string()))?;
+    if crls.is_empty() {
+        return Err(TlsError::Revocation("в PEM нет CRL".to_owned()));
+    }
+    Ok(crls)
+}
+
 const DEFAULT_SERVER_SESSION_CAPACITY: usize = 256;
 const DEFAULT_TLS13_TICKETS: usize = 4;
 const DEFAULT_CLIENT_SESSION_CAPACITY: usize = 256;
@@ -119,11 +207,18 @@ struct AcceptorState {
     session_cache_capacity: usize,
     tls13_tickets: usize,
     tickets_enabled: bool,
+    revocation: RevocationPolicy,
+    crl_store: Option<Arc<dyn CrlStore>>,
 }
 
 impl AcceptorState {
     #[allow(deprecated)]
     fn build(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        if self.revocation != RevocationPolicy::Unchecked && self.client_auth == ClientAuth::None {
+            return Err(TlsError::Revocation(
+                "проверка отзыва клиентских сертификатов требует mTLS".to_owned(),
+            ));
+        }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?;
@@ -135,12 +230,34 @@ impl AcceptorState {
                 })?;
                 let mut verifier =
                     WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider);
+                match self.revocation {
+                    RevocationPolicy::Unchecked => {}
+                    RevocationPolicy::RequireCrl => {
+                        let crls = self
+                            .crl_store
+                            .as_ref()
+                            .map(|store| store.crls())
+                            .unwrap_or_default();
+                        if crls.is_empty() {
+                            return Err(TlsError::Revocation(
+                                "политика RequireCrl требует непустой набор CRL".to_owned(),
+                            ));
+                        }
+                        verifier = verifier.with_crls(crls).enforce_revocation_expiration();
+                    }
+                    RevocationPolicy::RequireOcsp => {
+                        return Err(TlsError::Revocation(
+                            "OCSP не поддерживается; используйте RequireCrl или Unchecked"
+                                .to_owned(),
+                        ));
+                    }
+                }
                 if mode == ClientAuth::Optional {
                     verifier = verifier.allow_unauthenticated();
                 }
                 let verifier = verifier
                     .build()
-                    .map_err(|error| TlsError::InvalidClientCa(error.to_string()))?;
+                    .map_err(|error| TlsError::Revocation(error.to_string()))?;
                 builder.with_client_cert_verifier(verifier)
             }
         };
@@ -171,6 +288,8 @@ impl AcceptorState {
             session_cache_capacity: self.session_cache_capacity,
             tls13_tickets: self.tls13_tickets,
             tickets_enabled: self.tickets_enabled,
+            revocation: self.revocation,
+            crl_store: self.crl_store.clone(),
         }
     }
 
@@ -185,6 +304,8 @@ impl AcceptorState {
             session_cache_capacity: self.session_cache_capacity,
             tls13_tickets: self.tls13_tickets,
             tickets_enabled: self.tickets_enabled,
+            revocation: self.revocation,
+            crl_store: self.crl_store.clone(),
         }
     }
 }
@@ -201,6 +322,7 @@ impl fmt::Debug for TlsAcceptor {
             .debug_struct("TlsAcceptor")
             .field("alpn", &self.state.alpn)
             .field("client_auth", &self.state.client_auth)
+            .field("revocation", &self.state.revocation)
             .finish()
     }
 }
@@ -215,6 +337,50 @@ impl TlsAcceptor {
         let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem))?
             .ok_or(TlsError::NoPrivateKey)?;
         Self::from_der(certificates, key)
+    }
+
+    pub fn revocation(&self) -> RevocationPolicy {
+        self.state.revocation
+    }
+
+    pub fn revocation_policy(mut self, policy: RevocationPolicy) -> Result<Self, TlsError> {
+        if policy == RevocationPolicy::RequireOcsp {
+            return Err(TlsError::Revocation(
+                "OCSP не поддерживается; используйте RequireCrl или Unchecked".to_owned(),
+            ));
+        }
+        let mut state = (*self.state).clone_with_alpn(self.state.alpn.clone());
+        state.revocation = policy;
+        self.state = Arc::new(state);
+        if let Ok(config) = self.state.build() {
+            self.config = config;
+        }
+        Ok(self)
+    }
+
+    pub fn with_crls(
+        self,
+        crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
+    ) -> Self {
+        let store: Arc<dyn CrlStore> = Arc::new(MemoryCrlStore::new(crls));
+        self.crl_store(store)
+    }
+
+    pub fn with_crls_pem(self, pem: &[u8]) -> Result<Self, TlsError> {
+        let crls = load_crls_pem(pem)?;
+        Ok(self.with_crls(crls))
+    }
+
+    pub fn crl_store(mut self, store: Arc<dyn CrlStore>) -> Self {
+        let mut state = (*self.state).clone_with_alpn(self.state.alpn.clone());
+        state.crl_store = Some(store);
+        self.state = Arc::new(state);
+        if self.state.revocation == RevocationPolicy::RequireCrl {
+            if let Ok(config) = self.state.build() {
+                self.config = config;
+            }
+        }
+        self
     }
 
     pub fn from_pem_file(
@@ -239,6 +405,8 @@ impl TlsAcceptor {
             session_cache_capacity: DEFAULT_SERVER_SESSION_CAPACITY,
             tls13_tickets: DEFAULT_TLS13_TICKETS,
             tickets_enabled: true,
+            revocation: RevocationPolicy::Unchecked,
+            crl_store: None,
         };
         let config = state.build()?;
         Ok(Self {
@@ -354,8 +522,13 @@ impl TlsAcceptor {
     }
 
     pub fn accept(&self) -> Result<TlsSession, TlsError> {
+        let config = if self.state.revocation == RevocationPolicy::RequireCrl {
+            self.state.build()?
+        } else {
+            self.config.clone()
+        };
         Ok(TlsSession::from_connection(
-            ServerConnection::new(self.config.clone())?,
+            ServerConnection::new(config)?,
             self.state.client_auth,
         ))
     }
@@ -546,6 +719,8 @@ pub struct TlsConnector {
     alpn: Vec<Vec<u8>>,
     client_auth: Option<ClientCredentials>,
     resumption: ClientResumption,
+    revocation: RevocationPolicy,
+    crl_store: Option<Arc<dyn CrlStore>>,
     cached_config: Mutex<Option<Arc<ClientConfig>>>,
 }
 
@@ -556,6 +731,7 @@ impl fmt::Debug for TlsConnector {
             .field("alpn", &self.alpn)
             .field("verify_certificates", &self.roots.is_some())
             .field("client_auth", &self.client_auth.is_some())
+            .field("revocation", &self.revocation)
             .finish()
     }
 }
@@ -611,8 +787,47 @@ impl TlsConnector {
             alpn: Vec::new(),
             client_auth: None,
             resumption: Self::default_resumption(),
+            revocation: RevocationPolicy::Unchecked,
+            crl_store: None,
             cached_config: Mutex::new(None),
         }
+    }
+
+    pub fn revocation(&self) -> RevocationPolicy {
+        self.revocation
+    }
+
+    pub fn revocation_policy(mut self, policy: RevocationPolicy) -> Result<Self, TlsError> {
+        if policy == RevocationPolicy::RequireOcsp {
+            return Err(TlsError::Revocation(
+                "OCSP не поддерживается; используйте RequireCrl или Unchecked".to_owned(),
+            ));
+        }
+        self.revocation = policy;
+        self.cached_config = Mutex::new(None);
+        Ok(self)
+    }
+
+    pub fn with_crls(
+        mut self,
+        crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
+    ) -> Self {
+        self.crl_store = Some(Arc::new(MemoryCrlStore::new(crls)));
+        self.cached_config = Mutex::new(None);
+        self
+    }
+
+    pub fn with_crls_pem(mut self, pem: &[u8]) -> Result<Self, TlsError> {
+        let crls = load_crls_pem(pem)?;
+        self.crl_store = Some(Arc::new(MemoryCrlStore::new(crls)));
+        self.cached_config = Mutex::new(None);
+        Ok(self)
+    }
+
+    pub fn crl_store(mut self, store: Arc<dyn CrlStore>) -> Self {
+        self.crl_store = Some(store);
+        self.cached_config = Mutex::new(None);
+        self
     }
 
     pub fn with_alpn(mut self, protocols: &[&[u8]]) -> Self {
@@ -675,6 +890,9 @@ impl TlsConnector {
             .cached_config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.revocation == RevocationPolicy::RequireCrl {
+            return self.build_config();
+        }
         if let Some(config) = cached.as_ref() {
             return Ok(config.clone());
         }
@@ -689,6 +907,8 @@ impl TlsConnector {
             alpn: Vec::new(),
             client_auth: None,
             resumption: Self::default_resumption(),
+            revocation: RevocationPolicy::Unchecked,
+            crl_store: None,
             cached_config: Mutex::new(None),
         }
     }
@@ -705,10 +925,47 @@ impl TlsConnector {
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?;
         let builder = match &self.roots {
-            Some(roots) => builder.with_root_certificates(roots.clone()),
-            None => builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(InsecureVerifier::new(&provider))),
+            Some(roots) => match self.revocation {
+                RevocationPolicy::Unchecked => builder.with_root_certificates(roots.clone()),
+                RevocationPolicy::RequireCrl => {
+                    let crls = self
+                        .crl_store
+                        .as_ref()
+                        .map(|store| store.crls())
+                        .unwrap_or_default();
+                    if crls.is_empty() {
+                        return Err(TlsError::Revocation(
+                            "политика RequireCrl требует непустой набор CRL".to_owned(),
+                        ));
+                    }
+                    let verifier = WebPkiServerVerifier::builder_with_provider(
+                        Arc::new(roots.clone()),
+                        provider.clone(),
+                    )
+                    .with_crls(crls)
+                    .enforce_revocation_expiration()
+                    .build()
+                    .map_err(|error| TlsError::Revocation(error.to_string()))?;
+                    builder
+                        .dangerous()
+                        .with_custom_certificate_verifier(verifier)
+                }
+                RevocationPolicy::RequireOcsp => {
+                    return Err(TlsError::Revocation(
+                        "OCSP не поддерживается; используйте RequireCrl или Unchecked".to_owned(),
+                    ));
+                }
+            },
+            None => {
+                if self.revocation != RevocationPolicy::Unchecked {
+                    return Err(TlsError::Revocation(
+                        "проверка отзыва несовместима с insecure_for_tests".to_owned(),
+                    ));
+                }
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(InsecureVerifier::new(&provider)))
+            }
         };
         let mut config = match &self.client_auth {
             Some(auth) => {

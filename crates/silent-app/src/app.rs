@@ -15,6 +15,7 @@ use crate::csrf::{Csrf, CsrfConfig};
 use crate::di::{AppContext, DiError, Injectable};
 use crate::error::AppError;
 use crate::handler::{BoxFuture, Handler, StaticHandler};
+use crate::hot_reload::HotConfig;
 use crate::jwt::{Jwt, JwtAuth, JwtConfig};
 use crate::lifecycle::{Lifecycle, LifecycleErrors};
 use crate::metrics::{Metrics, MetricsMiddleware};
@@ -107,10 +108,22 @@ impl App {
         self
     }
 
+    pub fn with_hot_config(mut self, hot: HotConfig) -> Self {
+        self.state.insert(hot);
+        self
+    }
+
+    pub fn hot_config(&self) -> Option<HotConfig> {
+        self.state::<HotConfig>().map(|hot| (*hot).clone())
+    }
+
     pub fn config_opt<T>(&self, key: &str) -> Option<T>
     where
         T: DeserializeOwned,
     {
+        if let Some(hot) = self.state::<HotConfig>() {
+            return hot.current().get::<T>(key).ok().flatten();
+        }
         self.state::<Config>()?.get::<T>(key).ok().flatten()
     }
 
@@ -118,6 +131,9 @@ impl App {
     where
         T: DeserializeOwned,
     {
+        if let Some(hot) = self.state::<HotConfig>() {
+            return hot.current().require(key);
+        }
         match self.state::<Config>() {
             Some(config) => config.require(key),
             None => Err(ConfigError::invalid(key, "configuration is not registered")),
